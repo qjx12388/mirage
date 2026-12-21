@@ -1,0 +1,400 @@
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+
+use crate::config::{
+    CamouflageMode, ClientConfig, ShapingConfig, TunConfig, UdpMode, decode_psk, validate_sni,
+};
+use crate::{MirageError, Result};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MirageUri {
+    pub psk: String,
+    pub host: String,
+    pub tcp_port: u16,
+    pub udp_port: u16,
+    pub camouflage: CamouflageMode,
+    pub tls_sni: String,
+    pub udp_mode: UdpMode,
+    pub tag: Option<String>,
+}
+
+impl MirageUri {
+    pub fn from_client_config(cfg: &ClientConfig, tag: Option<String>) -> Result<Self> {
+        cfg.validate()?;
+        let psk_bytes = decode_psk(&cfg.psk)?;
+        let psk = URL_SAFE_NO_PAD.encode(psk_bytes.as_bytes());
+        let (host, tcp_port) = split_endpoint(&cfg.server_tcp)?;
+        let (udp_host, udp_port) = split_endpoint(cfg.effective_server_udp())?;
+        if udp_host != host {
+            return Err(MirageError::Config(format!(
+                "mirage:// URI requires server_udp host '{udp_host}' to match server_tcp host '{host}'"
+            )));
+        }
+        Ok(Self {
+            psk,
+            host,
+            tcp_port,
+            udp_port,
+            camouflage: cfg.camouflage,
+            tls_sni: cfg.tls_sni.clone(),
+            udp_mode: cfg.udp_mode,
+            tag,
+        })
+    }
+
+    pub fn to_uri_string(&self) -> String {
+        let host_part = if self.host.contains(':') && !self.host.starts_with('[') {
+            format!("[{}]", self.host)
+        } else {
+            self.host.clone()
+        };
+        let udp_mode_str = match self.udp_mode {
+            UdpMode::Auto => "auto",
+            UdpMode::Native => "native",
+            UdpMode::OverTcp => "over_tcp",
+        };
+        let mut s = format!(
+            "mirage://{}@{}:{}?camo={}&sni={}&udp={}",
+            self.psk,
+            host_part,
+            self.tcp_port,
+            self.camouflage.as_str(),
+            percent_encode(&self.tls_sni),
+            udp_mode_str
+        );
+        if self.udp_port != self.tcp_port {
+            s.push_str(&format!("&udp_port={}", self.udp_port));
+        }
+        if let Some(tag) = &self.tag
+            && !tag.is_empty()
+        {
+            s.push('#');
+            s.push_str(&percent_encode(tag));
+        }
+        s
+    }
+
+    pub fn parse(input: &str) -> Result<Self> {
+        let trimmed = input.trim();
+        let rest = trimmed
+            .strip_prefix("mirage://")
+            .ok_or_else(|| MirageError::Config("URI must start with 'mirage://'".into()))?;
+
+        let (without_frag, tag) = match rest.split_once('#') {
+            Some((before, frag)) => (before, Some(percent_decode(frag)?)),
+            None => (rest, None),
+        };
+        let (authority, query) = match without_frag.split_once('?') {
+            Some((a, q)) => (a, q),
+            None => (without_frag, ""),
+        };
+        let (psk_raw, host_port) = authority
+            .split_once('@')
+            .ok_or_else(|| MirageError::Config("URI missing '<psk>@<host>:<port>'".into()))?;
+        let psk = URL_SAFE_NO_PAD.encode(decode_psk(&percent_decode(psk_raw)?)?.as_bytes());
+
+        let (host, tcp_port) = split_endpoint(host_port)?;
+        let mut udp_port = tcp_port;
+        let mut camouflage = CamouflageMode::Tls;
+        let mut tls_sni = "www.example.com".to_string();
+        let mut udp_mode = UdpMode::Auto;
+
+        if !query.is_empty() {
+            for pair in query.split('&') {
+                if pair.is_empty() {
+                    continue;
+                }
+                let (k, v) = pair
+                    .split_once('=')
+                    .ok_or_else(|| MirageError::Config(format!("invalid query param '{pair}'")))?;
+                let val = percent_decode(v)?;
+                match k {
+                    "camo" => camouflage = CamouflageMode::parse_str(&val)?,
+                    "sni" => tls_sni = val,
+                    "udp" => {
+                        udp_mode = match val.trim().to_ascii_lowercase().as_str() {
+                            "auto" => UdpMode::Auto,
+                            "native" => UdpMode::Native,
+                            "over_tcp" => UdpMode::OverTcp,
+                            other => {
+                                return Err(MirageError::Config(format!(
+                                    "invalid udp mode '{other}'"
+                                )));
+                            }
+                        };
+                    }
+                    "udp_port" => {
+                        udp_port = val
+                            .parse::<u16>()
+                            .ok()
+                            .filter(|&p| p > 0)
+                            .ok_or_else(|| MirageError::Config(format!("invalid udp_port '{val}'")))?;
+                    }
+                    _ => {} // Ignore unknown forward-compatible query params.
+                }
+            }
+        }
+        validate_sni(&tls_sni)?;
+
+        Ok(Self {
+            psk,
+            host,
+            tcp_port,
+            udp_port,
+            camouflage,
+            tls_sni,
+            udp_mode,
+            tag,
+        })
+    }
+
+    pub fn format_tcp_endpoint(&self) -> String {
+        if self.host.contains(':') && !self.host.starts_with('[') {
+            format!("[{}]:{}", self.host, self.tcp_port)
+        } else {
+            format!("{}:{}", self.host, self.tcp_port)
+        }
+    }
+
+    pub fn format_udp_endpoint(&self) -> String {
+        if self.host.contains(':') && !self.host.starts_with('[') {
+            format!("[{}]:{}", self.host, self.udp_port)
+        } else {
+            format!("{}:{}", self.host, self.udp_port)
+        }
+    }
+
+    pub fn into_client_config(&self) -> ClientConfig {
+        let server_tcp = self.format_tcp_endpoint();
+        let server_udp = if self.udp_port != self.tcp_port {
+            Some(self.format_udp_endpoint())
+        } else {
+            None
+        };
+        ClientConfig {
+            server_tcp,
+            server_udp,
+            psk: self.psk.clone(),
+            camouflage: self.camouflage,
+            tls_sni: self.tls_sni.clone(),
+            udp_mode: self.udp_mode,
+            max_clock_skew_secs: 60,
+            shaping: ShapingConfig::default(),
+            tun: TunConfig::default(),
+        }
+    }
+}
+
+pub fn split_endpoint(endpoint: &str) -> Result<(String, u16)> {
+    let trimmed = endpoint.trim();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let (host, after) = rest
+            .split_once(']')
+            .ok_or_else(|| MirageError::Config(format!("invalid IPv6 endpoint '{trimmed}'")))?;
+        validate_endpoint_host(host, trimmed)?;
+        let port_str = after
+            .strip_prefix(':')
+            .ok_or_else(|| MirageError::Config(format!("missing port in '{trimmed}'")))?;
+        let port = port_str
+            .parse::<u16>()
+            .ok()
+            .filter(|&p| p > 0)
+            .ok_or_else(|| MirageError::Config(format!("invalid port in '{trimmed}'")))?;
+        return Ok((host.to_string(), port));
+    }
+    let (host, port_str) = trimmed
+        .rsplit_once(':')
+        .ok_or_else(|| MirageError::Config(format!("missing port in '{trimmed}'")))?;
+    if host.contains(':') {
+        return Err(MirageError::Config(format!(
+            "IPv6 host must be bracketed in '{trimmed}'"
+        )));
+    }
+    validate_endpoint_host(host, trimmed)?;
+    let port = port_str
+        .parse::<u16>()
+        .ok()
+        .filter(|&p| p > 0)
+        .ok_or_else(|| MirageError::Config(format!("invalid port in '{trimmed}'")))?;
+    Ok((host.to_string(), port))
+}
+
+fn validate_endpoint_host(host: &str, endpoint: &str) -> Result<()> {
+    if host.is_empty() {
+        return Err(MirageError::Config(format!("empty host in '{endpoint}'")));
+    }
+    if host
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\'' | '\\'))
+    {
+        return Err(MirageError::Config(format!(
+            "invalid host characters in '{endpoint}'"
+        )));
+    }
+    Ok(())
+}
+
+fn percent_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for b in input.bytes() {
+        let unreserved = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~');
+        if unreserved {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn percent_decode(input: &str) -> Result<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err(MirageError::Config("truncated percent-encoding in URI".into()));
+            }
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3])
+                .map_err(|_| MirageError::Config("invalid percent-encoding in URI".into()))?;
+            let val = u8::from_str_radix(hex, 16)
+                .map_err(|_| MirageError::Config("invalid hex in percent-encoding".into()))?;
+            out.push(val);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| MirageError::Config("non-UTF8 URI component".into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::generate_psk;
+
+    #[test]
+    fn uri_round_trip_ipv4_ipv6_domain_and_custom_udp_port() {
+        let psk = generate_psk().unwrap();
+        let cases = [
+            MirageUri {
+                psk: psk.clone(),
+                host: "203.0.113.10".into(),
+                tcp_port: 443,
+                udp_port: 443,
+                camouflage: CamouflageMode::Tls,
+                tls_sni: "cdn.example.com".into(),
+                udp_mode: UdpMode::Auto,
+                tag: Some("US West".into()),
+            },
+            MirageUri {
+                psk: psk.clone(),
+                host: "2001:db8::1".into(),
+                tcp_port: 8443,
+                udp_port: 9443,
+                camouflage: CamouflageMode::Printable,
+                tls_sni: "www.example.org".into(),
+                udp_mode: UdpMode::OverTcp,
+                tag: None,
+            },
+            MirageUri {
+                psk: psk.clone(),
+                host: "edge.example.net".into(),
+                tcp_port: 443,
+                udp_port: 443,
+                camouflage: CamouflageMode::None,
+                tls_sni: "www.example.com".into(),
+                udp_mode: UdpMode::Native,
+                tag: Some("Fast-Node".into()),
+            },
+        ];
+
+        for original in cases {
+            let encoded = original.to_uri_string();
+            let decoded = MirageUri::parse(&encoded).unwrap();
+            assert_eq!(decoded, original);
+            let cfg = decoded.into_client_config();
+            cfg.validate().unwrap();
+        }
+    }
+
+    #[test]
+    fn uri_rejects_bad_scheme_and_psk() {
+        assert!(MirageUri::parse("http://example.com").is_err());
+        assert!(MirageUri::parse("mirage://badpsk@1.2.3.4:443").is_err());
+        let psk = generate_psk().unwrap();
+        assert!(MirageUri::parse(&format!("mirage://{psk}@1.2.3.4:443?camo=bogus")).is_err());
+    }
+
+    #[test]
+    fn uri_canonicalizes_standard_base64_psk() {
+        let mut raw = [0u8; 32];
+        raw[0] = 0xfb;
+        raw[1] = 0xff;
+        raw[2] = 0xfe;
+        let std_psk = base64::engine::general_purpose::STANDARD.encode(raw);
+        assert!(std_psk.contains('+') && std_psk.contains('/') && std_psk.contains('='));
+
+        let cfg = ClientConfig {
+            server_tcp: "203.0.113.10:443".into(),
+            server_udp: None,
+            psk: std_psk,
+            camouflage: CamouflageMode::Tls,
+            tls_sni: "www.example.com".into(),
+            udp_mode: UdpMode::Auto,
+            max_clock_skew_secs: 60,
+            shaping: ShapingConfig::default(),
+            tun: TunConfig::default(),
+        };
+        let uri = MirageUri::from_client_config(&cfg, None)
+            .unwrap()
+            .to_uri_string();
+        let authority = uri
+            .strip_prefix("mirage://")
+            .unwrap()
+            .split_once('@')
+            .unwrap()
+            .0;
+        assert!(
+            !authority.contains('+') && !authority.contains('/') && !authority.contains('='),
+            "non-canonical PSK in URI authority: {authority}"
+        );
+        let parsed = MirageUri::parse(&uri).unwrap();
+        assert_eq!(decode_psk(&parsed.psk).unwrap().as_bytes(), &raw);
+    }
+
+    #[test]
+    fn uri_rejects_mismatched_udp_host_and_unbracketed_ipv6() {
+        let psk = generate_psk().unwrap();
+        let cfg = ClientConfig {
+            server_tcp: "203.0.113.10:443".into(),
+            server_udp: Some("198.51.100.20:443".into()),
+            psk: psk.clone(),
+            camouflage: CamouflageMode::Tls,
+            tls_sni: "www.example.com".into(),
+            udp_mode: UdpMode::Auto,
+            max_clock_skew_secs: 60,
+            shaping: ShapingConfig::default(),
+            tun: TunConfig::default(),
+        };
+        assert!(MirageUri::from_client_config(&cfg, None).is_err());
+        assert!(split_endpoint("2001:db8::1:443").is_err());
+        assert!(split_endpoint("[]:443").is_err());
+        assert!(split_endpoint("example.com\n:443").is_err());
+
+        let mut raw = [0u8; 32];
+        raw[0] = 0xfb;
+        raw[1] = 0xff;
+        raw[2] = 0xfe;
+        let std_psk = base64::engine::general_purpose::STANDARD.encode(raw);
+        let parsed = MirageUri::parse(&format!(
+            "mirage://{}@203.0.113.10:443?udp=OVER_TCP",
+            percent_encode(&std_psk)
+        ))
+        .unwrap();
+        assert_eq!(parsed.udp_mode, UdpMode::OverTcp);
+        assert_eq!(parsed.psk, URL_SAFE_NO_PAD.encode(raw));
+    }
+}

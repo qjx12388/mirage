@@ -1,0 +1,1116 @@
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+use mirage::client::tcp::MirageTcpClient;
+use mirage::client::udp::{ActiveUdpTransport, MirageUdpClient, UdpReply};
+use mirage::config::{
+    CamouflageMode, ClientConfig, ServerConfig, ShapingConfig, UdpMode, decode_psk, generate_psk,
+};
+use mirage::crypto::{
+    aead_encrypt, derive_tcp_client_body_key, derive_tcp_client_hdr_key, fill_random,
+    random_bytes, seq_to_nonce,
+};
+use mirage::export::{export_mihomo, export_sing_box, export_uri};
+use mirage::obfs::{prepare_client_camouflage_aad, wrap_client_init};
+use mirage::protocol::{
+    FLAG_TCP_STREAM, FrameType, PROTOCOL_VERSION, TargetAddr, UDP_DIR_C2S, UdpPacket,
+    build_client_init, decode_udp_datagram, encode_udp_datagram,
+};
+use mirage::replay::unix_now;
+use mirage::server::start_server;
+use mirage::uri::MirageUri;
+
+fn fast_shaping() -> ShapingConfig {
+    ShapingConfig {
+        jitter_max_ms: 0,
+        chaff_prob: 0.1,
+        ..Default::default()
+    }
+}
+
+async fn spawn_tcp_echo_server() -> (SocketAddr, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let counter = Arc::new(AtomicUsize::new(0));
+    let c = Arc::clone(&counter);
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = listener.accept().await {
+            c.fetch_add(1, Ordering::Relaxed);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 32768];
+                while let Ok(n) = s.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    if s.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    (addr, counter)
+}
+
+async fn spawn_udp_echo_server() -> SocketAddr {
+    let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let addr = sock.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut buf = vec![0u8; 8192];
+        while let Ok((n, peer)) = sock.recv_from(&mut buf).await {
+            let _ = sock.send_to(&buf[..n], peer).await;
+        }
+    });
+    addr
+}
+
+async fn spawn_decoy_http_server() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf).await;
+                let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\nDECOY_HELLO";
+                let _ = s.write_all(resp).await;
+            });
+        }
+    });
+    addr
+}
+
+async fn spawn_decoy_capture_server() -> (SocketAddr, mpsc::Receiver<Vec<u8>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = mpsc::channel(8);
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = listener.accept().await {
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 2048];
+                if let Ok(n) = s.read(&mut buf).await {
+                    let _ = tx.send(buf[..n].to_vec()).await;
+                    let _ = s.write_all(b"CAPTURED").await;
+                }
+            });
+        }
+    });
+    (addr, rx)
+}
+
+#[tokio::test]
+async fn tcp_proxy_all_modes_multimb_and_half_close() {
+    let (echo_addr, _) = spawn_tcp_echo_server().await;
+    let payload: Vec<u8> = (0..(2 * 1024 * 1024)).map(|i| (i % 251) as u8).collect();
+
+    for mode in [
+        CamouflageMode::Tls,
+        CamouflageMode::Printable,
+        CamouflageMode::None,
+    ] {
+        let psk = generate_psk().unwrap();
+        let cfg = ServerConfig {
+            tcp_listen: "127.0.0.1:0".parse().unwrap(),
+            udp_listen: Some("127.0.0.1:0".parse().unwrap()),
+            psk: psk.clone(),
+            camouflage: mode,
+            tls_sni: "www.example.com".into(),
+            fallback_addr: None,
+            max_clock_skew_secs: 60,
+            allow_private_targets: true,
+            max_probe_tasks: 32,
+            shaping: fast_shaping(),
+        };
+        let srv = start_server(cfg, CancellationToken::new()).await.unwrap();
+        let client = MirageTcpClient::new(
+            srv.tcp_addr,
+            Arc::new(decode_psk(&psk).unwrap()),
+            mode,
+            "www.example.com".into(),
+            fast_shaping(),
+            None,
+        );
+
+        let (mut m_reader, mut m_writer) = client
+            .open_stream(FLAG_TCP_STREAM, TargetAddr::from_socket_addr(echo_addr))
+            .await
+            .unwrap();
+
+        let p_send = payload.clone();
+        let writer_task = tokio::spawn(async move {
+            m_writer.write_data_shaped(&p_send).await.unwrap();
+            m_writer.write_close().await.unwrap();
+        });
+
+        let mut received = Vec::with_capacity(payload.len());
+        while let Some((ftype, data)) = m_reader.read_frame().await.unwrap() {
+            assert_eq!(ftype, FrameType::Data);
+            received.extend_from_slice(&data);
+        }
+        writer_task.await.unwrap();
+        assert_eq!(received, payload, "mismatch in mode {mode:?}");
+        srv.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn native_udp_ooo_nat_rebinding_and_silent_drop() {
+    let udp_echo = spawn_udp_echo_server().await;
+    let psk = generate_psk().unwrap();
+    let psk_key = Arc::new(decode_psk(&psk).unwrap());
+    let cfg = ServerConfig {
+        tcp_listen: "127.0.0.1:0".parse().unwrap(),
+        udp_listen: Some("127.0.0.1:0".parse().unwrap()),
+        psk,
+        camouflage: CamouflageMode::None,
+        tls_sni: "www.example.com".into(),
+        fallback_addr: None,
+        max_clock_skew_secs: 60,
+        allow_private_targets: true,
+        max_probe_tasks: 32,
+        shaping: fast_shaping(),
+    };
+    let srv = start_server(cfg, CancellationToken::new()).await.unwrap();
+
+    // 1. Out-of-order + concurrent sessions + NAT rebinding.
+    let sock_a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let sock_b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let now = unix_now();
+    let p1 = UdpPacket {
+        direction: UDP_DIR_C2S,
+        session_id: 1001,
+        seq: 5,
+        timestamp: now,
+        addr: TargetAddr::from_socket_addr(udp_echo),
+        payload: b"seq5".to_vec(),
+    };
+    let w1 = encode_udp_datagram(&psk_key, &p1, now, 1280, 64).unwrap();
+    sock_a.send_to(&w1, srv.udp_addr).await.unwrap();
+
+    let mut rbuf = [0u8; 2048];
+    let (n, _) = tokio::time::timeout(Duration::from_secs(2), sock_a.recv_from(&mut rbuf))
+        .await
+        .unwrap()
+        .unwrap();
+    let (_, dec) = decode_udp_datagram(&psk_key, &rbuf[..n], unix_now(), 60).unwrap();
+    assert_eq!(dec.payload, b"seq5");
+
+    // Out-of-order earlier sequence still accepted inside sliding window.
+    let p2 = UdpPacket {
+        seq: 3,
+        payload: b"seq3".to_vec(),
+        ..p1.clone()
+    };
+    let w2 = encode_udp_datagram(&psk_key, &p2, now, 1280, 64).unwrap();
+    sock_a.send_to(&w2, srv.udp_addr).await.unwrap();
+    let (n, _) = tokio::time::timeout(Duration::from_secs(2), sock_a.recv_from(&mut rbuf))
+        .await
+        .unwrap()
+        .unwrap();
+    let (_, dec) = decode_udp_datagram(&psk_key, &rbuf[..n], unix_now(), 60).unwrap();
+    assert_eq!(dec.payload, b"seq3");
+
+    // Rebind to sock_b with same session_id and higher seq -> reply returns to sock_b.
+    let p3 = UdpPacket {
+        seq: 6,
+        payload: b"rebound".to_vec(),
+        ..p1.clone()
+    };
+    let w3 = encode_udp_datagram(&psk_key, &p3, now, 1280, 64).unwrap();
+    sock_b.send_to(&w3, srv.udp_addr).await.unwrap();
+    let (n, _) = tokio::time::timeout(Duration::from_secs(2), sock_b.recv_from(&mut rbuf))
+        .await
+        .unwrap()
+        .unwrap();
+    let (_, dec) = decode_udp_datagram(&psk_key, &rbuf[..n], unix_now(), 60).unwrap();
+    assert_eq!(dec.payload, b"rebound");
+
+    // Replayed packet & corrupted garbage -> 0 bytes returned (silent drop).
+    sock_b.send_to(&w3, srv.udp_addr).await.unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(250), sock_b.recv_from(&mut rbuf))
+            .await
+            .is_err(),
+        "replayed UDP packet must be silently dropped"
+    );
+    let mut garbage = w3.clone();
+    garbage[10] ^= 0xff;
+    sock_b.send_to(&garbage, srv.udp_addr).await.unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(250), sock_b.recv_from(&mut rbuf))
+            .await
+            .is_err(),
+        "corrupted UDP packet must be silently dropped"
+    );
+
+    srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn udp_over_tcp_and_auto_blackhole_failover() {
+    let udp_echo = spawn_udp_echo_server().await;
+    let blackhole_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let blackhole_addr = blackhole_sock.local_addr().unwrap();
+
+    let psk = generate_psk().unwrap();
+    let psk_key = Arc::new(decode_psk(&psk).unwrap());
+    let cfg = ServerConfig {
+        tcp_listen: "127.0.0.1:0".parse().unwrap(),
+        udp_listen: Some("127.0.0.1:0".parse().unwrap()),
+        psk,
+        camouflage: CamouflageMode::Tls,
+        tls_sni: "www.example.com".into(),
+        fallback_addr: None,
+        max_clock_skew_secs: 60,
+        allow_private_targets: true,
+        max_probe_tasks: 32,
+        shaping: fast_shaping(),
+    };
+    let srv = start_server(cfg, CancellationToken::new()).await.unwrap();
+    let tcp_client = Arc::new(MirageTcpClient::new(
+        srv.tcp_addr,
+        Arc::clone(&psk_key),
+        CamouflageMode::Tls,
+        "www.example.com".into(),
+        fast_shaping(),
+        None,
+    ));
+
+    // Forced OverTcp.
+    let s1 = CancellationToken::new();
+    let udp_tcp = MirageUdpClient::new(
+        srv.udp_addr,
+        Arc::clone(&psk_key),
+        UdpMode::OverTcp,
+        60,
+        fast_shaping(),
+        None,
+        Arc::clone(&tcp_client),
+        None,
+        None,
+        s1.clone(),
+    )
+    .unwrap();
+    let (tx, mut rx) = mpsc::channel::<UdpReply>(16);
+    udp_tcp
+        .send_datagram(
+            1,
+            "127.0.0.1:41000".parse().unwrap(),
+            TargetAddr::from_socket_addr(udp_echo),
+            b"uot-ping",
+            &tx,
+        )
+        .await
+        .unwrap();
+    let reply = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reply.payload, b"uot-ping");
+    s1.cancel();
+
+    // Auto failover from blackholed UDP port -> OverTcp.
+    let s2 = CancellationToken::new();
+    let udp_auto = MirageUdpClient::with_failover(
+        blackhole_addr,
+        Arc::clone(&psk_key),
+        UdpMode::Auto,
+        60,
+        fast_shaping(),
+        None,
+        tcp_client,
+        None,
+        None,
+        3,
+        Duration::from_millis(200),
+        Duration::from_secs(60),
+        s2.clone(),
+    )
+    .unwrap();
+    assert_eq!(udp_auto.active_transport().await, ActiveUdpTransport::Native);
+    let (tx2, mut rx2) = mpsc::channel::<UdpReply>(16);
+    for i in 0..3 {
+        udp_auto
+            .send_datagram(
+                2,
+                "127.0.0.1:42000".parse().unwrap(),
+                TargetAddr::from_socket_addr(udp_echo),
+                format!("failover-{i}").as_bytes(),
+                &tx2,
+            )
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    }
+    let reply2 = tokio::time::timeout(Duration::from_secs(3), rx2.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reply2.payload, b"failover-2");
+    assert_eq!(udp_auto.active_transport().await, ActiveUdpTransport::OverTcp);
+    s2.cancel();
+    srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn active_probe_decoy_replay_expired_and_ssrf_guard() {
+    let decoy_http = spawn_decoy_http_server().await;
+    let (echo_addr, echo_conns) = spawn_tcp_echo_server().await;
+    let psk = generate_psk().unwrap();
+    let psk_key = Arc::new(decode_psk(&psk).unwrap());
+
+    // TLS mode server with decoy HTTP fallback.
+    let srv_tls = start_server(
+        ServerConfig {
+            tcp_listen: "127.0.0.1:0".parse().unwrap(),
+            udp_listen: Some("127.0.0.1:0".parse().unwrap()),
+            psk: psk.clone(),
+            camouflage: CamouflageMode::Tls,
+            tls_sni: "www.example.com".into(),
+            fallback_addr: Some(decoy_http.to_string()),
+            max_clock_skew_secs: 60,
+            allow_private_targets: true,
+            max_probe_tasks: 32,
+            shaping: fast_shaping(),
+        },
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+
+    // (a) HTTP probe in TLS mode -> fast decoy response.
+    let t0 = Instant::now();
+    let mut probe = TcpStream::connect(srv_tls.tcp_addr).await.unwrap();
+    probe
+        .write_all(b"GET / HTTP/1.1\r\nHost: www.example.com\r\n\r\n")
+        .await
+        .unwrap();
+    let mut resp = vec![0u8; 256];
+    let n = tokio::time::timeout(Duration::from_secs(2), probe.read(&mut resp))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&resp[..n]).contains("DECOY_HELLO"));
+    assert!(t0.elapsed() < Duration::from_secs(1));
+
+    // (d) Exact byte-for-byte replay of valid ClientInit -> rejected & spliced to decoy.
+    let (wire, _c_state) = build_client_init(
+        &psk_key,
+        FLAG_TCP_STREAM,
+        &TargetAddr::from_socket_addr(echo_addr),
+        CamouflageMode::Tls,
+        "www.example.com",
+    )
+    .unwrap();
+    let mut legit = TcpStream::connect(srv_tls.tcp_addr).await.unwrap();
+    legit.write_all(&wire).await.unwrap();
+    let mut sinit = [0u8; 5];
+    tokio::time::timeout(Duration::from_secs(2), legit.read_exact(&mut sinit))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&sinit[..3], &[0x16, 0x03, 0x03]);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(echo_conns.load(Ordering::Relaxed), 1);
+
+    // Replay same bytes -> must NOT open a second connection to echo target.
+    let (capture_addr, mut capture_rx) = spawn_decoy_capture_server().await;
+    let srv_cap = start_server(
+        ServerConfig {
+            tcp_listen: "127.0.0.1:0".parse().unwrap(),
+            udp_listen: Some("127.0.0.1:0".parse().unwrap()),
+            psk: psk.clone(),
+            camouflage: CamouflageMode::Tls,
+            tls_sni: "www.example.com".into(),
+            fallback_addr: Some(capture_addr.to_string()),
+            max_clock_skew_secs: 60,
+            allow_private_targets: true,
+            max_probe_tasks: 32,
+            shaping: fast_shaping(),
+        },
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+
+    // Prime srv_cap with legit ClientInit, then replay it.
+    let (wire_cap, _) = build_client_init(
+        &psk_key,
+        FLAG_TCP_STREAM,
+        &TargetAddr::from_socket_addr(echo_addr),
+        CamouflageMode::Tls,
+        "www.example.com",
+    )
+    .unwrap();
+    let mut legit2 = TcpStream::connect(srv_cap.tcp_addr).await.unwrap();
+    legit2.write_all(&wire_cap).await.unwrap();
+    let mut sinit2 = [0u8; 5];
+    legit2.read_exact(&mut sinit2).await.unwrap();
+
+    let mut replayer = TcpStream::connect(srv_cap.tcp_addr).await.unwrap();
+    replayer.write_all(&wire_cap).await.unwrap();
+    let captured = tokio::time::timeout(Duration::from_secs(2), capture_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(captured, wire_cap, "replayed ClientInit must splice verbatim to decoy");
+    assert_eq!(echo_conns.load(Ordering::Relaxed), 2);
+
+    // (c) Fake non-Mirage TLS ClientHello -> verbatim spliced to decoy.
+    let mut fake_tls = vec![0x16, 0x03, 0x01, 0x00, 0x70];
+    fake_tls.extend_from_slice(&[0xaa; 0x70]);
+    let mut tls_prober = TcpStream::connect(srv_cap.tcp_addr).await.unwrap();
+    tls_prober.write_all(&fake_tls).await.unwrap();
+    let captured_tls = tokio::time::timeout(Duration::from_secs(2), capture_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(captured_tls, fake_tls);
+
+    // (e) Expired timestamp ClientInit -> spliced verbatim to decoy.
+    let expired_wire = build_expired_client_init(&psk_key, CamouflageMode::Tls, "www.example.com");
+    let mut exp_client = TcpStream::connect(srv_cap.tcp_addr).await.unwrap();
+    exp_client.write_all(&expired_wire).await.unwrap();
+    let captured_exp = tokio::time::timeout(Duration::from_secs(2), capture_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(captured_exp, expired_wire);
+
+    // (b) None mode HTTP probe -> spliced to decoy HTTP server.
+    let srv_none = start_server(
+        ServerConfig {
+            tcp_listen: "127.0.0.1:0".parse().unwrap(),
+            udp_listen: Some("127.0.0.1:0".parse().unwrap()),
+            psk: psk.clone(),
+            camouflage: CamouflageMode::None,
+            tls_sni: "www.example.com".into(),
+            fallback_addr: Some(decoy_http.to_string()),
+            max_clock_skew_secs: 60,
+            allow_private_targets: true,
+            max_probe_tasks: 32,
+            shaping: fast_shaping(),
+        },
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    let mut none_probe = TcpStream::connect(srv_none.tcp_addr).await.unwrap();
+    none_probe
+        .write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+        .await
+        .unwrap();
+    let n = tokio::time::timeout(Duration::from_secs(2), none_probe.read(&mut resp))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&resp[..n]).contains("DECOY_HELLO"));
+
+    // (g) SSRF guard blocks dialing loopback when allow_private_targets = false.
+    let srv_strict = start_server(
+        ServerConfig {
+            tcp_listen: "127.0.0.1:0".parse().unwrap(),
+            udp_listen: Some("127.0.0.1:0".parse().unwrap()),
+            psk,
+            camouflage: CamouflageMode::Tls,
+            tls_sni: "www.example.com".into(),
+            fallback_addr: None,
+            max_clock_skew_secs: 60,
+            allow_private_targets: false,
+            max_probe_tasks: 32,
+            shaping: fast_shaping(),
+        },
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    let strict_client = MirageTcpClient::new(
+        srv_strict.tcp_addr,
+        psk_key,
+        CamouflageMode::Tls,
+        "www.example.com".into(),
+        fast_shaping(),
+        None,
+    );
+    assert!(
+        strict_client
+            .open_stream(FLAG_TCP_STREAM, TargetAddr::from_socket_addr(echo_addr))
+            .await
+            .is_err(),
+        "SSRF guard must block 127.0.0.1 when allow_private_targets=false"
+    );
+
+    srv_tls.shutdown().await;
+    srv_cap.shutdown().await;
+    srv_none.shutdown().await;
+    srv_strict.shutdown().await;
+}
+
+fn build_expired_client_init(
+    psk: &mirage::crypto::SecretKey,
+    mode: CamouflageMode,
+    sni: &str,
+) -> Vec<u8> {
+    let salt: [u8; 16] = random_bytes().unwrap();
+    let mut body = vec![0u8; 64];
+    fill_random(&mut body[..32]).unwrap();
+    body[32] = 0x00; // TargetAddr::None
+    fill_random(&mut body[33..]).unwrap();
+
+    let mut hdr = [0u8; 32];
+    hdr[0] = PROTOCOL_VERSION;
+    hdr[1] = FLAG_TCP_STREAM;
+    let old_ts = unix_now().saturating_sub(180);
+    hdr[2..10].copy_from_slice(&old_ts.to_be_bytes());
+    hdr[10..12].copy_from_slice(&(body.len() as u16).to_be_bytes());
+    hdr[12..14].copy_from_slice(&31u16.to_be_bytes());
+    fill_random(&mut hdr[14..]).unwrap();
+
+    let (prefix, aad) = prepare_client_camouflage_aad(mode, sni).unwrap();
+    let hk = derive_tcp_client_hdr_key(psk, &salt);
+    let bk = derive_tcp_client_body_key(psk, &salt);
+    let enc_hdr = aead_encrypt(&hk, &seq_to_nonce(0), &aad, &hdr).unwrap();
+    let mut baad = Vec::new();
+    baad.extend_from_slice(&salt);
+    baad.extend_from_slice(&enc_hdr);
+    let enc_body = aead_encrypt(&bk, &seq_to_nonce(1), &baad, &body).unwrap();
+    let mut inner = Vec::new();
+    inner.extend_from_slice(&salt);
+    inner.extend_from_slice(&enc_hdr);
+    inner.extend_from_slice(&enc_body);
+    wrap_client_init(mode, &inner, &prefix, sni).unwrap()
+}
+
+#[test]
+fn mirage_uri_export_and_import_round_trip() {
+    let psk = generate_psk().unwrap();
+    let cfg = ClientConfig {
+        server_tcp: "203.0.113.10:443".into(),
+        server_udp: Some("203.0.113.10:8443".into()),
+        psk: psk.clone(),
+        camouflage: CamouflageMode::Tls,
+        tls_sni: "cdn.example.com".into(),
+        udp_mode: UdpMode::Auto,
+        max_clock_skew_secs: 60,
+        shaping: fast_shaping(),
+        tun: Default::default(),
+    };
+
+    let uri = export_uri(&cfg).unwrap();
+    assert!(uri.starts_with("mirage://"));
+    let parsed = MirageUri::parse(&uri).unwrap();
+    assert_eq!(parsed.psk, psk);
+    assert_eq!(parsed.host, "203.0.113.10");
+    assert_eq!(parsed.tcp_port, 443);
+    assert_eq!(parsed.udp_port, 8443);
+    let imported = parsed.into_client_config();
+    imported.validate().unwrap();
+    assert_eq!(imported.server_tcp, "203.0.113.10:443");
+    assert_eq!(imported.server_udp.as_deref(), Some("203.0.113.10:8443"));
+
+    let sb = export_sing_box(&cfg).unwrap();
+    assert!(!sb.to_ascii_lowercase().contains("socks"));
+    let parsed_json: serde_json::Value = serde_json::from_str(&sb).unwrap();
+    assert_eq!(parsed_json["outbounds"][0]["type"], "mirage");
+    assert_eq!(parsed_json["outbounds"][0]["udp_port"], 8443);
+
+    let mh = export_mihomo(&cfg).unwrap();
+    assert!(!mh.to_ascii_lowercase().contains("socks"));
+    assert!(mh.contains("type: mirage"));
+    assert!(mh.contains("udp-port: 8443"));
+}
+
+#[tokio::test]
+async fn tcp_abrupt_reset_does_not_hang() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = listener.local_addr().unwrap();
+    let (eof_tx, eof_rx) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(async move {
+        if let Ok((mut s, _)) = listener.accept().await {
+            let mut buf = [0u8; 1024];
+            loop {
+                match s.read(&mut buf).await {
+                    Ok(0) | Err(_) => {
+                        let _ = eof_tx.send(());
+                        break;
+                    }
+                    Ok(_) => {}
+                }
+            }
+        }
+    });
+
+    let psk = generate_psk().unwrap();
+    let srv = start_server(
+        ServerConfig {
+            tcp_listen: "127.0.0.1:0".parse().unwrap(),
+            udp_listen: Some("127.0.0.1:0".parse().unwrap()),
+            psk: psk.clone(),
+            camouflage: CamouflageMode::Tls,
+            tls_sni: "www.example.com".into(),
+            fallback_addr: None,
+            max_clock_skew_secs: 60,
+            allow_private_targets: true,
+            max_probe_tasks: 16,
+            shaping: fast_shaping(),
+        },
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+
+    let tcp_client = Arc::new(MirageTcpClient::new(
+        srv.tcp_addr,
+        Arc::new(decode_psk(&psk).unwrap()),
+        CamouflageMode::Tls,
+        "www.example.com".into(),
+        fast_shaping(),
+        None,
+    ));
+
+    let (client_end, proxy_end) = tokio::io::duplex(4096);
+    let proxy_task = tokio::spawn(async move {
+        let _ = tcp_client
+            .proxy_bidirectional(proxy_end, TargetAddr::from_socket_addr(target_addr))
+            .await;
+    });
+
+    let mut c = client_end;
+    c.write_all(b"partial-data").await.unwrap();
+    drop(c); // Abrupt drop without orderly close.
+
+    tokio::time::timeout(Duration::from_secs(2), eof_rx)
+        .await
+        .expect("server must propagate abrupt client drop promptly")
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), proxy_task)
+        .await
+        .expect("proxy task must terminate promptly")
+        .unwrap();
+    srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn udp_auto_failover_resists_replayed_s2c_packets() {
+    let udp_echo = spawn_udp_echo_server().await;
+    let psk = generate_psk().unwrap();
+    let psk_key = Arc::new(decode_psk(&psk).unwrap());
+
+    // Relay UDP socket between client and server so we can capture 1 genuine S2C packet,
+    // then blackhole native UDP while replaying that stale S2C packet.
+    let srv = start_server(
+        ServerConfig {
+            tcp_listen: "127.0.0.1:0".parse().unwrap(),
+            udp_listen: Some("127.0.0.1:0".parse().unwrap()),
+            psk,
+            camouflage: CamouflageMode::Tls,
+            tls_sni: "www.example.com".into(),
+            fallback_addr: None,
+            max_clock_skew_secs: 60,
+            allow_private_targets: true,
+            max_probe_tasks: 16,
+            shaping: fast_shaping(),
+        },
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+
+    let relay = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let relay_addr = relay.local_addr().unwrap();
+    let drop_mode = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (captured_tx, mut captured_rx) = mpsc::channel::<(SocketAddr, Vec<u8>)>(4);
+
+    let r_in = Arc::clone(&relay);
+    let r_drop = Arc::clone(&drop_mode);
+    let srv_udp = srv.udp_addr;
+    let client_outer = Arc::new(tokio::sync::RwLock::new(None::<SocketAddr>));
+    let co_w = Arc::clone(&client_outer);
+    let upstream = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let u_send = Arc::clone(&upstream);
+    tokio::spawn(async move {
+        let mut buf = [0u8; 2048];
+        while let Ok((n, peer)) = r_in.recv_from(&mut buf).await {
+            *co_w.write().await = Some(peer);
+            if !r_drop.load(Ordering::Relaxed) {
+                let _ = u_send.send_to(&buf[..n], srv_udp).await;
+            }
+        }
+    });
+    let r_out = Arc::clone(&relay);
+    let u_recv = Arc::clone(&upstream);
+    let co_r = Arc::clone(&client_outer);
+    let d_out = Arc::clone(&drop_mode);
+    tokio::spawn(async move {
+        let mut buf = [0u8; 2048];
+        while let Ok((n, _)) = u_recv.recv_from(&mut buf).await {
+            if let Some(peer) = *co_r.read().await
+                && !d_out.load(Ordering::Relaxed)
+            {
+                let _ = captured_tx.send((peer, buf[..n].to_vec())).await;
+                let _ = r_out.send_to(&buf[..n], peer).await;
+            }
+        }
+    });
+
+    let tcp_client = Arc::new(MirageTcpClient::new(
+        srv.tcp_addr,
+        Arc::clone(&psk_key),
+        CamouflageMode::Tls,
+        "www.example.com".into(),
+        fast_shaping(),
+        None,
+    ));
+    let shutdown = CancellationToken::new();
+    let udp_auto = MirageUdpClient::with_failover(
+        relay_addr,
+        psk_key,
+        UdpMode::Auto,
+        60,
+        fast_shaping(),
+        None,
+        tcp_client,
+        None,
+        None,
+        3,
+        Duration::from_millis(200),
+        Duration::from_secs(60),
+        shutdown.clone(),
+    )
+    .unwrap();
+    let (tx, mut rx) = mpsc::channel::<UdpReply>(16);
+    let local_ep: SocketAddr = "127.0.0.1:43000".parse().unwrap();
+
+    // 1 genuine packet succeeds and gives us a real S2C packet to replay.
+    udp_auto
+        .send_datagram(1, local_ep, TargetAddr::from_socket_addr(udp_echo), b"ok1", &tx)
+        .await
+        .unwrap();
+    let r1 = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(r1.payload, b"ok1");
+    let (peer_addr, stale_s2c) = captured_rx.recv().await.unwrap();
+
+    // Blackhole native UDP and inject the stale S2C packet before each attempt.
+    drop_mode.store(true, Ordering::Relaxed);
+    for i in 0..3 {
+        let _ = relay.send_to(&stale_s2c, peer_addr).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        udp_auto
+            .send_datagram(
+                1,
+                local_ep,
+                TargetAddr::from_socket_addr(udp_echo),
+                format!("after-replay-{i}").as_bytes(),
+                &tx,
+            )
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    }
+
+    let r2 = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(r2.payload, b"after-replay-2");
+    assert_eq!(
+        udp_auto.active_transport().await,
+        ActiveUdpTransport::OverTcp,
+        "replayed S2C packets must not suppress failover"
+    );
+
+    shutdown.cancel();
+    srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn concurrent_tcp_and_udp_stress() {
+    let (tcp_echo, _) = spawn_tcp_echo_server().await;
+    let udp_echo = spawn_udp_echo_server().await;
+    let psk = generate_psk().unwrap();
+    let psk_key = Arc::new(decode_psk(&psk).unwrap());
+
+    let srv = start_server(
+        ServerConfig {
+            tcp_listen: "127.0.0.1:0".parse().unwrap(),
+            udp_listen: Some("127.0.0.1:0".parse().unwrap()),
+            psk,
+            camouflage: CamouflageMode::Tls,
+            tls_sni: "www.example.com".into(),
+            fallback_addr: None,
+            max_clock_skew_secs: 60,
+            allow_private_targets: true,
+            max_probe_tasks: 64,
+            shaping: fast_shaping(),
+        },
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+
+    let tcp_client = Arc::new(MirageTcpClient::new(
+        srv.tcp_addr,
+        Arc::clone(&psk_key),
+        CamouflageMode::Tls,
+        "www.example.com".into(),
+        fast_shaping(),
+        None,
+    ));
+    let shutdown = CancellationToken::new();
+    let udp_client = MirageUdpClient::new(
+        srv.udp_addr,
+        psk_key,
+        UdpMode::Native,
+        60,
+        fast_shaping(),
+        None,
+        Arc::clone(&tcp_client),
+        None,
+        None,
+        shutdown.clone(),
+    )
+    .unwrap();
+
+    let mut handles = Vec::new();
+    for i in 0..20usize {
+        let tc = Arc::clone(&tcp_client);
+        handles.push(tokio::spawn(async move {
+            let data: Vec<u8> = (0..65536).map(|j| ((i + j) % 253) as u8).collect();
+            let (mut r, mut w) = tc
+                .open_stream(FLAG_TCP_STREAM, TargetAddr::from_socket_addr(tcp_echo))
+                .await
+                .unwrap();
+            let send_data = data.clone();
+            let wt = tokio::spawn(async move {
+                w.write_data_shaped(&send_data).await.unwrap();
+                w.write_close().await.unwrap();
+            });
+            let mut got = Vec::with_capacity(data.len());
+            while let Some((ft, chunk)) = r.read_frame().await.unwrap() {
+                assert_eq!(ft, FrameType::Data);
+                got.extend_from_slice(&chunk);
+            }
+            wt.await.unwrap();
+            assert_eq!(got, data);
+        }));
+    }
+
+    for i in 0..20u16 {
+        let uc = Arc::clone(&udp_client);
+        handles.push(tokio::spawn(async move {
+            let (tx, mut rx) = mpsc::channel::<UdpReply>(16);
+            let local = SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 50000 + i);
+            for seq in 0..5u8 {
+                let msg = format!("u-{i}-{seq}").into_bytes();
+                uc.send_datagram(0, local, TargetAddr::from_socket_addr(udp_echo), &msg, &tx)
+                    .await
+                    .unwrap();
+            }
+            let mut count = 0usize;
+            while count < 5 {
+                let rep = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(rep.payload.starts_with(format!("u-{i}-").as_bytes()));
+                count += 1;
+            }
+        }));
+    }
+
+    for h in handles {
+        h.await.unwrap();
+    }
+
+    shutdown.cancel();
+    srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn udp_large_datagram_oversized_uot_isolation_and_dns_override() {
+    let udp_echo = spawn_udp_echo_server().await;
+    let udp_other = spawn_udp_echo_server().await;
+    let psk = generate_psk().unwrap();
+    let psk_key = Arc::new(decode_psk(&psk).unwrap());
+    let srv = start_server(
+        ServerConfig {
+            tcp_listen: "127.0.0.1:0".parse().unwrap(),
+            udp_listen: Some("127.0.0.1:0".parse().unwrap()),
+            psk,
+            camouflage: CamouflageMode::Tls,
+            tls_sni: "www.example.com".into(),
+            fallback_addr: None,
+            max_clock_skew_secs: 60,
+            allow_private_targets: true,
+            max_probe_tasks: 16,
+            shaping: fast_shaping(),
+        },
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    let tcp_client = Arc::new(MirageTcpClient::new(
+        srv.tcp_addr,
+        Arc::clone(&psk_key),
+        CamouflageMode::Tls,
+        "www.example.com".into(),
+        fast_shaping(),
+        None,
+    ));
+
+    let large_payload: Vec<u8> = (0..4000usize).map(|i| (i % 251) as u8).collect();
+    let shutdown = CancellationToken::new();
+
+    // 1. Large 4000B EDNS0-style datagram over Native UDP + non-blocking full reply channel isolation.
+    let tun_peer = std::net::Ipv4Addr::new(10, 88, 0, 1);
+    let udp_native = MirageUdpClient::new(
+        srv.udp_addr,
+        Arc::clone(&psk_key),
+        UdpMode::Native,
+        60,
+        fast_shaping(),
+        None,
+        Arc::clone(&tcp_client),
+        Some(tun_peer),
+        Some(udp_echo),
+        shutdown.clone(),
+    )
+    .unwrap();
+    let (tx_full, mut rx_full) = mpsc::channel::<UdpReply>(1);
+    let scope_blocked = udp_native.alloc_scope_id();
+    let scope_healthy = udp_native.alloc_scope_id();
+    let (tx_ok, mut rx_ok) = mpsc::channel::<UdpReply>(8);
+
+    // Fill scope_blocked's channel (capacity 1) without draining it.
+    tx_full
+        .send(UdpReply {
+            payload: b"fill".to_vec(),
+            remote: udp_echo,
+            local: "127.0.0.1:44000".parse().unwrap(),
+        })
+        .await
+        .unwrap();
+    udp_native
+        .send_datagram(
+            scope_blocked,
+            "127.0.0.1:44000".parse().unwrap(),
+            TargetAddr::from_socket_addr(udp_echo),
+            b"dropped-when-full",
+            &tx_full,
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // Healthy scope must still receive the 4000B reply immediately without head-of-line blocking.
+    udp_native
+        .send_datagram(
+            scope_healthy,
+            "127.0.0.1:44001".parse().unwrap(),
+            TargetAddr::from_socket_addr(udp_echo),
+            &large_payload,
+            &tx_ok,
+        )
+        .await
+        .unwrap();
+    let rep_native = tokio::time::timeout(Duration::from_secs(3), rx_ok.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rep_native.payload, large_payload);
+    assert_eq!(rx_full.recv().await.unwrap().payload, b"fill");
+
+    // 2. dns_override must rewrite ONLY replies from udp_echo, not replies from udp_other.
+    let (tx_dns, mut rx_dns) = mpsc::channel::<UdpReply>(8);
+    let local_dns: SocketAddr = "127.0.0.1:44002".parse().unwrap();
+    udp_native
+        .send_datagram(
+            0,
+            local_dns,
+            TargetAddr::V4(tun_peer, 53),
+            b"dns-q",
+            &tx_dns,
+        )
+        .await
+        .unwrap();
+    let dns_rep = tokio::time::timeout(Duration::from_secs(3), rx_dns.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(dns_rep.remote, SocketAddr::new(tun_peer.into(), 53));
+
+    udp_native
+        .send_datagram(
+            0,
+            local_dns,
+            TargetAddr::from_socket_addr(udp_other),
+            b"other-udp",
+            &tx_dns,
+        )
+        .await
+        .unwrap();
+    let other_rep = tokio::time::timeout(Duration::from_secs(3), rx_dns.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(other_rep.remote, udp_other);
+
+    // 3. Large 4000B datagram over UoT + oversized (>16384B) rejected without killing tunnel.
+    let udp_uot = MirageUdpClient::new(
+        srv.udp_addr,
+        psk_key,
+        UdpMode::OverTcp,
+        60,
+        fast_shaping(),
+        None,
+        tcp_client,
+        None,
+        None,
+        shutdown.clone(),
+    )
+    .unwrap();
+    let (tx_uot, mut rx_uot) = mpsc::channel::<UdpReply>(8);
+    let oversized = vec![0xabu8; 17000];
+    assert!(
+        udp_uot
+            .send_datagram(
+                1,
+                "127.0.0.1:45000".parse().unwrap(),
+                TargetAddr::from_socket_addr(udp_echo),
+                &oversized,
+                &tx_uot,
+            )
+            .await
+            .is_err(),
+        "oversized UoT datagram must be rejected"
+    );
+    udp_uot
+        .send_datagram(
+            1,
+            "127.0.0.1:45000".parse().unwrap(),
+            TargetAddr::from_socket_addr(udp_echo),
+            &large_payload,
+            &tx_uot,
+        )
+        .await
+        .unwrap();
+    let rep_uot = tokio::time::timeout(Duration::from_secs(3), rx_uot.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rep_uot.payload, large_payload);
+
+    shutdown.cancel();
+    srv.shutdown().await;
+}

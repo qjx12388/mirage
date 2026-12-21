@@ -1,0 +1,298 @@
+package mirage
+
+import (
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"math"
+	"net"
+	"net/url"
+	"strconv"
+	"strings"
+)
+
+type CamouflageMode string
+
+const (
+	ModeTLS       CamouflageMode = "tls"
+	ModePrintable CamouflageMode = "printable"
+	ModeNone      CamouflageMode = "none"
+)
+
+type UDPMode string
+
+const (
+	UDPAuto    UDPMode = "auto"
+	UDPNative  UDPMode = "native"
+	UDPOverTCP UDPMode = "over_tcp"
+)
+
+type ShapingConfig struct {
+	EarlyFramesMin int
+	EarlyFramesMax int
+	EarlyChunkMin  int
+	EarlyChunkMax  int
+	BulkChunkMin   int
+	BulkChunkMax   int
+	EarlyPadMin    int
+	EarlyPadMax    int
+	BulkPadMax     int
+	JitterMaxMS    int
+	ChaffProb      float64
+	UDPMaxWireSize int
+	UDPPadMax      int
+}
+
+func DefaultShapingConfig() ShapingConfig {
+	return ShapingConfig{
+		EarlyFramesMin: 4,
+		EarlyFramesMax: 10,
+		EarlyChunkMin:  128,
+		EarlyChunkMax:  1400,
+		BulkChunkMin:   4096,
+		BulkChunkMax:   16384,
+		EarlyPadMin:    48,
+		EarlyPadMax:    512,
+		BulkPadMax:     48,
+		JitterMaxMS:    12,
+		ChaffProb:      0.15,
+		UDPMaxWireSize: 1280,
+		UDPPadMax:      96,
+	}
+}
+
+type Config struct {
+	ServerHost       string
+	TCPPort          uint16
+	UDPPort          uint16
+	PSK              [32]byte
+	PSKBase64        string
+	Camouflage       CamouflageMode
+	TLSSNI           string
+	UDPMode          UDPMode
+	MaxClockSkewSecs uint64
+	Shaping          ShapingConfig
+	Tag              string
+}
+
+func (c *Config) TCPAddr() string {
+	return net.JoinHostPort(c.ServerHost, strconv.Itoa(int(c.TCPPort)))
+}
+
+func (c *Config) UDPAddr() string {
+	p := c.UDPPort
+	if p == 0 {
+		p = c.TCPPort
+	}
+	return net.JoinHostPort(c.ServerHost, strconv.Itoa(int(p)))
+}
+
+func DecodePSK(encoded string) ([32]byte, error) {
+	var out [32]byte
+	trimmed := strings.TrimSpace(encoded)
+	raw, err := base64.RawURLEncoding.DecodeString(trimmed)
+	if err != nil {
+		raw, err = base64.StdEncoding.DecodeString(trimmed)
+		if err != nil {
+			return out, fmt.Errorf("mirage: invalid base64 PSK: %w", err)
+		}
+	}
+	if len(raw) != 32 {
+		return out, fmt.Errorf("mirage: PSK must be 32 bytes, got %d", len(raw))
+	}
+	copy(out[:], raw)
+	return out, nil
+}
+
+// ParseURI parses an official `mirage://<psk>@<host>:<port>?camo=tls&sni=...&udp=auto[#tag]` URI.
+func ParseURI(raw string) (*Config, error) {
+	trimmed := strings.TrimSpace(raw)
+	if !strings.HasPrefix(trimmed, "mirage://") {
+		return nil, errors.New("mirage: URI must start with mirage://")
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return nil, fmt.Errorf("mirage: invalid URI: %w", err)
+	}
+	if u.User == nil || u.User.Username() == "" {
+		return nil, errors.New("mirage: URI missing PSK")
+	}
+	pskStr := u.User.Username()
+	psk, err := DecodePSK(pskStr)
+	if err != nil {
+		return nil, err
+	}
+	host := u.Hostname()
+	portStr := u.Port()
+	if host == "" || portStr == "" {
+		return nil, errors.New("mirage: URI missing host or port")
+	}
+	portNum, err := strconv.Atoi(portStr)
+	if err != nil || portNum <= 0 || portNum > 65535 {
+		return nil, fmt.Errorf("mirage: invalid port %q", portStr)
+	}
+	udpPort := uint16(portNum)
+	q := u.Query()
+
+	camo := ModeTLS
+	if v := q.Get("camo"); v != "" {
+		switch strings.ToLower(v) {
+		case "tls":
+			camo = ModeTLS
+		case "printable":
+			camo = ModePrintable
+		case "none":
+			camo = ModeNone
+		default:
+			return nil, fmt.Errorf("mirage: invalid camo mode %q", v)
+		}
+	}
+
+	sni := "www.example.com"
+	if v := q.Get("sni"); v != "" {
+		sni = v
+	}
+
+	udpMode := UDPAuto
+	if v := q.Get("udp"); v != "" {
+		switch strings.ToLower(v) {
+		case "auto":
+			udpMode = UDPAuto
+		case "native":
+			udpMode = UDPNative
+		case "over_tcp":
+			udpMode = UDPOverTCP
+		default:
+			return nil, fmt.Errorf("mirage: invalid udp mode %q", v)
+		}
+	}
+
+	if v := q.Get("udp_port"); v != "" {
+		up, err := strconv.Atoi(v)
+		if err != nil || up <= 0 || up > 65535 {
+			return nil, fmt.Errorf("mirage: invalid udp_port %q", v)
+		}
+		udpPort = uint16(up)
+	}
+
+	cfg := &Config{
+		ServerHost:       host,
+		TCPPort:          uint16(portNum),
+		UDPPort:          udpPort,
+		PSK:              psk,
+		PSKBase64:        base64.RawURLEncoding.EncodeToString(psk[:]),
+		Camouflage:       camo,
+		TLSSNI:           sni,
+		UDPMode:          udpMode,
+		MaxClockSkewSecs: 60,
+		Shaping:          DefaultShapingConfig(),
+		Tag:              u.Fragment,
+	}
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	return cfg, nil
+}
+
+func (s ShapingConfig) Validate() error {
+	if s.EarlyFramesMin < 0 || s.EarlyFramesMin > s.EarlyFramesMax {
+		return errors.New("mirage: early_frames_min must be >= 0 and <= early_frames_max")
+	}
+	if s.EarlyChunkMin <= 0 || s.EarlyChunkMin > s.EarlyChunkMax || s.EarlyChunkMax > maxFramePayload {
+		return errors.New("mirage: invalid early_chunk_min/early_chunk_max")
+	}
+	if s.BulkChunkMin <= 0 || s.BulkChunkMin > s.BulkChunkMax || s.BulkChunkMax > maxFramePayload {
+		return errors.New("mirage: invalid bulk_chunk_min/bulk_chunk_max")
+	}
+	if s.EarlyPadMin < 0 || s.EarlyPadMin > s.EarlyPadMax || s.EarlyPadMax > maxFramePad || s.BulkPadMax < 0 || s.BulkPadMax > maxFramePad {
+		return errors.New("mirage: invalid padding bounds")
+	}
+	if s.JitterMaxMS < 0 {
+		return errors.New("mirage: jitter_max_ms must be >= 0")
+	}
+	if math.IsNaN(s.ChaffProb) || s.ChaffProb < 0 || s.ChaffProb > 1 {
+		return errors.New("mirage: chaff_prob must be in [0.0, 1.0]")
+	}
+	if s.UDPMaxWireSize < 256 || s.UDPMaxWireSize > 1500 {
+		return errors.New("mirage: udp_max_wire_size must be in [256, 1500]")
+	}
+	if s.UDPPadMax < 0 || s.UDPPadMax > 512 {
+		return errors.New("mirage: udp_pad_max must be in [0, 512]")
+	}
+	return nil
+}
+
+func validateSNI(sni string) error {
+	if len(sni) == 0 || len(sni) > 253 {
+		return errors.New("mirage: tls_sni must be non-empty ASCII domain <= 253 bytes")
+	}
+	for _, label := range strings.Split(sni, ".") {
+		if len(label) == 0 || len(label) > 63 {
+			return errors.New("mirage: tls_sni contains invalid label length")
+		}
+		for i := 0; i < len(label); i++ {
+			b := label[i]
+			ok := (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
+			if !ok {
+				return errors.New("mirage: tls_sni contains invalid character")
+			}
+		}
+	}
+	return nil
+}
+
+func (c *Config) Validate() error {
+	if strings.TrimSpace(c.ServerHost) == "" {
+		return errors.New("mirage: missing server host")
+	}
+	if c.TCPPort == 0 {
+		return errors.New("mirage: invalid tcp port 0")
+	}
+	switch c.Camouflage {
+	case ModeTLS, ModePrintable, ModeNone:
+	default:
+		return fmt.Errorf("mirage: invalid camo mode %q", c.Camouflage)
+	}
+	switch c.UDPMode {
+	case UDPAuto, UDPNative, UDPOverTCP:
+	default:
+		return fmt.Errorf("mirage: invalid udp mode %q", c.UDPMode)
+	}
+	if err := validateSNI(c.TLSSNI); err != nil {
+		return err
+	}
+	if c.MaxClockSkewSecs > 600 {
+		return errors.New("mirage: max_clock_skew_secs must be in [1, 600]")
+	}
+	if c.Shaping != (ShapingConfig{}) {
+		if err := c.Shaping.Validate(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (c *Config) EncodeURI() string {
+	psk := base64.RawURLEncoding.EncodeToString(c.PSK[:])
+	host := c.ServerHost
+	if strings.Contains(host, ":") && !strings.HasPrefix(host, "[") {
+		host = "[" + host + "]"
+	}
+	camo := c.Camouflage
+	if camo == "" {
+		camo = ModeTLS
+	}
+	udpMode := c.UDPMode
+	if udpMode == "" {
+		udpMode = UDPAuto
+	}
+	s := fmt.Sprintf("mirage://%s@%s:%d?camo=%s&sni=%s&udp=%s",
+		psk, host, c.TCPPort, camo, url.QueryEscape(c.TLSSNI), udpMode)
+	if c.UDPPort != 0 && c.UDPPort != c.TCPPort {
+		s += fmt.Sprintf("&udp_port=%d", c.UDPPort)
+	}
+	if c.Tag != "" {
+		s += "#" + url.PathEscape(c.Tag)
+	}
+	return s
+}

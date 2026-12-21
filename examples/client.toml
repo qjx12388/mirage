@@ -1,0 +1,44 @@
+# Mirage v1 Client Configuration (local machine)
+# Replace placeholder PSK with output of: mirage keygen
+
+server_tcp = "203.0.113.10:30443"
+server_udp = "203.0.113.10:30443"
+psk = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+
+# Must match server camouflage mode
+camouflage = "tls"
+tls_sni = "www.example.com"
+
+# UDP transport: "auto" (native with UDP-over-TCP failover), "native", or "over_tcp"
+udp_mode = "auto"
+max_clock_skew_secs = 60
+
+[tun]
+enabled = true
+# Omit `name` on macOS to auto-assign an unused utunN interface
+# name = "utun8"
+address = "10.88.0.2"
+peer = "10.88.0.1"
+prefix_len = 24
+mtu = 1400
+# Defaults to false so system routes are never altered silently.
+# Pass `--auto-route` or set true (with sudo) for split-default capture.
+auto_route = false
+# Optional: rewrite DNS queries sent to `tun.peer:53` to an external resolver
+# dns_override = "1.1.1.1:53"
+bypass_cidrs = []
+
+[shaping]
+early_frames_min = 4
+early_frames_max = 10
+early_chunk_min = 128
+early_chunk_max = 1400
+bulk_chunk_min = 4096
+bulk_chunk_max = 16384
+early_pad_min = 48
+early_pad_max = 512
+bulk_pad_max = 48
+jitter_max_ms = 12
+chaff_prob = 0.15
+udp_max_wire_size = 1280
+udp_pad_max = 96

@@ -1,0 +1,102 @@
+pub mod fallback;
+pub mod tcp;
+pub mod udp;
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use tokio::net::{TcpListener, UdpSocket};
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+use tracing::info;
+
+use crate::Result;
+use crate::config::{ServerConfig, decode_psk};
+use crate::replay::ReplayCache;
+
+pub struct ServerHandle {
+    pub tcp_addr: SocketAddr,
+    pub udp_addr: SocketAddr,
+    pub shutdown: CancellationToken,
+    tcp_task: JoinHandle<()>,
+    udp_task: JoinHandle<()>,
+}
+
+impl ServerHandle {
+    pub async fn wait(self) {
+        let _ = tokio::join!(self.tcp_task, self.udp_task);
+    }
+
+    pub async fn shutdown(self) {
+        self.shutdown.cancel();
+        let _ = tokio::join!(self.tcp_task, self.udp_task);
+    }
+}
+
+pub async fn start_server(cfg: ServerConfig, shutdown: CancellationToken) -> Result<ServerHandle> {
+    cfg.validate()?;
+    let psk = Arc::new(decode_psk(&cfg.psk)?);
+    let tcp_listener = TcpListener::bind(cfg.tcp_listen).await?;
+    let tcp_addr = tcp_listener.local_addr()?;
+
+    let udp_socket = Arc::new(UdpSocket::bind(cfg.effective_udp_listen()).await?);
+    let udp_addr = udp_socket.local_addr()?;
+
+    let replay_cache = Arc::new(ReplayCache::with_window_secs(cfg.max_clock_skew_secs));
+    let cfg_arc = Arc::new(cfg);
+
+    info!(
+        "Mirage server listening: TCP={tcp_addr}, UDP={udp_addr}, camouflage={}, fallback={:?}, allow_private={}",
+        cfg_arc.camouflage.as_str(),
+        cfg_arc.fallback_addr,
+        cfg_arc.allow_private_targets
+    );
+
+    let tcp_task = tokio::spawn(tcp::run_tcp_server(
+        tcp_listener,
+        Arc::clone(&cfg_arc),
+        Arc::clone(&psk),
+        Arc::clone(&replay_cache),
+        shutdown.clone(),
+    ));
+    let udp_task = tokio::spawn(udp::run_udp_server(
+        udp_socket,
+        cfg_arc,
+        psk,
+        replay_cache,
+        shutdown.clone(),
+    ));
+
+    Ok(ServerHandle {
+        tcp_addr,
+        udp_addr,
+        shutdown,
+        tcp_task,
+        udp_task,
+    })
+}
+
+pub async fn run_server(cfg: ServerConfig) -> Result<()> {
+    let shutdown = CancellationToken::new();
+    let handle = start_server(cfg, shutdown.clone()).await?;
+    wait_for_shutdown_signal().await;
+    info!("shutting down Mirage server");
+    handle.shutdown().await;
+    Ok(())
+}
+
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm = signal(SignalKind::terminate()).expect("SIGTERM handler");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {},
+            _ = sigterm.recv() => {},
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}

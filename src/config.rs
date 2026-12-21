@@ -1,0 +1,520 @@
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::Path;
+
+use base64::Engine;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use serde::{Deserialize, Serialize};
+
+use crate::crypto::{SecretKey, random_bytes};
+use crate::{MirageError, Result};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CamouflageMode {
+    #[default]
+    Tls,
+    Printable,
+    None,
+}
+
+impl CamouflageMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            CamouflageMode::Tls => "tls",
+            CamouflageMode::Printable => "printable",
+            CamouflageMode::None => "none",
+        }
+    }
+
+    pub fn parse_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "tls" => Ok(CamouflageMode::Tls),
+            "printable" => Ok(CamouflageMode::Printable),
+            "none" => Ok(CamouflageMode::None),
+            other => Err(MirageError::Config(format!(
+                "invalid camouflage mode: {other}"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UdpMode {
+    #[default]
+    Auto,
+    Native,
+    OverTcp,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ShapingConfig {
+    pub early_frames_min: usize,
+    pub early_frames_max: usize,
+    pub early_chunk_min: usize,
+    pub early_chunk_max: usize,
+    pub bulk_chunk_min: usize,
+    pub bulk_chunk_max: usize,
+    pub early_pad_min: usize,
+    pub early_pad_max: usize,
+    pub bulk_pad_max: usize,
+    pub jitter_max_ms: u64,
+    pub chaff_prob: f64,
+    pub udp_max_wire_size: usize,
+    pub udp_pad_max: usize,
+}
+
+impl Default for ShapingConfig {
+    fn default() -> Self {
+        Self {
+            early_frames_min: 4,
+            early_frames_max: 10,
+            early_chunk_min: 128,
+            early_chunk_max: 1400,
+            bulk_chunk_min: 4096,
+            bulk_chunk_max: 16384,
+            early_pad_min: 48,
+            early_pad_max: 512,
+            bulk_pad_max: 48,
+            jitter_max_ms: 12,
+            chaff_prob: 0.15,
+            udp_max_wire_size: 1280,
+            udp_pad_max: 96,
+        }
+    }
+}
+
+impl ShapingConfig {
+    pub fn validate(&self) -> Result<()> {
+        if self.early_frames_min > self.early_frames_max {
+            return Err(MirageError::Config(
+                "early_frames_min must be <= early_frames_max".into(),
+            ));
+        }
+        if self.early_chunk_min == 0 || self.early_chunk_min > self.early_chunk_max {
+            return Err(MirageError::Config(
+                "invalid early_chunk_min/early_chunk_max".into(),
+            ));
+        }
+        if self.early_chunk_max > crate::protocol::MAX_FRAME_PAYLOAD
+            || self.bulk_chunk_max > crate::protocol::MAX_FRAME_PAYLOAD
+        {
+            return Err(MirageError::Config(format!(
+                "chunk_max must be <= {}",
+                crate::protocol::MAX_FRAME_PAYLOAD
+            )));
+        }
+        if self.bulk_chunk_min == 0 || self.bulk_chunk_min > self.bulk_chunk_max {
+            return Err(MirageError::Config(
+                "invalid bulk_chunk_min/bulk_chunk_max".into(),
+            ));
+        }
+        if self.early_pad_min > self.early_pad_max
+            || self.early_pad_max > crate::protocol::MAX_FRAME_PAD
+            || self.bulk_pad_max > crate::protocol::MAX_FRAME_PAD
+        {
+            return Err(MirageError::Config(format!(
+                "padding bounds must be ordered and <= {}",
+                crate::protocol::MAX_FRAME_PAD
+            )));
+        }
+        if !(0.0..=1.0).contains(&self.chaff_prob) {
+            return Err(MirageError::Config(
+                "chaff_prob must be in [0.0, 1.0]".into(),
+            ));
+        }
+        if self.udp_max_wire_size < 256 || self.udp_max_wire_size > 1500 {
+            return Err(MirageError::Config(
+                "udp_max_wire_size must be in [256, 1500]".into(),
+            ));
+        }
+        if self.udp_pad_max > 512 {
+            return Err(MirageError::Config("udp_pad_max must be <= 512".into()));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServerConfig {
+    pub tcp_listen: SocketAddr,
+    #[serde(default)]
+    pub udp_listen: Option<SocketAddr>,
+    pub psk: String,
+    #[serde(default)]
+    pub camouflage: CamouflageMode,
+    #[serde(default = "default_tls_sni")]
+    pub tls_sni: String,
+    #[serde(default)]
+    pub fallback_addr: Option<String>,
+    #[serde(default = "default_max_clock_skew")]
+    pub max_clock_skew_secs: u64,
+    #[serde(default)]
+    pub allow_private_targets: bool,
+    #[serde(default = "default_max_probe_tasks")]
+    pub max_probe_tasks: usize,
+    #[serde(default)]
+    pub shaping: ShapingConfig,
+}
+
+impl ServerConfig {
+    pub fn load(path: impl AsRef<Path>) -> Result<Self> {
+        let text = std::fs::read_to_string(path)?;
+        let cfg: Self = toml::from_str(&text)
+            .map_err(|e| MirageError::Config(format!("failed to parse server config: {e}")))?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub fn effective_udp_listen(&self) -> SocketAddr {
+        self.udp_listen.unwrap_or(self.tcp_listen)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        let _ = decode_psk(&self.psk)?;
+        if self.max_clock_skew_secs == 0 || self.max_clock_skew_secs > 600 {
+            return Err(MirageError::Config(
+                "max_clock_skew_secs must be in [1, 600]".into(),
+            ));
+        }
+        if self.max_probe_tasks == 0 {
+            return Err(MirageError::Config("max_probe_tasks must be >= 1".into()));
+        }
+        validate_sni(&self.tls_sni)?;
+        self.shaping.validate()?;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TunConfig {
+    pub enabled: bool,
+    pub name: Option<String>,
+    pub address: Ipv4Addr,
+    pub peer: Ipv4Addr,
+    pub prefix_len: u8,
+    pub mtu: u16,
+    pub auto_route: bool,
+    pub outbound_interface: Option<String>,
+    pub dns_override: Option<SocketAddr>,
+    pub bypass_cidrs: Vec<String>,
+}
+
+impl Default for TunConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            name: None,
+            address: Ipv4Addr::new(10, 88, 0, 2),
+            peer: Ipv4Addr::new(10, 88, 0, 1),
+            prefix_len: 24,
+            mtu: 1400,
+            auto_route: false,
+            outbound_interface: None,
+            dns_override: None,
+            bypass_cidrs: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClientConfig {
+    pub server_tcp: String,
+    #[serde(default)]
+    pub server_udp: Option<String>,
+    pub psk: String,
+    #[serde(default)]
+    pub camouflage: CamouflageMode,
+    #[serde(default = "default_tls_sni")]
+    pub tls_sni: String,
+    #[serde(default)]
+    pub udp_mode: UdpMode,
+    #[serde(default = "default_max_clock_skew")]
+    pub max_clock_skew_secs: u64,
+    #[serde(default)]
+    pub shaping: ShapingConfig,
+    #[serde(default)]
+    pub tun: TunConfig,
+}
+
+impl ClientConfig {
+    pub fn load(path: impl AsRef<Path>) -> Result<Self> {
+        let text = std::fs::read_to_string(path)?;
+        let cfg: Self = toml::from_str(&text)
+            .map_err(|e| MirageError::Config(format!("failed to parse client config: {e}")))?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub fn effective_server_udp(&self) -> &str {
+        self.server_udp.as_deref().unwrap_or(&self.server_tcp)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        let _ = decode_psk(&self.psk)?;
+        let _ = crate::uri::split_endpoint(&self.server_tcp)?;
+        if let Some(udp) = &self.server_udp {
+            let _ = crate::uri::split_endpoint(udp)?;
+        }
+        validate_sni(&self.tls_sni)?;
+        if self.max_clock_skew_secs == 0 || self.max_clock_skew_secs > 600 {
+            return Err(MirageError::Config(
+                "max_clock_skew_secs must be in [1, 600]".into(),
+            ));
+        }
+        if self.tun.mtu < 576 || self.tun.mtu > 9000 {
+            return Err(MirageError::Config("tun.mtu must be in [576, 9000]".into()));
+        }
+        if self.tun.prefix_len == 0 || self.tun.prefix_len > 32 {
+            return Err(MirageError::Config(
+                "tun.prefix_len must be in [1, 32]".into(),
+            ));
+        }
+        for cidr in &self.tun.bypass_cidrs {
+            let _ = parse_ipv4_cidr(cidr)?;
+        }
+        self.shaping.validate()?;
+        Ok(())
+    }
+}
+
+fn default_tls_sni() -> String {
+    "www.example.com".to_string()
+}
+
+fn default_max_clock_skew() -> u64 {
+    60
+}
+
+fn default_max_probe_tasks() -> usize {
+    256
+}
+
+pub fn validate_sni(sni: &str) -> Result<()> {
+    if sni.is_empty() || sni.len() > 253 || !sni.is_ascii() {
+        return Err(MirageError::Config(
+            "tls_sni must be non-empty ASCII domain <= 253 bytes".into(),
+        ));
+    }
+    for label in sni.split('.') {
+        if label.is_empty()
+            || label.len() > 63
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return Err(MirageError::Config(format!(
+                "tls_sni contains invalid label in '{sni}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
+pub fn generate_psk() -> Result<String> {
+    let key: [u8; 32] = random_bytes()?;
+    Ok(URL_SAFE_NO_PAD.encode(key))
+}
+
+pub fn decode_psk(encoded: &str) -> Result<SecretKey> {
+    let trimmed = encoded.trim();
+    let bytes = URL_SAFE_NO_PAD
+        .decode(trimmed)
+        .or_else(|_| STANDARD.decode(trimmed))
+        .map_err(|e| MirageError::Config(format!("invalid base64 PSK: {e}")))?;
+    if bytes.len() != 32 {
+        return Err(MirageError::Config(format!(
+            "PSK must decode to 32 bytes, got {}",
+            bytes.len()
+        )));
+    }
+    let mut arr = [0u8; 32];
+    arr.copy_from_slice(&bytes);
+    Ok(SecretKey::from_bytes(arr))
+}
+
+pub fn parse_ipv4_cidr(cidr: &str) -> Result<(Ipv4Addr, u8)> {
+    let (ip_str, prefix_str) = cidr
+        .split_once('/')
+        .ok_or_else(|| MirageError::Config(format!("invalid CIDR: {cidr}")))?;
+    let ip: Ipv4Addr = ip_str
+        .parse()
+        .map_err(|e| MirageError::Config(format!("invalid CIDR IP '{cidr}': {e}")))?;
+    let prefix: u8 = prefix_str
+        .parse()
+        .map_err(|e| MirageError::Config(format!("invalid CIDR prefix '{cidr}': {e}")))?;
+    if prefix > 32 {
+        return Err(MirageError::Config(format!(
+            "invalid IPv4 prefix length in '{cidr}'"
+        )));
+    }
+    Ok((ip, prefix))
+}
+
+pub fn ipv4_in_cidr(ip: Ipv4Addr, net: Ipv4Addr, prefix: u8) -> bool {
+    if prefix == 0 {
+        return true;
+    }
+    let mask = u32::MAX << (32 - prefix);
+    (u32::from(ip) & mask) == (u32::from(net) & mask)
+}
+
+/// Blocks loopback, link-local, RFC1918, CGNAT, multicast, broadcast,
+/// documentation, and IPv6 ULA / IPv4-mapped private addresses unless allowed.
+pub fn is_target_ip_allowed(ip: IpAddr, allow_private: bool) -> bool {
+    if allow_private {
+        return true;
+    }
+    match ip {
+        IpAddr::V4(v4) => is_public_ipv4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_public_ipv4(mapped);
+            }
+            is_public_ipv6(v6)
+        }
+    }
+}
+
+fn is_public_ipv4(v4: Ipv4Addr) -> bool {
+    let octets = v4.octets();
+    let is_cgnat = octets[0] == 100 && (64..=127).contains(&octets[1]);
+    let is_benchmark = octets[0] == 198 && (18..=19).contains(&octets[1]);
+    let is_doc = (octets[0] == 192 && octets[1] == 0 && octets[2] == 2)
+        || (octets[0] == 198 && octets[1] == 51 && octets[2] == 100)
+        || (octets[0] == 203 && octets[1] == 0 && octets[2] == 113);
+    let is_reserved = octets[0] >= 240;
+
+    !(v4.is_private()
+        || v4.is_loopback()
+        || v4.is_link_local()
+        || v4.is_broadcast()
+        || v4.is_multicast()
+        || v4.is_unspecified()
+        || octets[0] == 0
+        || is_cgnat
+        || is_benchmark
+        || is_doc
+        || is_reserved)
+}
+
+fn is_public_ipv6(v6: Ipv6Addr) -> bool {
+    let segs = v6.segments();
+    let is_ipv4_compat = segs[..6] == [0; 6];
+    let is_ula = (segs[0] & 0xfe00) == 0xfc00;
+    let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
+    let is_site_local = (segs[0] & 0xffc0) == 0xfec0;
+    let is_discard = segs[0] == 0x0100 && segs[1..4] == [0; 3];
+    let is_doc = segs[0] == 0x2001 && segs[1] == 0x0db8;
+    let is_non_public_nat64 = segs[0] == 0x0064
+        && segs[1] == 0xff9b
+        && segs[2..6] == [0; 4]
+        && !is_public_ipv4(Ipv4Addr::new(
+            (segs[6] >> 8) as u8,
+            segs[6] as u8,
+            (segs[7] >> 8) as u8,
+            segs[7] as u8,
+        ));
+    !(v6.is_loopback()
+        || v6.is_unspecified()
+        || v6.is_multicast()
+        || is_ipv4_compat
+        || is_ula
+        || is_link_local
+        || is_site_local
+        || is_discard
+        || is_doc
+        || is_non_public_nat64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn psk_round_trip_and_validation() {
+        let psk = generate_psk().unwrap();
+        assert_eq!(psk.len(), 43);
+        let k1 = decode_psk(&psk).unwrap();
+        let std_b64 = STANDARD.encode(k1.as_bytes());
+        let k2 = decode_psk(&std_b64).unwrap();
+        assert_eq!(k1.as_bytes(), k2.as_bytes());
+
+        assert!(decode_psk("not-valid-base64!!!").is_err());
+        assert!(decode_psk(&URL_SAFE_NO_PAD.encode([1u8; 16])).is_err());
+    }
+
+    #[test]
+    fn ssrf_target_ip_guard() {
+        let blocked = [
+            "127.0.0.1",
+            "10.0.0.1",
+            "172.16.5.4",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "0.0.0.0",
+            "224.0.0.1",
+            "255.255.255.255",
+            "::1",
+            "::127.0.0.1",
+            "fc00::1",
+            "fd12::1",
+            "fe80::1",
+            "fec0::1",
+            "100::1",
+            "64:ff9b::10.0.0.1",
+            "::ffff:127.0.0.1",
+            "::ffff:10.0.0.5",
+        ];
+        for s in blocked {
+            let ip: IpAddr = s.parse().unwrap();
+            assert!(!is_target_ip_allowed(ip, false), "should block {s}");
+            assert!(is_target_ip_allowed(ip, true), "should allow {s} when opt-in");
+        }
+        let allowed = ["1.1.1.1", "8.8.8.8", "93.184.216.34", "2606:4700:4700::1111"];
+        for s in allowed {
+            let ip: IpAddr = s.parse().unwrap();
+            assert!(is_target_ip_allowed(ip, false), "should allow {s}");
+        }
+    }
+
+    #[test]
+    fn cidr_matching() {
+        let (net, prefix) = parse_ipv4_cidr("10.88.0.0/24").unwrap();
+        assert!(ipv4_in_cidr(Ipv4Addr::new(10, 88, 0, 5), net, prefix));
+        assert!(!ipv4_in_cidr(Ipv4Addr::new(10, 89, 0, 5), net, prefix));
+    }
+
+    #[test]
+    fn sni_and_client_endpoints_validation() {
+        assert!(validate_sni("cdn.example-1.com").is_ok());
+        assert!(validate_sni("evil.com\"\n  injected: true").is_err());
+        assert!(validate_sni("bad..example.com").is_err());
+        assert!(validate_sni(".example.com").is_err());
+        assert!(validate_sni(&format!("{}.com", "a".repeat(64))).is_err());
+
+        let base = ClientConfig {
+            server_tcp: "203.0.113.10:443".into(),
+            server_udp: None,
+            psk: generate_psk().unwrap(),
+            camouflage: CamouflageMode::Tls,
+            tls_sni: "www.example.com".into(),
+            udp_mode: UdpMode::Auto,
+            max_clock_skew_secs: 60,
+            shaping: ShapingConfig::default(),
+            tun: TunConfig::default(),
+        };
+        assert!(base.validate().is_ok());
+
+        let mut bad_tcp = base.clone();
+        bad_tcp.server_tcp = "not-an-endpoint".into();
+        assert!(bad_tcp.validate().is_err());
+
+        let mut bad_udp = base;
+        bad_udp.server_udp = Some("2001:db8::1:443".into());
+        assert!(bad_udp.validate().is_err());
+    }
+}

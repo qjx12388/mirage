@@ -1,0 +1,1105 @@
+use std::net::{Ipv4Addr, Ipv6Addr};
+use std::pin::Pin;
+use std::task::{Context, Poll};
+
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio_util::sync::CancellationToken;
+use x25519_dalek::EphemeralSecret;
+
+use crate::config::{CamouflageMode, ShapingConfig};
+use crate::crypto::{
+    AEAD_TAG_LEN, NONCE24_LEN, SALT16_LEN, SecretKey, SessionKeys, aead_decrypt, aead_encrypt,
+    derive_session_keys, derive_tcp_client_body_key, derive_tcp_client_hdr_key,
+    derive_tcp_server_key, derive_udp_epoch_key, fill_random, random_bytes, random_range_usize,
+    rekey_direction, seq_to_nonce, x25519_dh, x25519_keypair, xaead_decrypt, xaead_encrypt,
+};
+use crate::obfs::{
+    SessionMorphProfile, prepare_client_camouflage_aad, read_server_init_tls,
+    read_tls_app_record_opt, wrap_client_init, wrap_server_init_tls, write_tls_app_record,
+};
+use crate::replay::{ReplayCache, salt16_to_token, unix_now, verify_timestamp};
+use crate::{MirageError, Result};
+
+pub const PROTOCOL_VERSION: u8 = 0x01;
+pub const FLAG_TCP_STREAM: u8 = 0x01;
+pub const FLAG_UDP_OVER_TCP: u8 = 0x02;
+
+pub const CLIENT_HDR_PT_LEN: usize = 32;
+pub const CLIENT_HDR_CT_LEN: usize = CLIENT_HDR_PT_LEN + AEAD_TAG_LEN; // 48
+pub const CLIENT_FIXED_INNER_LEN: usize = SALT16_LEN + CLIENT_HDR_CT_LEN; // 64
+
+pub const SERVER_HDR_PT_LEN: usize = 40;
+pub const SERVER_HDR_CT_LEN: usize = SERVER_HDR_PT_LEN + AEAD_TAG_LEN; // 56
+pub const SERVER_FIXED_INNER_LEN: usize = SALT16_LEN + SERVER_HDR_CT_LEN; // 72
+
+pub const FRAME_LEN_PT_LEN: usize = 5;
+pub const FRAME_LEN_CT_LEN: usize = FRAME_LEN_PT_LEN + AEAD_TAG_LEN; // 21
+
+pub const MAX_BODY_LEN: usize = 1024;
+pub const MAX_HANDSHAKE_PAD: usize = 512;
+pub const MAX_HANDSHAKE_WIRE: usize = 2048;
+pub const MAX_FRAME_PAYLOAD: usize = 16384;
+pub const MAX_FRAME_PAD: usize = 1024;
+pub const MAX_FRAME_WIRE: usize = FRAME_LEN_CT_LEN + MAX_FRAME_PAYLOAD + MAX_FRAME_PAD + AEAD_TAG_LEN;
+
+pub const REKEY_INTERVAL: u64 = 1 << 20;
+pub const UDP_EPOCH_SECS: u64 = 3600;
+
+pub const UDP_DIR_C2S: u8 = 0x01;
+pub const UDP_DIR_S2C: u8 = 0x02;
+pub const UDP_DIR_CHAFF: u8 = 0x03;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum TargetAddr {
+    None,
+    V4(Ipv4Addr, u16),
+    Domain(String, u16),
+    V6(Ipv6Addr, u16),
+}
+
+impl TargetAddr {
+    pub fn encode(&self, out: &mut Vec<u8>) -> Result<()> {
+        match self {
+            TargetAddr::None => out.push(0x00),
+            TargetAddr::V4(ip, port) => {
+                out.push(0x01);
+                out.extend_from_slice(&ip.octets());
+                out.extend_from_slice(&port.to_be_bytes());
+            }
+            TargetAddr::Domain(host, port) => {
+                let bytes = host.as_bytes();
+                if bytes.is_empty() || bytes.len() > 255 {
+                    return Err(MirageError::Protocol("invalid domain length".into()));
+                }
+                out.push(0x03);
+                out.push(bytes.len() as u8);
+                out.extend_from_slice(bytes);
+                out.extend_from_slice(&port.to_be_bytes());
+            }
+            TargetAddr::V6(ip, port) => {
+                out.push(0x04);
+                out.extend_from_slice(&ip.octets());
+                out.extend_from_slice(&port.to_be_bytes());
+            }
+        }
+        Ok(())
+    }
+
+    pub fn decode(input: &[u8]) -> Result<(Self, usize)> {
+        let atyp = *input
+            .first()
+            .ok_or_else(|| MirageError::Protocol("missing addr_type".into()))?;
+        match atyp {
+            0x00 => Ok((TargetAddr::None, 1)),
+            0x01 => {
+                if input.len() < 7 {
+                    return Err(MirageError::Protocol("truncated IPv4 addr".into()));
+                }
+                let ip = Ipv4Addr::new(input[1], input[2], input[3], input[4]);
+                let port = u16::from_be_bytes([input[5], input[6]]);
+                Ok((TargetAddr::V4(ip, port), 7))
+            }
+            0x03 => {
+                if input.len() < 2 {
+                    return Err(MirageError::Protocol("truncated domain length".into()));
+                }
+                let len = input[1] as usize;
+                if len == 0 || input.len() < 2 + len + 2 {
+                    return Err(MirageError::Protocol("invalid/truncated domain addr".into()));
+                }
+                let host = std::str::from_utf8(&input[2..2 + len])
+                    .map_err(|_| MirageError::Protocol("non-UTF8 domain".into()))?
+                    .to_string();
+                let port = u16::from_be_bytes([input[2 + len], input[3 + len]]);
+                Ok((TargetAddr::Domain(host, port), 4 + len))
+            }
+            0x04 => {
+                if input.len() < 19 {
+                    return Err(MirageError::Protocol("truncated IPv6 addr".into()));
+                }
+                let mut octets = [0u8; 16];
+                octets.copy_from_slice(&input[1..17]);
+                let port = u16::from_be_bytes([input[17], input[18]]);
+                Ok((TargetAddr::V6(Ipv6Addr::from(octets), port), 19))
+            }
+            other => Err(MirageError::Protocol(format!("unknown addr_type: {other:#x}"))),
+        }
+    }
+
+    pub fn from_socket_addr(addr: std::net::SocketAddr) -> Self {
+        match addr {
+            std::net::SocketAddr::V4(v4) => TargetAddr::V4(*v4.ip(), v4.port()),
+            std::net::SocketAddr::V6(v6) => TargetAddr::V6(*v6.ip(), v6.port()),
+        }
+    }
+
+    pub fn to_host_port(&self) -> Result<(String, u16)> {
+        match self {
+            TargetAddr::V4(ip, port) => Ok((ip.to_string(), *port)),
+            TargetAddr::V6(ip, port) => Ok((ip.to_string(), *port)),
+            TargetAddr::Domain(host, port) => Ok((host.clone(), *port)),
+            TargetAddr::None => Err(MirageError::Protocol("missing target address".into())),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum FrameType {
+    Data = 0x01,
+    UdpOverTcp = 0x02,
+    Chaff = 0x03,
+    Close = 0x04,
+}
+
+impl FrameType {
+    pub fn from_u8(v: u8) -> Result<Self> {
+        match v {
+            0x01 => Ok(FrameType::Data),
+            0x02 => Ok(FrameType::UdpOverTcp),
+            0x03 => Ok(FrameType::Chaff),
+            0x04 => Ok(FrameType::Close),
+            other => Err(MirageError::Protocol(format!("unknown frame type: {other:#x}"))),
+        }
+    }
+}
+
+pub struct ClientHandshakeState {
+    pub client_salt: [u8; SALT16_LEN],
+    pub client_eph_secret: EphemeralSecret,
+    pub client_eph_pub: [u8; 32],
+}
+
+pub struct ParsedClientInit {
+    pub client_salt: [u8; SALT16_LEN],
+    pub client_session_id: [u8; 32],
+    pub flags: u8,
+    pub client_eph_pub: [u8; 32],
+    pub target: TargetAddr,
+}
+
+pub fn build_client_init(
+    psk: &SecretKey,
+    flags: u8,
+    target: &TargetAddr,
+    camouflage: CamouflageMode,
+    tls_sni: &str,
+) -> Result<(Vec<u8> /* wire */, ClientHandshakeState)> {
+    let client_salt: [u8; SALT16_LEN] = random_bytes()?;
+    let (client_eph_secret, client_eph_pub) = x25519_keypair();
+    let pad_len = random_range_usize(16, 192)?.min(MAX_HANDSHAKE_PAD);
+
+    let mut body = Vec::with_capacity(64 + pad_len);
+    body.extend_from_slice(&client_eph_pub);
+    target.encode(&mut body)?;
+    let pad_start = body.len();
+    body.resize(pad_start + pad_len, 0u8);
+    fill_random(&mut body[pad_start..])?;
+    if body.len() > MAX_BODY_LEN {
+        return Err(MirageError::Protocol("ClientInit body exceeds max".into()));
+    }
+
+    let now = unix_now();
+    let mut hdr = [0u8; CLIENT_HDR_PT_LEN];
+    hdr[0] = PROTOCOL_VERSION;
+    hdr[1] = flags;
+    hdr[2..10].copy_from_slice(&now.to_be_bytes());
+    hdr[10..12].copy_from_slice(&(body.len() as u16).to_be_bytes());
+    hdr[12..14].copy_from_slice(&(pad_len as u16).to_be_bytes());
+    fill_random(&mut hdr[14..])?;
+
+    let (printable_prefix, cam_aad) = prepare_client_camouflage_aad(camouflage, tls_sni)?;
+    let hdr_key = derive_tcp_client_hdr_key(psk, &client_salt);
+    let body_key = derive_tcp_client_body_key(psk, &client_salt);
+
+    let enc_hdr = aead_encrypt(&hdr_key, &seq_to_nonce(0), &cam_aad, &hdr)?;
+
+    let mut body_aad = Vec::with_capacity(SALT16_LEN + enc_hdr.len());
+    body_aad.extend_from_slice(&client_salt);
+    body_aad.extend_from_slice(&enc_hdr);
+    let enc_body = aead_encrypt(&body_key, &seq_to_nonce(1), &body_aad, &body)?;
+
+    let mut inner = Vec::with_capacity(CLIENT_FIXED_INNER_LEN + enc_body.len());
+    inner.extend_from_slice(&client_salt);
+    inner.extend_from_slice(&enc_hdr);
+    inner.extend_from_slice(&enc_body);
+
+    let wire = wrap_client_init(camouflage, &inner, &printable_prefix, tls_sni)?;
+    Ok((
+        wire,
+        ClientHandshakeState {
+            client_salt,
+            client_eph_secret,
+            client_eph_pub,
+        },
+    ))
+}
+
+/// Decrypts only the fixed header of `ClientInit` to learn `body_len` before reading the body.
+pub fn peek_client_hdr(
+    fixed_inner: &[u8],
+    cam_aad: &[u8],
+    psk: &SecretKey,
+    now: u64,
+    max_skew: u64,
+) -> Result<usize /* body_len */> {
+    if fixed_inner.len() < CLIENT_FIXED_INNER_LEN {
+        return Err(MirageError::Protocol("ClientInit header too short".into()));
+    }
+    let mut client_salt = [0u8; SALT16_LEN];
+    client_salt.copy_from_slice(&fixed_inner[..SALT16_LEN]);
+    let enc_hdr = &fixed_inner[SALT16_LEN..CLIENT_FIXED_INNER_LEN];
+    let hdr_key = derive_tcp_client_hdr_key(psk, &client_salt);
+    let hdr = aead_decrypt(&hdr_key, &seq_to_nonce(0), cam_aad, enc_hdr)?;
+    if hdr[0] != PROTOCOL_VERSION {
+        return Err(MirageError::AuthFailed);
+    }
+    let ts = u64::from_be_bytes(hdr[2..10].try_into().expect("8 bytes"));
+    if !verify_timestamp(ts, now, max_skew) {
+        return Err(MirageError::AuthFailed);
+    }
+    let body_len = u16::from_be_bytes([hdr[10], hdr[11]]) as usize;
+    let pad_len = u16::from_be_bytes([hdr[12], hdr[13]]) as usize;
+    if !(33..=MAX_BODY_LEN).contains(&body_len) || pad_len > MAX_HANDSHAKE_PAD || pad_len > body_len {
+        return Err(MirageError::AuthFailed);
+    }
+    Ok(body_len)
+}
+
+pub fn parse_client_init(
+    inner: &[u8],
+    cam_aad: &[u8],
+    psk: &SecretKey,
+    now: u64,
+    max_skew: u64,
+    replay_cache: &ReplayCache,
+) -> Result<ParsedClientInit> {
+    if inner.len() < CLIENT_FIXED_INNER_LEN + 33 + AEAD_TAG_LEN {
+        return Err(MirageError::AuthFailed);
+    }
+    let mut client_salt = [0u8; SALT16_LEN];
+    client_salt.copy_from_slice(&inner[..SALT16_LEN]);
+    let enc_hdr = &inner[SALT16_LEN..CLIENT_FIXED_INNER_LEN];
+
+    let hdr_key = derive_tcp_client_hdr_key(psk, &client_salt);
+    let hdr = aead_decrypt(&hdr_key, &seq_to_nonce(0), cam_aad, enc_hdr)?;
+    if hdr[0] != PROTOCOL_VERSION {
+        return Err(MirageError::AuthFailed);
+    }
+    let flags = hdr[1];
+    if flags != FLAG_TCP_STREAM && flags != FLAG_UDP_OVER_TCP {
+        return Err(MirageError::AuthFailed);
+    }
+    let ts = u64::from_be_bytes(hdr[2..10].try_into().expect("8 bytes"));
+    if !verify_timestamp(ts, now, max_skew) {
+        return Err(MirageError::AuthFailed);
+    }
+    let body_len = u16::from_be_bytes([hdr[10], hdr[11]]) as usize;
+    let pad_len = u16::from_be_bytes([hdr[12], hdr[13]]) as usize;
+    if !(33..=MAX_BODY_LEN).contains(&body_len) || pad_len > MAX_HANDSHAKE_PAD {
+        return Err(MirageError::AuthFailed);
+    }
+    let expected_total = CLIENT_FIXED_INNER_LEN + body_len + AEAD_TAG_LEN;
+    if inner.len() != expected_total {
+        return Err(MirageError::AuthFailed);
+    }
+
+    let enc_body = &inner[CLIENT_FIXED_INNER_LEN..expected_total];
+    let body_key = derive_tcp_client_body_key(psk, &client_salt);
+    let mut body_aad = Vec::with_capacity(SALT16_LEN + enc_hdr.len());
+    body_aad.extend_from_slice(&client_salt);
+    body_aad.extend_from_slice(enc_hdr);
+    let body = aead_decrypt(&body_key, &seq_to_nonce(1), &body_aad, enc_body)?;
+    if body.len() != body_len || body_len < 32 + 1 + pad_len {
+        return Err(MirageError::AuthFailed);
+    }
+
+    let mut client_eph_pub = [0u8; 32];
+    client_eph_pub.copy_from_slice(&body[..32]);
+    let (target, consumed) = TargetAddr::decode(&body[32..body_len - pad_len])?;
+    if consumed != body_len - pad_len - 32 {
+        return Err(MirageError::AuthFailed);
+    }
+
+    // Commit to replay cache only after full AEAD authentication succeeds.
+    if !replay_cache.check_and_insert(salt16_to_token(&client_salt)) {
+        return Err(MirageError::Replay);
+    }
+
+    let mut client_session_id = [0u8; 32];
+    client_session_id.copy_from_slice(&inner[32..64]);
+
+    Ok(ParsedClientInit {
+        client_salt,
+        client_session_id,
+        flags,
+        client_eph_pub,
+        target,
+    })
+}
+
+pub fn build_server_init(
+    parsed: &ParsedClientInit,
+    psk: &SecretKey,
+    camouflage: CamouflageMode,
+) -> Result<(Vec<u8> /* wire */, SessionKeys)> {
+    let server_salt: [u8; SALT16_LEN] = random_bytes()?;
+    let (server_eph_secret, server_eph_pub) = x25519_keypair();
+    let shared = x25519_dh(server_eph_secret, parsed.client_eph_pub)?;
+    let session_keys = derive_session_keys(
+        psk,
+        &shared,
+        &parsed.client_salt,
+        &server_salt,
+        &parsed.client_eph_pub,
+        &server_eph_pub,
+    );
+
+    let pad_len = random_range_usize(16, 256)?;
+    let mut pad = vec![0u8; pad_len];
+    fill_random(&mut pad)?;
+
+    let mut hdr = [0u8; SERVER_HDR_PT_LEN];
+    hdr[..32].copy_from_slice(&server_eph_pub);
+    hdr[32..34].copy_from_slice(&(pad_len as u16).to_be_bytes());
+    hdr[34] = 0x00; // OK
+    fill_random(&mut hdr[35..])?;
+
+    let srv_key = derive_tcp_server_key(psk, &parsed.client_salt, &server_salt);
+    let mut hdr_aad = [0u8; 32];
+    hdr_aad[..16].copy_from_slice(&parsed.client_salt);
+    hdr_aad[16..32].copy_from_slice(&server_salt);
+    let enc_hdr = aead_encrypt(&srv_key, &seq_to_nonce(0), &hdr_aad, &hdr)?;
+    let enc_pad = aead_encrypt(&srv_key, &seq_to_nonce(1), &enc_hdr, &pad)?;
+
+    let mut inner = Vec::with_capacity(SERVER_FIXED_INNER_LEN + enc_pad.len());
+    inner.extend_from_slice(&server_salt);
+    inner.extend_from_slice(&enc_hdr);
+    inner.extend_from_slice(&enc_pad);
+
+    let wire = match camouflage {
+        CamouflageMode::Tls => wrap_server_init_tls(&inner, &parsed.client_session_id)?,
+        CamouflageMode::None | CamouflageMode::Printable => inner,
+    };
+    Ok((wire, session_keys))
+}
+
+pub async fn read_server_init<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    state: ClientHandshakeState,
+    psk: &SecretKey,
+    camouflage: CamouflageMode,
+) -> Result<SessionKeys> {
+    let (server_salt, enc_hdr, hdr, enc_pad) = match camouflage {
+        CamouflageMode::Tls => {
+            let inner = read_server_init_tls(reader).await?;
+            if inner.len() < SERVER_FIXED_INNER_LEN + AEAD_TAG_LEN {
+                return Err(MirageError::AuthFailed);
+            }
+            let mut server_salt = [0u8; SALT16_LEN];
+            server_salt.copy_from_slice(&inner[..SALT16_LEN]);
+            let enc_hdr = inner[SALT16_LEN..SERVER_FIXED_INNER_LEN].to_vec();
+            let srv_key = derive_tcp_server_key(psk, &state.client_salt, &server_salt);
+            let mut hdr_aad = [0u8; 32];
+            hdr_aad[..16].copy_from_slice(&state.client_salt);
+            hdr_aad[16..32].copy_from_slice(&server_salt);
+            let hdr = aead_decrypt(&srv_key, &seq_to_nonce(0), &hdr_aad, &enc_hdr)?;
+            let pad_len = u16::from_be_bytes([hdr[32], hdr[33]]) as usize;
+            if pad_len > MAX_HANDSHAKE_PAD
+                || inner.len() != SERVER_FIXED_INNER_LEN + pad_len + AEAD_TAG_LEN
+            {
+                return Err(MirageError::AuthFailed);
+            }
+            let enc_pad = inner[SERVER_FIXED_INNER_LEN..].to_vec();
+            (server_salt, enc_hdr, hdr, enc_pad)
+        }
+        CamouflageMode::None | CamouflageMode::Printable => {
+            let mut fixed = [0u8; SERVER_FIXED_INNER_LEN];
+            reader.read_exact(&mut fixed).await?;
+            let mut server_salt = [0u8; SALT16_LEN];
+            server_salt.copy_from_slice(&fixed[..SALT16_LEN]);
+            let enc_hdr = fixed[SALT16_LEN..SERVER_FIXED_INNER_LEN].to_vec();
+            let srv_key = derive_tcp_server_key(psk, &state.client_salt, &server_salt);
+            let mut hdr_aad = [0u8; 32];
+            hdr_aad[..16].copy_from_slice(&state.client_salt);
+            hdr_aad[16..32].copy_from_slice(&server_salt);
+            let hdr = aead_decrypt(&srv_key, &seq_to_nonce(0), &hdr_aad, &enc_hdr)?;
+            let pad_len = u16::from_be_bytes([hdr[32], hdr[33]]) as usize;
+            if pad_len > MAX_HANDSHAKE_PAD {
+                return Err(MirageError::Protocol("ServerInit pad exceeds max".into()));
+            }
+            let mut enc_pad = vec![0u8; pad_len + AEAD_TAG_LEN];
+            reader.read_exact(&mut enc_pad).await?;
+            (server_salt, enc_hdr, hdr, enc_pad)
+        }
+    };
+
+    let mut server_eph_pub = [0u8; 32];
+    server_eph_pub.copy_from_slice(&hdr[..32]);
+    let status = hdr[34];
+    if status != 0x00 {
+        return Err(MirageError::AuthFailed);
+    }
+    let srv_key = derive_tcp_server_key(psk, &state.client_salt, &server_salt);
+    let _pad = aead_decrypt(&srv_key, &seq_to_nonce(1), &enc_hdr, &enc_pad)?;
+
+    let shared = x25519_dh(state.client_eph_secret, server_eph_pub)?;
+    Ok(derive_session_keys(
+        psk,
+        &shared,
+        &state.client_salt,
+        &server_salt,
+        &state.client_eph_pub,
+        &server_eph_pub,
+    ))
+}
+
+pub struct MirageWriter<W> {
+    inner: W,
+    data_key: SecretKey,
+    len_key: SecretKey,
+    seq: u64,
+    rekey_interval: u64,
+    camouflage: CamouflageMode,
+    shaper: SessionMorphProfile,
+}
+
+impl<W: AsyncWrite + Unpin> MirageWriter<W> {
+    pub fn new(
+        inner: W,
+        data_key: SecretKey,
+        len_key: SecretKey,
+        camouflage: CamouflageMode,
+        shaping: &ShapingConfig,
+    ) -> Result<Self> {
+        Ok(Self {
+            inner,
+            data_key,
+            len_key,
+            seq: 0,
+            rekey_interval: REKEY_INTERVAL,
+            camouflage,
+            shaper: SessionMorphProfile::sample(shaping)?,
+        })
+    }
+
+    pub fn set_rekey_interval(&mut self, interval: u64) {
+        self.rekey_interval = interval.max(1);
+    }
+
+    pub async fn write_frame(&mut self, frame_type: FrameType, payload: &[u8]) -> Result<()> {
+        if payload.len() > MAX_FRAME_PAYLOAD {
+            return Err(MirageError::Protocol("frame payload exceeds max".into()));
+        }
+        let pad_len = if frame_type == FrameType::Close {
+            random_range_usize(0, 64)?
+        } else {
+            self.shaper.next_pad_len(payload.len())?
+        };
+        let mut body = vec![0u8; payload.len() + pad_len];
+        body[..payload.len()].copy_from_slice(payload);
+        if pad_len > 0 {
+            fill_random(&mut body[payload.len()..])?;
+        }
+
+        let mut len_pt = [0u8; FRAME_LEN_PT_LEN];
+        len_pt[0] = frame_type as u8;
+        len_pt[1..3].copy_from_slice(&(payload.len() as u16).to_be_bytes());
+        len_pt[3..5].copy_from_slice(&(pad_len as u16).to_be_bytes());
+
+        let nonce = seq_to_nonce(self.seq);
+        let enc_len = aead_encrypt(&self.len_key, &nonce, b"", &len_pt)?;
+        let enc_body = aead_encrypt(&self.data_key, &nonce, &enc_len, &body)?;
+
+        let mut frame = Vec::with_capacity(enc_len.len() + enc_body.len());
+        frame.extend_from_slice(&enc_len);
+        frame.extend_from_slice(&enc_body);
+
+        match self.camouflage {
+            CamouflageMode::Tls => write_tls_app_record(&mut self.inner, &frame).await?,
+            CamouflageMode::None | CamouflageMode::Printable => {
+                self.inner.write_all(&frame).await?;
+            }
+        }
+        self.inner.flush().await?;
+
+        self.seq += 1;
+        if self.seq == self.rekey_interval {
+            rekey_direction(&mut self.data_key, &mut self.len_key);
+            self.seq = 0;
+        }
+        self.shaper.on_frame_sent();
+        Ok(())
+    }
+
+    pub async fn write_data_shaped(&mut self, data: &[u8]) -> Result<()> {
+        let mut offset = 0usize;
+        while offset < data.len() {
+            if self.shaper.should_emit_chaff() {
+                let chaff_len = random_range_usize(16, 160)?;
+                let mut chaff = vec![0u8; chaff_len];
+                fill_random(&mut chaff)?;
+                self.write_frame(FrameType::Chaff, &chaff).await?;
+            }
+            let chunk_len = self.shaper.next_chunk_len(data.len() - offset)?;
+            self.shaper.maybe_jitter().await;
+            self.write_frame(FrameType::Data, &data[offset..offset + chunk_len])
+                .await?;
+            offset += chunk_len;
+        }
+        Ok(())
+    }
+
+    pub async fn write_close(&mut self) -> Result<()> {
+        self.write_frame(FrameType::Close, &[]).await
+    }
+
+    pub async fn shutdown(&mut self) -> Result<()> {
+        self.inner.shutdown().await?;
+        Ok(())
+    }
+
+    pub fn into_inner(self) -> W {
+        self.inner
+    }
+}
+
+pub struct MirageReader<R> {
+    inner: R,
+    data_key: SecretKey,
+    len_key: SecretKey,
+    seq: u64,
+    rekey_interval: u64,
+    camouflage: CamouflageMode,
+}
+
+impl<R: AsyncRead + Unpin> MirageReader<R> {
+    pub fn new(
+        inner: R,
+        data_key: SecretKey,
+        len_key: SecretKey,
+        camouflage: CamouflageMode,
+    ) -> Self {
+        Self {
+            inner,
+            data_key,
+            len_key,
+            seq: 0,
+            rekey_interval: REKEY_INTERVAL,
+            camouflage,
+        }
+    }
+
+    pub fn set_rekey_interval(&mut self, interval: u64) {
+        self.rekey_interval = interval.max(1);
+    }
+
+    /// Reads the next non-chaff frame. Returns `Ok(None)` on `Close` or clean EOF
+    /// at a frame/record boundary. Mid-frame truncation returns an error.
+    pub async fn read_frame(&mut self) -> Result<Option<(FrameType, Vec<u8>)>> {
+        loop {
+            let nonce = seq_to_nonce(self.seq);
+            let (enc_len, len_pt, enc_body) = match self.camouflage {
+                CamouflageMode::Tls => {
+                    let Some(rec) = read_tls_app_record_opt(&mut self.inner, MAX_FRAME_WIRE).await?
+                    else {
+                        return Ok(None);
+                    };
+                    if rec.len() < FRAME_LEN_CT_LEN + AEAD_TAG_LEN {
+                        return Err(MirageError::Protocol("TLS Mirage frame too short".into()));
+                    }
+                    let enc_len = rec[..FRAME_LEN_CT_LEN].to_vec();
+                    let len_pt = aead_decrypt(&self.len_key, &nonce, b"", &enc_len)?;
+                    let enc_body = rec[FRAME_LEN_CT_LEN..].to_vec();
+                    (enc_len, len_pt, enc_body)
+                }
+                CamouflageMode::None | CamouflageMode::Printable => {
+                    let mut enc_len = vec![0u8; FRAME_LEN_CT_LEN];
+                    if self.inner.read(&mut enc_len[..1]).await? == 0 {
+                        return Ok(None);
+                    }
+                    self.inner.read_exact(&mut enc_len[1..]).await?;
+                    let len_pt = aead_decrypt(&self.len_key, &nonce, b"", &enc_len)?;
+                    let payload_len = u16::from_be_bytes([len_pt[1], len_pt[2]]) as usize;
+                    let pad_len = u16::from_be_bytes([len_pt[3], len_pt[4]]) as usize;
+                    if payload_len > MAX_FRAME_PAYLOAD || pad_len > MAX_FRAME_PAD {
+                        return Err(MirageError::Protocol("frame length out of bounds".into()));
+                    }
+                    let mut enc_body = vec![0u8; payload_len + pad_len + AEAD_TAG_LEN];
+                    self.inner.read_exact(&mut enc_body).await?;
+                    (enc_len, len_pt, enc_body)
+                }
+            };
+
+            let frame_type = FrameType::from_u8(len_pt[0])?;
+            let payload_len = u16::from_be_bytes([len_pt[1], len_pt[2]]) as usize;
+            let pad_len = u16::from_be_bytes([len_pt[3], len_pt[4]]) as usize;
+            if payload_len > MAX_FRAME_PAYLOAD || pad_len > MAX_FRAME_PAD {
+                return Err(MirageError::Protocol("frame length out of bounds".into()));
+            }
+            if enc_body.len() != payload_len + pad_len + AEAD_TAG_LEN {
+                return Err(MirageError::Protocol("frame body size mismatch".into()));
+            }
+            let mut body = aead_decrypt(&self.data_key, &nonce, &enc_len, &enc_body)?;
+            body.truncate(payload_len);
+
+            self.seq += 1;
+            if self.seq == self.rekey_interval {
+                rekey_direction(&mut self.data_key, &mut self.len_key);
+                self.seq = 0;
+            }
+
+            match frame_type {
+                FrameType::Chaff => continue,
+                FrameType::Close => return Ok(None),
+                FrameType::Data | FrameType::UdpOverTcp => return Ok(Some((frame_type, body))),
+            }
+        }
+    }
+}
+
+/// Prepends already-read leftover bytes before continuing from `inner`.
+pub struct PrefixedReader<R> {
+    prefix: Vec<u8>,
+    pos: usize,
+    inner: R,
+}
+
+impl<R> PrefixedReader<R> {
+    pub fn new(prefix: Vec<u8>, inner: R) -> Self {
+        Self {
+            prefix,
+            pos: 0,
+            inner,
+        }
+    }
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for PrefixedReader<R> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        if self.pos < self.prefix.len() {
+            let avail = &self.prefix[self.pos..];
+            let to_copy = avail.len().min(buf.remaining());
+            buf.put_slice(&avail[..to_copy]);
+            self.pos += to_copy;
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+/// Bidirectional pump between a plaintext stream and a Mirage encrypted tunnel.
+/// Preserves clean TCP half-close while tearing down the opposite direction promptly
+/// on any read/write error or shutdown signal to prevent deadlocked half-open sockets.
+pub async fn pump_mirage_stream<S, R, W>(
+    local: S,
+    mut m_reader: MirageReader<R>,
+    mut m_writer: MirageWriter<W>,
+    shutdown: Option<CancellationToken>,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let (mut l_read, mut l_write) = tokio::io::split(local);
+    let stop = match shutdown {
+        Some(s) => s.child_token(),
+        None => CancellationToken::new(),
+    };
+    let stop_l = stop.clone();
+    let stop_r = stop.clone();
+
+    let l2r = async move {
+        let mut buf = vec![0u8; 16384];
+        loop {
+            tokio::select! {
+                _ = stop_l.cancelled() => {
+                    let _ = m_writer.write_close().await;
+                    let _ = m_writer.shutdown().await;
+                    break;
+                }
+                res = l_read.read(&mut buf) => {
+                    match res {
+                        Ok(0) => {
+                            // Signal logical half-close in-band only; an outer TCP FIN triggers resets on some middleboxes/TUN proxies.
+                            let _ = m_writer.write_close().await;
+                            break;
+                        }
+                        Ok(n) => {
+                            if let Err(e) = m_writer.write_data_shaped(&buf[..n]).await {
+                                stop_l.cancel();
+                                return Err(e);
+                            }
+                        }
+                        Err(e) => {
+                            let _ = m_writer.write_close().await;
+                            let _ = m_writer.shutdown().await;
+                            stop_l.cancel();
+                            return Err(MirageError::Io(e));
+                        }
+                    }
+                }
+            }
+        }
+        Ok::<(), MirageError>(())
+    };
+
+    let r2l = async move {
+        loop {
+            tokio::select! {
+                _ = stop_r.cancelled() => {
+                    let _ = l_write.shutdown().await;
+                    break;
+                }
+                res = m_reader.read_frame() => {
+                    match res {
+                        Ok(Some((FrameType::Data, data))) => {
+                            if !data.is_empty()
+                                && let Err(e) = l_write.write_all(&data).await
+                            {
+                                stop_r.cancel();
+                                return Err(MirageError::Io(e));
+                            }
+                        }
+                        Ok(Some(_)) => continue,
+                        Ok(None) => {
+                            let _ = l_write.shutdown().await;
+                            break;
+                        }
+                        Err(e) => {
+                            let _ = l_write.shutdown().await;
+                            stop_r.cancel();
+                            return Err(e);
+                        }
+                    }
+                }
+            }
+        }
+        Ok::<(), MirageError>(())
+    };
+
+    let (res1, res2) = tokio::join!(l2r, r2l);
+    res1?;
+    res2
+}
+
+#[derive(Debug, Clone)]
+pub struct UdpOverTcpPacket {
+    pub session_id: u64,
+    pub addr: TargetAddr,
+    pub payload: Vec<u8>,
+}
+
+impl UdpOverTcpPacket {
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        let mut out = Vec::with_capacity(32 + self.payload.len());
+        out.extend_from_slice(&self.session_id.to_be_bytes());
+        self.addr.encode(&mut out)?;
+        out.extend_from_slice(&self.payload);
+        Ok(out)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() < 9 {
+            return Err(MirageError::Protocol("UdpOverTcpPacket too short".into()));
+        }
+        let session_id = u64::from_be_bytes(bytes[..8].try_into().expect("8 bytes"));
+        let (addr, consumed) = TargetAddr::decode(&bytes[8..])?;
+        let payload = bytes[8 + consumed..].to_vec();
+        Ok(Self {
+            session_id,
+            addr,
+            payload,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct UdpPacket {
+    pub direction: u8,
+    pub session_id: u64,
+    pub seq: u64,
+    pub timestamp: u64,
+    pub addr: TargetAddr,
+    pub payload: Vec<u8>,
+}
+
+pub fn encode_udp_datagram(
+    psk: &SecretKey,
+    pkt: &UdpPacket,
+    now: u64,
+    max_wire_size: usize,
+    max_pad: usize,
+) -> Result<Vec<u8>> {
+    let epoch = now / UDP_EPOCH_SECS;
+    let key = derive_udp_epoch_key(psk, epoch);
+    let nonce: [u8; NONCE24_LEN] = random_bytes()?;
+
+    let mut pt = Vec::with_capacity(64 + pkt.payload.len() + max_pad);
+    pt.push(pkt.direction);
+    pt.extend_from_slice(&pkt.session_id.to_be_bytes());
+    pt.extend_from_slice(&pkt.seq.to_be_bytes());
+    pt.extend_from_slice(&pkt.timestamp.to_be_bytes());
+    pkt.addr.encode(&mut pt)?;
+    if pkt.payload.len() > u16::MAX as usize {
+        return Err(MirageError::Protocol("UDP payload too large".into()));
+    }
+    pt.extend_from_slice(&(pkt.payload.len() as u16).to_be_bytes());
+    pt.extend_from_slice(&pkt.payload);
+
+    let overhead = NONCE24_LEN + AEAD_TAG_LEN;
+    let available = max_wire_size.saturating_sub(overhead + pt.len());
+    let pad_cap = available.min(max_pad);
+    let pad_len = if pad_cap > 0 {
+        random_range_usize(0, pad_cap)?
+    } else {
+        0
+    };
+    if pad_len > 0 {
+        let start = pt.len();
+        pt.resize(start + pad_len, 0u8);
+        fill_random(&mut pt[start..])?;
+    }
+
+    let ct = xaead_encrypt(&key, &nonce, b"", &pt)?;
+    let mut wire = Vec::with_capacity(NONCE24_LEN + ct.len());
+    wire.extend_from_slice(&nonce);
+    wire.extend_from_slice(&ct);
+    Ok(wire)
+}
+
+pub fn decode_udp_datagram(
+    psk: &SecretKey,
+    wire: &[u8],
+    now: u64,
+    max_skew: u64,
+) -> Result<([u8; NONCE24_LEN], UdpPacket)> {
+    // Minimum: 24 nonce + (1+8+8+8+1+2 = 28) pt + 16 tag = 68 bytes.
+    if wire.len() < NONCE24_LEN + 28 + AEAD_TAG_LEN {
+        return Err(MirageError::AuthFailed);
+    }
+    let mut nonce = [0u8; NONCE24_LEN];
+    nonce.copy_from_slice(&wire[..NONCE24_LEN]);
+    let ct = &wire[NONCE24_LEN..];
+
+    let epoch = now / UDP_EPOCH_SECS;
+    let rem = now % UDP_EPOCH_SECS;
+    let mut candidate_epochs = Vec::with_capacity(2);
+    candidate_epochs.push(epoch);
+    if rem <= max_skew && epoch > 0 {
+        candidate_epochs.push(epoch - 1);
+    } else if UDP_EPOCH_SECS - rem <= max_skew {
+        candidate_epochs.push(epoch + 1);
+    }
+
+    let mut decrypted = None;
+    for ep in candidate_epochs {
+        let key = derive_udp_epoch_key(psk, ep);
+        if let Ok(pt) = xaead_decrypt(&key, &nonce, b"", ct) {
+            decrypted = Some(pt);
+            break;
+        }
+    }
+    let pt = decrypted.ok_or(MirageError::AuthFailed)?;
+    if pt.len() < 28 {
+        return Err(MirageError::AuthFailed);
+    }
+    let direction = pt[0];
+    if direction != UDP_DIR_C2S && direction != UDP_DIR_S2C && direction != UDP_DIR_CHAFF {
+        return Err(MirageError::AuthFailed);
+    }
+    let session_id = u64::from_be_bytes(pt[1..9].try_into().expect("8 bytes"));
+    let seq = u64::from_be_bytes(pt[9..17].try_into().expect("8 bytes"));
+    let timestamp = u64::from_be_bytes(pt[17..25].try_into().expect("8 bytes"));
+    if !verify_timestamp(timestamp, now, max_skew) {
+        return Err(MirageError::AuthFailed);
+    }
+    let (addr, consumed) = TargetAddr::decode(&pt[25..])?;
+    let len_off = 25 + consumed;
+    if pt.len() < len_off + 2 {
+        return Err(MirageError::AuthFailed);
+    }
+    let payload_len = u16::from_be_bytes([pt[len_off], pt[len_off + 1]]) as usize;
+    let payload_start = len_off + 2;
+    if pt.len() < payload_start + payload_len {
+        return Err(MirageError::AuthFailed);
+    }
+    let payload = pt[payload_start..payload_start + payload_len].to_vec();
+    Ok((
+        nonce,
+        UdpPacket {
+            direction,
+            session_id,
+            seq,
+            timestamp,
+            addr,
+            payload,
+        },
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::obfs::unwrap_client_init;
+
+    #[tokio::test]
+    async fn handshake_and_framing_all_modes() {
+        let psk = SecretKey::from_bytes(random_bytes().unwrap());
+        let target = TargetAddr::Domain("example.com".into(), 443);
+        let shaping = ShapingConfig {
+            jitter_max_ms: 0,
+            ..Default::default()
+        };
+
+        for mode in [
+            CamouflageMode::None,
+            CamouflageMode::Printable,
+            CamouflageMode::Tls,
+        ] {
+            let replay = ReplayCache::with_window_secs(60);
+            let (wire, c_state) =
+                build_client_init(&psk, FLAG_TCP_STREAM, &target, mode, "www.example.com").unwrap();
+            let (inner, aad) = unwrap_client_init(mode, &wire).unwrap();
+            let parsed = parse_client_init(&inner, &aad, &psk, unix_now(), 60, &replay).unwrap();
+            assert_eq!(parsed.target, target);
+            assert!(parse_client_init(&inner, &aad, &psk, unix_now(), 60, &replay).is_err());
+
+            let (srv_wire, s_keys) = build_server_init(&parsed, &psk, mode).unwrap();
+            let mut cursor = std::io::Cursor::new(srv_wire);
+            let c_keys = read_server_init(&mut cursor, c_state, &psk, mode)
+                .await
+                .unwrap();
+            assert_eq!(c_keys.c2s_data.as_bytes(), s_keys.c2s_data.as_bytes());
+            assert_eq!(c_keys.s2c_data.as_bytes(), s_keys.s2c_data.as_bytes());
+
+            let mut buf = Vec::new();
+            let mut writer =
+                MirageWriter::new(&mut buf, c_keys.c2s_data, c_keys.c2s_len, mode, &shaping)
+                    .unwrap();
+            writer.write_data_shaped(b"hello mirage protocol").await.unwrap();
+            writer.write_close().await.unwrap();
+
+            let mut reader = MirageReader::new(
+                std::io::Cursor::new(buf),
+                s_keys.c2s_data,
+                s_keys.c2s_len,
+                mode,
+            );
+            let mut received = Vec::new();
+            while let Some((ftype, data)) = reader.read_frame().await.unwrap() {
+                assert_eq!(ftype, FrameType::Data);
+                received.extend_from_slice(&data);
+            }
+            assert_eq!(received, b"hello mirage protocol");
+        }
+    }
+
+    #[test]
+    fn udp_datagram_round_trip_and_tamper() {
+        let psk = SecretKey::from_bytes(random_bytes().unwrap());
+        let now = unix_now();
+        let pkt = UdpPacket {
+            direction: UDP_DIR_C2S,
+            session_id: 0xdead_beef_cafe_babe,
+            seq: 7,
+            timestamp: now,
+            addr: TargetAddr::V4(Ipv4Addr::new(1, 1, 1, 1), 53),
+            payload: b"dns-query".to_vec(),
+        };
+        let wire = encode_udp_datagram(&psk, &pkt, now, 1280, 64).unwrap();
+        assert!(wire.len() <= 1280);
+        let (_nonce, dec) = decode_udp_datagram(&psk, &wire, now, 60).unwrap();
+        assert_eq!(dec.session_id, pkt.session_id);
+        assert_eq!(dec.seq, pkt.seq);
+        assert_eq!(dec.addr, pkt.addr);
+        assert_eq!(dec.payload, pkt.payload);
+
+        let mut bad = wire.clone();
+        bad[30] ^= 0xff;
+        assert!(decode_udp_datagram(&psk, &bad, now, 60).is_err());
+    }
+
+    #[tokio::test]
+    async fn multi_rekey_synchronization() {
+        let shaping = ShapingConfig {
+            jitter_max_ms: 0,
+            chaff_prob: 0.0,
+            ..Default::default()
+        };
+        for mode in [CamouflageMode::None, CamouflageMode::Tls] {
+            let dk = SecretKey::from_bytes(random_bytes().unwrap());
+            let lk = SecretKey::from_bytes(random_bytes().unwrap());
+            let mut wire = Vec::new();
+            let mut writer =
+                MirageWriter::new(&mut wire, dk.clone(), lk.clone(), mode, &shaping).unwrap();
+            writer.set_rekey_interval(3);
+            for i in 0u8..20 {
+                writer
+                    .write_frame(FrameType::Data, &vec![i; (i as usize) + 1])
+                    .await
+                    .unwrap();
+            }
+            writer.write_close().await.unwrap();
+
+            let mut reader = MirageReader::new(std::io::Cursor::new(wire), dk, lk, mode);
+            reader.set_rekey_interval(3);
+            let mut count = 0u8;
+            while let Some((ftype, data)) = reader.read_frame().await.unwrap() {
+                assert_eq!(ftype, FrameType::Data);
+                assert_eq!(data, vec![count; (count as usize) + 1]);
+                count += 1;
+            }
+            assert_eq!(count, 20);
+        }
+    }
+
+    #[tokio::test]
+    async fn mid_frame_truncation_returns_error() {
+        let shaping = ShapingConfig {
+            jitter_max_ms: 0,
+            chaff_prob: 0.0,
+            ..Default::default()
+        };
+        for mode in [CamouflageMode::None, CamouflageMode::Tls] {
+            let dk = SecretKey::from_bytes(random_bytes().unwrap());
+            let lk = SecretKey::from_bytes(random_bytes().unwrap());
+            // Clean 0-byte EOF at boundary is Ok(None).
+            let mut empty_reader =
+                MirageReader::new(std::io::Cursor::new(Vec::<u8>::new()), dk.clone(), lk.clone(), mode);
+            assert!(empty_reader.read_frame().await.unwrap().is_none());
+
+            let mut wire = Vec::new();
+            let mut writer =
+                MirageWriter::new(&mut wire, dk.clone(), lk.clone(), mode, &shaping).unwrap();
+            writer.write_frame(FrameType::Data, b"hello truncation test").await.unwrap();
+
+            // Truncated header.
+            let mut r_hdr =
+                MirageReader::new(std::io::Cursor::new(wire[..3].to_vec()), dk.clone(), lk.clone(), mode);
+            assert!(r_hdr.read_frame().await.is_err());
+
+            // Truncated body.
+            let mut r_body = MirageReader::new(
+                std::io::Cursor::new(wire[..wire.len() - 5].to_vec()),
+                dk,
+                lk,
+                mode,
+            );
+            assert!(r_body.read_frame().await.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn prefixed_reader_preserves_leftover() {
+        let mut r = PrefixedReader::new(b"abc".to_vec(), std::io::Cursor::new(b"defgh".to_vec()));
+        let mut out = Vec::new();
+        r.read_to_end(&mut out).await.unwrap();
+        assert_eq!(out, b"abcdefgh");
+    }
+}
