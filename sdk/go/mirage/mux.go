@@ -17,8 +17,8 @@ import (
 const (
 	muxMaxDataPayload     = maxFramePayload - 4 // 16380 bytes
 	muxMaxHardStreams     = 128
-	muxInitWindow         = 512 * 1024 // 512 KiB per stream
-	muxWindowUpdateStep   = 128 * 1024 // emit MuxWindowUpdate at >= 128 KiB consumed
+	muxInitWindow         = 4 * 1024 * 1024 // 4 MiB per stream
+	muxWindowUpdateStep   = 1 * 1024 * 1024 // emit MuxWindowUpdate at >= 1 MiB consumed
 	muxDefaultFinDrain    = 30 * time.Second
 	muxMaxKeepaliveEvery  = 25 * time.Second
 	muxMinKeepaliveEvery  = 5 * time.Second

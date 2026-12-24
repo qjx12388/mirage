@@ -408,7 +408,7 @@ func (m *mockMirageServer) handleMux(conn *Conn) {
 					m.onMuxStream(sid, tgt, send, rch)
 					return
 				}
-				// Default echo handler respecting initial 512 KiB window in both directions.
+				// Default echo handler respecting initial 4 MiB window in both directions.
 				win := int64(muxInitWindow)
 				consumed := uint32(0)
 				var pending [][]byte
@@ -1070,8 +1070,8 @@ func TestMuxPoolConcurrentStreamsWindowUpdateAndNetConn(t *testing.T) {
 		t.Fatalf("expected 1..4 mux conns, got %d", mc)
 	}
 
-	// 2. Large transfer (> 512 KiB window) exercises 16380 B splitting and MuxWindowUpdate at >= 128 KiB.
-	bigSize := 700 * 1024
+	// 2. Large transfer (> 4 MiB window) exercises 16380 B splitting and MuxWindowUpdate at >= 1 MiB.
+	bigSize := 5*1024*1024 + 512*1024
 	bigPayload := make([]byte, bigSize)
 	for i := range bigPayload {
 		bigPayload[i] = byte(i % 253)
@@ -1102,8 +1102,8 @@ func TestMuxPoolConcurrentStreamsWindowUpdateAndNetConn(t *testing.T) {
 	if srv.maxDataLen.Load() > muxMaxDataPayload {
 		t.Fatalf("MuxData exceeded %d: got %d", muxMaxDataPayload, srv.maxDataLen.Load())
 	}
-	if srv.winUpdates.Load() < 4 {
-		t.Fatalf("expected >=4 MuxWindowUpdate frames for 700 KiB download, got %d", srv.winUpdates.Load())
+	if srv.winUpdates.Load() < 5 {
+		t.Fatalf("expected >=5 MuxWindowUpdate frames for 5.5 MiB download, got %d", srv.winUpdates.Load())
 	}
 
 	// 3. MuxReset propagates as error on disallowed target.
