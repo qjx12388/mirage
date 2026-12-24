@@ -1,0 +1,41 @@
+diff --git a/constant/proxy.go b/constant/proxy.go
+index 0000000..0000000 100644
+--- a/constant/proxy.go
++++ b/constant/proxy.go
+@@ -22,6 +22,7 @@ const (
+ 	TypeSSH                = "ssh"
+ 	TypeShadowTLS          = "shadowtls"
+ 	TypeAnyTLS             = "anytls"
++	TypeMirage             = "mirage"
+ 	TypeShadowsocksR       = "shadowsocksr"
+ 	TypeVLESS              = "vless"
+ 	TypeTUIC               = "tuic"
+@@ -109,6 +110,8 @@ func ProxyDisplayName(proxyType string) string {
+ 		return "Hysteria2"
+ 	case TypeAnyTLS:
+ 		return "AnyTLS"
++	case TypeMirage:
++		return "Mirage"
+ 	case TypeIKEv2Client:
+ 		return VPNIKEv2 + " Client"
+ 	case TypeIKEv2Server:
+diff --git a/include/registry.go b/include/registry.go
+index 0000000..0000000 100644
+--- a/include/registry.go
++++ b/include/registry.go
+@@ -26,6 +26,7 @@ import (
+ 	"github.com/sagernet/sing-box/protocol/group"
+ 	"github.com/sagernet/sing-box/protocol/http"
+ 	"github.com/sagernet/sing-box/protocol/masque"
++	"github.com/sagernet/sing-box/protocol/mirage"
+ 	"github.com/sagernet/sing-box/protocol/mixed"
+ 	"github.com/sagernet/sing-box/protocol/naive"
+ 	"github.com/sagernet/sing-box/protocol/redirect"
+@@ -98,6 +99,7 @@ func OutboundRegistry() *outbound.Registry {
+ 	shadowtls.RegisterOutbound(registry)
+ 	vless.RegisterOutbound(registry)
+ 	anytls.RegisterOutbound(registry)
++	mirage.RegisterOutbound(registry)
+ 
+ 	registerQUICOutbounds(registry)
+ 	registerTailcatOutbound(registry)
