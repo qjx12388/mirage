@@ -12,15 +12,15 @@ const Type = "mirage"
 
 // Option mirrors the YAML proxy block emitted by `mirage export --format mihomo`.
 type Option struct {
-	Name       string `proxy:"name"`
-	Server     string `proxy:"server"`
-	Port       uint16 `proxy:"port"`
-	UDPPort    uint16 `proxy:"udp-port,omitempty"`
-	PSK        string `proxy:"psk"`
-	Camouflage string `proxy:"camouflage,omitempty"`
-	SNI        string `proxy:"sni,omitempty"`
-	UDPMode     string                                                              `proxy:"udp-mode,omitempty"`
-	UDP         bool                                                                `proxy:"udp,omitempty"`
+	Name        string                                                            `proxy:"name"`
+	Server      string                                                            `proxy:"server"`
+	Port        uint16                                                            `proxy:"port"`
+	UDPPort     uint16                                                            `proxy:"udp-port,omitempty"`
+	PSK         string                                                            `proxy:"psk"`
+	Camouflage  string                                                            `proxy:"camouflage,omitempty"`
+	SNI         string                                                            `proxy:"sni,omitempty"`
+	UDPMode     string                                                            `proxy:"udp-mode,omitempty"`
+	UDP         bool                                                              `proxy:"udp,omitempty"`
 	DialContext func(ctx context.Context, network, addr string) (net.Conn, error) `proxy:"-" json:"-"`
 }
 
@@ -54,13 +54,13 @@ func NewAdapter(opt Option) (*Adapter, error) {
 		udpMode = mirage.UDPMode(strings.ToLower(strings.TrimSpace(opt.UDPMode)))
 	}
 	cfg := &mirage.Config{
-		ServerHost: opt.Server,
-		TCPPort:    opt.Port,
-		UDPPort:    udpPort,
-		PSK:        psk,
-		PSKBase64:  opt.PSK,
-		Camouflage: camo,
-		TLSSNI:     sni,
+		ServerHost:  opt.Server,
+		TCPPort:     opt.Port,
+		UDPPort:     udpPort,
+		PSK:         psk,
+		PSKBase64:   opt.PSK,
+		Camouflage:  camo,
+		TLSSNI:      sni,
 		UDPMode:     udpMode,
 		Shaping:     mirage.DefaultShapingConfig(),
 		DialContext: opt.DialContext,

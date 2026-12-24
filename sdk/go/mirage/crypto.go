@@ -22,10 +22,10 @@ const (
 	nonce24Len = 24
 	salt16Len  = 16
 
-	cipherAES256GCM         byte = 0x01
-	cipherChaCha20Poly1305  byte = 0x02
-	cipherBitAES256GCM      byte = 1 << 0
-	cipherBitChaCha20Poly   byte = 1 << 1
+	cipherAES256GCM        byte = 0x01
+	cipherChaCha20Poly1305 byte = 0x02
+	cipherBitAES256GCM     byte = 1 << 0
+	cipherBitChaCha20Poly  byte = 1 << 1
 )
 
 func cipherBit(suite byte) byte {

@@ -10,9 +10,9 @@ import (
 )
 
 const (
-	printablePrefixLen    = 24
-	tlsRecordHeaderLen    = 5
-	tlsMinClientInnerLen  = 96
+	printablePrefixLen   = 24
+	tlsRecordHeaderLen   = 5
+	tlsMinClientInnerLen = 96
 )
 
 var (

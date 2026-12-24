@@ -13,13 +13,13 @@ const Type = "mirage"
 
 // Options mirrors the JSON outbound emitted by `mirage export --format sing-box`.
 type Options struct {
-	Server     string `json:"server"`
-	ServerPort uint16 `json:"server_port"`
-	UDPPort    uint16 `json:"udp_port,omitempty"`
-	PSK        string `json:"psk"`
-	Camouflage string `json:"camouflage,omitempty"`
-	TLSSNI     string `json:"tls_sni,omitempty"`
-	UDPMode     string                                                              `json:"udp_mode,omitempty"`
+	Server      string                                                            `json:"server"`
+	ServerPort  uint16                                                            `json:"server_port"`
+	UDPPort     uint16                                                            `json:"udp_port,omitempty"`
+	PSK         string                                                            `json:"psk"`
+	Camouflage  string                                                            `json:"camouflage,omitempty"`
+	TLSSNI      string                                                            `json:"tls_sni,omitempty"`
+	UDPMode     string                                                            `json:"udp_mode,omitempty"`
 	DialContext func(ctx context.Context, network, addr string) (net.Conn, error) `json:"-"`
 }
 
@@ -51,13 +51,13 @@ func NewOutbound(tag string, opts Options) (*Outbound, error) {
 		udpMode = mirage.UDPMode(strings.ToLower(strings.TrimSpace(opts.UDPMode)))
 	}
 	c, err := mirage.NewClient(&mirage.Config{
-		ServerHost: opts.Server,
-		TCPPort:    opts.ServerPort,
-		UDPPort:    udpPort,
-		PSK:        psk,
-		PSKBase64:  opts.PSK,
-		Camouflage: camo,
-		TLSSNI:     sni,
+		ServerHost:  opts.Server,
+		TCPPort:     opts.ServerPort,
+		UDPPort:     udpPort,
+		PSK:         psk,
+		PSKBase64:   opts.PSK,
+		Camouflage:  camo,
+		TLSSNI:      sni,
 		UDPMode:     udpMode,
 		Shaping:     mirage.DefaultShapingConfig(),
 		DialContext: opts.DialContext,

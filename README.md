@@ -1,6 +1,6 @@
 # Mirage
 
-High-randomness anti-DPI TCP/UDP proxy protocol written in Rust (Edition 2024, MSRV 1.91), with a system-wide TUN client, native Go SDK (`sing-box` & `Mihomo` adapters), and C-ABI library (`libmirage`).
+High-randomness anti-DPI TCP/UDP proxy protocol written in Rust (Edition 2024, MSRV 1.91), with a system-wide TUN client, native Go SDK (`Mihomo`, `sing-box`, and `Xray-core` adapters + core integration kits), and C-ABI library (`libmirage`).
 
 ## Screenshots
 
@@ -40,7 +40,7 @@ High-randomness anti-DPI TCP/UDP proxy protocol written in Rust (Edition 2024, M
 - **Active-Probe & SSRF Defenses**: Bounded timestamp window, two-generation fail-closed `ReplayCache` (committed only after AEAD succeeds), verbatim decoy splicing to `fallback_addr` (or semaphore-capped silent-drain tarpit) for invalid TCP probes, silent drop for invalid UDP packets, and an SSRF guard blocking loopback, RFC1918, CGNAT, link-local, multicast, `::/96`, `fec0::/10`, `100::/64`, ULA, and non-public NAT64 targets unless `allow_private_targets = true`.
 - **Clients & Integrations**:
   - System TUN client via `tun-rs` + `netstack-smoltcp`, with opt-in RAII `--auto-route` split-default routing, `dns_override`, and `bypass_cidrs`.
-  - Pure-Go SDK (`sdk/go/mirage`) with native `sing-box` and `Mihomo` adapters (no SOCKS5 wrapper).
+  - Pure-Go SDK (`sdk/go/mirage`) with custom `DialContext` hook, `Close()`, and native `Mihomo`, `sing-box`, and `Xray-core` adapters (no SOCKS5 wrapper, zero extra deps in `sdk/go/go.mod`).
   - C-ABI shared/static library (`libmirage` + [include/mirage.h](include/mirage.h)) for iOS (`NEPacketTunnelProvider`), macOS, Android JNI, C, and C++.
 
 ## Repository Overview
@@ -49,11 +49,12 @@ High-randomness anti-DPI TCP/UDP proxy protocol written in Rust (Edition 2024, M
 | :--- | :--- |
 | `src/` | Rust core: crypto, obfuscation/morphing, protocol framing, replay cache, server, TUN client, CLI, URI/export, C-ABI FFI |
 | `include/mirage.h` | C-ABI header for `libmirage` |
-| `sdk/go/mirage` | Pure-Go Mirage v2 client SDK |
-| `sdk/go/adapters/` | Native `sing-box` and `Mihomo` (`Clash.Meta`) outbound adapters |
+| `sdk/go/mirage` | Pure-Go Mirage v2 client SDK (with optional `DialContext` hook for TCP and native UDP) |
+| `sdk/go/adapters/` | Native `Mihomo` (`Clash.Meta`), `sing-box`, and `Xray-core` outbound adapters |
+| `integrations/` | Minimal upstream core patches & scripts for [mihomo](integrations/mihomo/), [sing-box](integrations/singbox/), and [Xray-core](integrations/xray/) |
 | `examples/` | Sample `server.toml` and `client.toml` configurations |
 | `scripts/` | Manual split-default route helpers (`route-linux.sh`, `route-macos.sh`) |
-| `docs/` | [PROTOCOL.md](docs/PROTOCOL.md), [THIRD_PARTY_INTEGRATION.md](docs/THIRD_PARTY_INTEGRATION.md), and `screenshots/` |
+| `docs/` | [PROTOCOL.md](docs/PROTOCOL.md), [THIRD_PARTY_INTEGRATION.md](docs/THIRD_PARTY_INTEGRATION.md), [integrations/](docs/integrations/mihomo.md) ([sing-box](docs/integrations/singbox.md), [xray](docs/integrations/xray.md)), and `screenshots/` |
 | `tests/` | Anti-detection, C-ABI FFI, integration, rootless virtual TUN, and ignored live-server E2E tests |
 
 ## Quick Start
@@ -88,17 +89,18 @@ Manual route helpers are also available in [scripts/route-macos.sh](scripts/rout
 ### Share URI & Third-Party Export/Import
 
 ```bash
-# Export mirage:// URI, native sing-box JSON, or Mihomo YAML
+# Export mirage:// URI, native sing-box JSON, Mihomo YAML, or Xray-core JSON
 mirage export -c client.toml --format uri
 mirage export -c client.toml --format sing-box
 mirage export -c client.toml --format mihomo
+mirage export -c client.toml --format xray
 mirage export -c client.toml --format all
 
 # Import a mirage:// URI back into client.toml
 mirage import "mirage://<PSK>@203.0.113.10:30443?camo=tls&sni=www.example.com&udp=auto#MyNode" -o client.toml
 ```
 
-See [docs/PROTOCOL.md](docs/PROTOCOL.md) for the full wire specification and [docs/THIRD_PARTY_INTEGRATION.md](docs/THIRD_PARTY_INTEGRATION.md) for Go SDK and C-ABI integration guides.
+See [docs/PROTOCOL.md](docs/PROTOCOL.md) for the full wire specification and [docs/THIRD_PARTY_INTEGRATION.md](docs/THIRD_PARTY_INTEGRATION.md) for the 5-client compatibility matrix, Go SDK, core patches, and C-ABI integration guides.
 
 ## Testing & Verification
 

@@ -13,14 +13,14 @@ const Protocol = "mirage"
 
 // Settings mirrors the outbound settings JSON emitted by `mirage export --format xray`.
 type Settings struct {
-	Address     string                                                              `json:"address"`
-	Port        uint16                                                              `json:"port"`
-	UDPPort     uint16                                                              `json:"udpPort,omitempty"`
-	PSK         string                                                              `json:"psk"`
-	Camouflage  string                                                              `json:"camouflage,omitempty"`
-	SNI         string                                                              `json:"sni,omitempty"`
-	UDPMode     string                                                              `json:"udpMode,omitempty"`
-	Cipher      string                                                              `json:"cipher,omitempty"`
+	Address     string                                                            `json:"address"`
+	Port        uint16                                                            `json:"port"`
+	UDPPort     uint16                                                            `json:"udpPort,omitempty"`
+	PSK         string                                                            `json:"psk"`
+	Camouflage  string                                                            `json:"camouflage,omitempty"`
+	SNI         string                                                            `json:"sni,omitempty"`
+	UDPMode     string                                                            `json:"udpMode,omitempty"`
+	Cipher      string                                                            `json:"cipher,omitempty"`
 	DialContext func(ctx context.Context, network, addr string) (net.Conn, error) `json:"-"`
 }
 

@@ -374,10 +374,10 @@ func TestConfigValidationAndStdBase64URI(t *testing.T) {
 
 	// Invalid configs rejected by NewClient.
 	for name, mutate := range map[string]func(*Config){
-		"empty_host": func(c *Config) { c.ServerHost = "" },
-		"zero_port":  func(c *Config) { c.TCPPort = 0 },
-		"bad_camo":   func(c *Config) { c.Camouflage = "bogus" },
-		"bad_udp":    func(c *Config) { c.UDPMode = "bogus" },
+		"empty_host":      func(c *Config) { c.ServerHost = "" },
+		"zero_port":       func(c *Config) { c.TCPPort = 0 },
+		"bad_camo":        func(c *Config) { c.Camouflage = "bogus" },
+		"bad_udp":         func(c *Config) { c.UDPMode = "bogus" },
 		"non_ascii":       func(c *Config) { c.TLSSNI = "exámple.com" },
 		"sni_injection":   func(c *Config) { c.TLSSNI = "evil.com\"\n  x: 1" },
 		"partial_shaping": func(c *Config) { c.Shaping = ShapingConfig{EarlyChunkMin: 128} },
