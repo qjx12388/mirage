@@ -1,4 +1,5 @@
 pub mod fallback;
+pub mod mux;
 pub mod tcp;
 pub mod udp;
 
@@ -8,11 +9,23 @@ use std::sync::Arc;
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
-use tracing::info;
+use tracing::{debug, info};
 
 use crate::Result;
 use crate::config::{ServerConfig, decode_psk};
 use crate::replay::ReplayCache;
+
+pub const SERVER_UDP_SOCKET_BUFFER_BYTES: usize = 4 * 1024 * 1024;
+
+pub fn tune_server_udp_socket(socket: &UdpSocket) {
+    let sock_ref = socket2::SockRef::from(socket);
+    if let Err(e) = sock_ref.set_recv_buffer_size(SERVER_UDP_SOCKET_BUFFER_BYTES) {
+        debug!("failed to set server UDP SO_RCVBUF to {SERVER_UDP_SOCKET_BUFFER_BYTES}: {e}");
+    }
+    if let Err(e) = sock_ref.set_send_buffer_size(SERVER_UDP_SOCKET_BUFFER_BYTES) {
+        debug!("failed to set server UDP SO_SNDBUF to {SERVER_UDP_SOCKET_BUFFER_BYTES}: {e}");
+    }
+}
 
 pub struct ServerHandle {
     pub tcp_addr: SocketAddr,
@@ -40,6 +53,7 @@ pub async fn start_server(cfg: ServerConfig, shutdown: CancellationToken) -> Res
     let tcp_addr = tcp_listener.local_addr()?;
 
     let udp_socket = Arc::new(UdpSocket::bind(cfg.effective_udp_listen()).await?);
+    tune_server_udp_socket(&udp_socket);
     let udp_addr = udp_socket.local_addr()?;
 
     let replay_cache = Arc::new(ReplayCache::with_window_secs(cfg.max_clock_skew_secs));

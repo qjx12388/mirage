@@ -92,17 +92,17 @@ async fn forward_udp_packet(
     };
     let is_v6 = dst.is_ipv6();
 
-    let outbound = {
+    let (outbound, rebind_client_addr) = {
         let mut map = sessions.lock().await;
         if let Some(sess) = map.get_mut(&pkt.session_id) {
             if !sess.window.check_and_mark(pkt.seq) {
                 return;
             }
             sess.last_active.store(now, Ordering::Relaxed);
-            // Support client NAT rebinding by updating outer address on authenticated packets.
-            *sess.client_addr.write().await = peer;
+            // Support client NAT rebinding after releasing `sessions` lock.
+            let c_addr_ref = Arc::clone(&sess.client_addr);
             let slot = if is_v6 { &mut sess.out_v6 } else { &mut sess.out_v4 };
-            if let Some((sock, _)) = slot {
+            let sock = if let Some((sock, _)) = slot {
                 Arc::clone(sock)
             } else {
                 let bind_addr = if is_v6 { "[::]:0" } else { "0.0.0.0:0" };
@@ -110,6 +110,7 @@ async fn forward_udp_packet(
                     return;
                 };
                 let out = Arc::new(out);
+                let shaping = cfg.effective_shaping();
                 let task = spawn_udp_reply_task(
                     Arc::clone(&out),
                     Arc::clone(&socket),
@@ -117,13 +118,14 @@ async fn forward_udp_packet(
                     Arc::clone(&sess.last_active),
                     Arc::clone(&sess.send_seq),
                     Arc::clone(&udp_cache),
-                    cfg.shaping.udp_max_wire_size,
-                    cfg.shaping.udp_pad_max,
+                    shaping.udp_max_wire_size,
+                    shaping.udp_pad_max,
                     pkt.session_id,
                 );
                 *slot = Some((Arc::clone(&out), task));
                 out
-            }
+            };
+            (sock, Some(c_addr_ref))
         } else {
             if map.len() >= MAX_UDP_SESSIONS {
                 return;
@@ -136,6 +138,7 @@ async fn forward_udp_packet(
             let client_addr = Arc::new(RwLock::new(peer));
             let last_active = Arc::new(AtomicU64::new(now));
             let send_seq = Arc::new(AtomicU64::new(1));
+            let shaping = cfg.effective_shaping();
             let task = spawn_udp_reply_task(
                 Arc::clone(&out),
                 Arc::clone(&socket),
@@ -143,8 +146,8 @@ async fn forward_udp_packet(
                 Arc::clone(&last_active),
                 Arc::clone(&send_seq),
                 Arc::clone(&udp_cache),
-                cfg.shaping.udp_max_wire_size,
-                cfg.shaping.udp_pad_max,
+                shaping.udp_max_wire_size,
+                shaping.udp_pad_max,
                 pkt.session_id,
             );
             let mut window = SlidingWindow::new();
@@ -165,9 +168,14 @@ async fn forward_udp_packet(
                     out_v6,
                 },
             );
-            out
+            (out, None)
         }
     };
+    if let Some(c_addr_ref) = rebind_client_addr
+        && *c_addr_ref.read().await != peer
+    {
+        *c_addr_ref.write().await = peer;
+    }
     let _ = outbound.send_to(&pkt.payload, dst).await;
 }
 
@@ -253,5 +261,98 @@ pub async fn run_udp_server(
     let mut map = sessions.lock().await;
     for (_, s) in map.drain() {
         s.abort_tasks();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{CamouflageMode, CipherPreference, ShapingConfig, decode_psk, generate_psk};
+    use crate::server::tune_server_udp_socket;
+    use std::net::Ipv4Addr;
+
+    #[tokio::test]
+    async fn forward_udp_releases_sessions_lock_before_client_addr_write() {
+        let echo_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo_sock.local_addr().unwrap();
+        let echo_task = tokio::spawn(async move {
+            let mut buf = [0u8; 256];
+            if let Ok((n, src)) = echo_sock.recv_from(&mut buf).await {
+                let _ = echo_sock.send_to(&buf[..n], src).await;
+            }
+        });
+
+        let srv_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        tune_server_udp_socket(&srv_sock);
+        let psk = generate_psk().unwrap();
+        let cache = Arc::new(UdpEpochCipherCache::new(decode_psk(&psk).unwrap()));
+        let cfg = Arc::new(ServerConfig {
+            tcp_listen: "127.0.0.1:0".parse().unwrap(),
+            udp_listen: None,
+            psk,
+            camouflage: CamouflageMode::Tls,
+            tls_sni: "www.example.com".into(),
+            fallback_addr: None,
+            max_clock_skew_secs: 60,
+            allow_private_targets: true,
+            max_probe_tasks: 8,
+            max_idle_pool_sessions: 8,
+            pool_idle_timeout_secs: 60,
+            max_mux_sessions: 64,
+            cipher: CipherPreference::Auto,
+            shaping_profile: None,
+            shaping: ShapingConfig::default(),
+        });
+
+        let sessions: Arc<Mutex<HashMap<u64, ServerUdpSession>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let client_addr_ref = Arc::new(RwLock::new("127.0.0.1:10001".parse().unwrap()));
+        let out_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let noop_task = tokio::spawn(async {});
+        let mut window = SlidingWindow::new();
+        assert!(window.check_and_mark(1));
+        sessions.lock().await.insert(
+            42,
+            ServerUdpSession {
+                client_addr: Arc::clone(&client_addr_ref),
+                window,
+                last_active: Arc::new(AtomicU64::new(unix_now())),
+                send_seq: Arc::new(AtomicU64::new(1)),
+                out_v4: Some((out_sock, noop_task)),
+                out_v6: None,
+            },
+        );
+
+        // Hold client_addr write lock; forward_udp_packet must NOT hold sessions.lock() while waiting.
+        let write_guard = client_addr_ref.write().await;
+        let new_peer: SocketAddr = "127.0.0.1:20002".parse().unwrap();
+        let pkt = UdpPacket {
+            direction: UDP_DIR_C2S,
+            session_id: 42,
+            seq: 2,
+            timestamp: unix_now(),
+            addr: TargetAddr::V4(Ipv4Addr::LOCALHOST, echo_addr.port()),
+            payload: b"rebind".to_vec(),
+        };
+        let fwd = tokio::spawn(forward_udp_packet(
+            pkt,
+            new_peer,
+            unix_now(),
+            Arc::clone(&srv_sock),
+            Arc::clone(&sessions),
+            cfg,
+            cache,
+        ));
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        // If sessions.lock() were still held across client_addr.write().await, try_lock would fail.
+        let map_guard = sessions
+            .try_lock()
+            .expect("sessions lock must be released before awaiting client_addr write lock");
+        drop(map_guard);
+        drop(write_guard);
+
+        fwd.await.unwrap();
+        assert_eq!(*client_addr_ref.read().await, new_peer);
+        echo_task.abort();
     }
 }

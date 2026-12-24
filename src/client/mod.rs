@@ -1,3 +1,4 @@
+pub mod mux;
 pub mod netstack;
 pub mod protect;
 pub mod route;
@@ -62,16 +63,18 @@ pub async fn run_client(mut cfg: ClientConfig, force_auto_route: bool) -> Result
     let shutdown = CancellationToken::new();
     let port_ranges = cfg.effective_port_ranges()?;
     let hop_interval = Duration::from_secs(cfg.hop_interval_secs.unwrap_or(30));
-    let tcp_client = MirageTcpClient::with_pool_cipher_and_ports(
+    let shaping = cfg.effective_shaping();
+    let tcp_client = MirageTcpClient::with_pool_mux_cipher_and_ports(
         server_tcp,
         port_ranges.clone(),
         Arc::clone(&psk),
         cfg.camouflage,
         cfg.tls_sni.clone(),
         cfg.cipher,
-        cfg.shaping.clone(),
+        shaping.clone(),
         outbound_iface.clone(),
         cfg.pool.clone(),
+        cfg.mux.clone(),
         shutdown.clone(),
     );
     let udp_client = MirageUdpClient::with_port_rotation(
@@ -81,7 +84,7 @@ pub async fn run_client(mut cfg: ClientConfig, force_auto_route: bool) -> Result
         psk,
         cfg.udp_mode,
         cfg.max_clock_skew_secs,
-        cfg.shaping.clone(),
+        shaping,
         outbound_iface.as_deref(),
         Arc::clone(&tcp_client),
         Some(cfg.tun.peer),

@@ -30,6 +30,18 @@ pub fn export_sing_box(cfg: &ClientConfig) -> Result<String> {
     ob.insert("camouflage".into(), json!(u.camouflage.as_str()));
     ob.insert("tls_sni".into(), json!(u.tls_sni));
     ob.insert("udp_mode".into(), json!(udp_mode));
+    if let Some(profile) = cfg.shaping_profile {
+        ob.insert("shaping".into(), json!(profile.as_str()));
+    }
+    if cfg.pool.min_idle > 0 {
+        ob.insert("pool_min_idle".into(), json!(cfg.pool.min_idle));
+        ob.insert("pool_idle_ttl".into(), json!(cfg.pool.idle_ttl_secs));
+    }
+    if cfg.mux.max_conns > 0 {
+        ob.insert("mux_conns".into(), json!(cfg.mux.max_conns));
+        ob.insert("mux_max_streams".into(), json!(cfg.mux.max_streams));
+        ob.insert("mux_max_lifetime".into(), json!(cfg.mux.max_lifetime_secs));
+    }
     let doc = json!({ "outbounds": [ob] });
     Ok(serde_json::to_string_pretty(&doc).expect("valid JSON"))
 }
@@ -46,6 +58,21 @@ pub fn export_mihomo(cfg: &ClientConfig) -> Result<String> {
     }
     if let Some(hop) = u.hop_interval_secs {
         extra.push_str(&format!("    hop-interval: {hop}\n"));
+    }
+    if let Some(profile) = cfg.shaping_profile {
+        extra.push_str(&format!("    shaping: {}\n", profile.as_str()));
+    }
+    if cfg.pool.min_idle > 0 {
+        extra.push_str(&format!("    pool-min-idle: {}\n", cfg.pool.min_idle));
+        extra.push_str(&format!("    pool-idle-ttl: {}\n", cfg.pool.idle_ttl_secs));
+    }
+    if cfg.mux.max_conns > 0 {
+        extra.push_str(&format!("    mux-conns: {}\n", cfg.mux.max_conns));
+        extra.push_str(&format!("    mux-max-streams: {}\n", cfg.mux.max_streams));
+        extra.push_str(&format!(
+            "    mux-max-lifetime: {}\n",
+            cfg.mux.max_lifetime_secs
+        ));
     }
     Ok(format!(
         "# Native Mihomo (Clash.Meta) outbound using sdk/go/adapters/mihomo\n\
@@ -92,6 +119,18 @@ pub fn export_xray(cfg: &ClientConfig) -> Result<String> {
     settings.insert("camouflage".into(), json!(u.camouflage.as_str()));
     settings.insert("sni".into(), json!(u.tls_sni));
     settings.insert("udpMode".into(), json!(udp_mode));
+    if let Some(profile) = cfg.shaping_profile {
+        settings.insert("shaping".into(), json!(profile.as_str()));
+    }
+    if cfg.pool.min_idle > 0 {
+        settings.insert("poolMinIdle".into(), json!(cfg.pool.min_idle));
+        settings.insert("poolIdleTtl".into(), json!(cfg.pool.idle_ttl_secs));
+    }
+    if cfg.mux.max_conns > 0 {
+        settings.insert("muxConns".into(), json!(cfg.mux.max_conns));
+        settings.insert("muxMaxStreams".into(), json!(cfg.mux.max_streams));
+        settings.insert("muxMaxLifetime".into(), json!(cfg.mux.max_lifetime_secs));
+    }
     let doc = json!({
         "outbounds": [
             {
@@ -115,7 +154,10 @@ fn udp_mode_str(mode: UdpMode) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{CamouflageMode, CipherPreference, PoolConfig, ShapingConfig, TunConfig};
+    use crate::config::{
+        CamouflageMode, CipherPreference, MuxConfig, PoolConfig, ShapingConfig, ShapingProfile,
+        TunConfig,
+    };
 
     #[test]
     fn export_xray_valid_json_and_round_trip_fields() {
@@ -132,9 +174,11 @@ mod tests {
             udp_mode: UdpMode::OverTcp,
             max_clock_skew_secs: 60,
             cipher: CipherPreference::Auto,
+            shaping_profile: None,
             shaping: ShapingConfig::default(),
             tun: TunConfig::default(),
             pool: PoolConfig::default(),
+            mux: MuxConfig::default(),
         };
 
         let raw = export_xray(&cfg).expect("export_xray should succeed");
@@ -155,25 +199,56 @@ mod tests {
         assert!(s.get("multiPort").is_none());
         assert!(s.get("ports").is_none());
         assert!(s.get("hopInterval").is_none());
+        assert!(s.get("shaping").is_none());
+        assert!(s.get("muxConns").is_none());
 
         let mut hopping = cfg;
         hopping.multi_port = Some(false);
         hopping.ports = Some("30000-35000".into());
         hopping.hop_interval_secs = Some(30);
+        hopping.shaping_profile = Some(ShapingProfile::Fast);
+        hopping.pool = PoolConfig {
+            min_idle: 4,
+            idle_ttl_secs: 25,
+        };
+        hopping.mux = MuxConfig {
+            max_conns: 4,
+            max_streams: 32,
+            max_lifetime_secs: 240,
+            idle_timeout_secs: 90,
+        };
 
         let sb: serde_json::Value = serde_json::from_str(&export_sing_box(&hopping).unwrap()).unwrap();
         assert_eq!(sb["outbounds"][0]["multi_port"], false);
         assert_eq!(sb["outbounds"][0]["ports"], "30000-35000");
         assert_eq!(sb["outbounds"][0]["hop_interval"], 30);
+        assert_eq!(sb["outbounds"][0]["shaping"], "fast");
+        assert_eq!(sb["outbounds"][0]["pool_min_idle"], 4);
+        assert_eq!(sb["outbounds"][0]["pool_idle_ttl"], 25);
+        assert_eq!(sb["outbounds"][0]["mux_conns"], 4);
+        assert_eq!(sb["outbounds"][0]["mux_max_streams"], 32);
+        assert_eq!(sb["outbounds"][0]["mux_max_lifetime"], 240);
 
         let mh = export_mihomo(&hopping).unwrap();
         assert!(mh.contains("multi-port: false"));
         assert!(mh.contains("ports: \"30000-35000\""));
         assert!(mh.contains("hop-interval: 30"));
+        assert!(mh.contains("shaping: fast"));
+        assert!(mh.contains("pool-min-idle: 4"));
+        assert!(mh.contains("pool-idle-ttl: 25"));
+        assert!(mh.contains("mux-conns: 4"));
+        assert!(mh.contains("mux-max-streams: 32"));
+        assert!(mh.contains("mux-max-lifetime: 240"));
 
         let xr: serde_json::Value = serde_json::from_str(&export_xray(&hopping).unwrap()).unwrap();
         assert_eq!(xr["outbounds"][0]["settings"]["multiPort"], false);
         assert_eq!(xr["outbounds"][0]["settings"]["ports"], "30000-35000");
         assert_eq!(xr["outbounds"][0]["settings"]["hopInterval"], 30);
+        assert_eq!(xr["outbounds"][0]["settings"]["shaping"], "fast");
+        assert_eq!(xr["outbounds"][0]["settings"]["poolMinIdle"], 4);
+        assert_eq!(xr["outbounds"][0]["settings"]["poolIdleTtl"], 25);
+        assert_eq!(xr["outbounds"][0]["settings"]["muxConns"], 4);
+        assert_eq!(xr["outbounds"][0]["settings"]["muxMaxStreams"], 32);
+        assert_eq!(xr["outbounds"][0]["settings"]["muxMaxLifetime"], 240);
     }
 }

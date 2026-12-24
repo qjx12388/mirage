@@ -9,16 +9,19 @@ use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
-use crate::Result;
+use crate::{MirageError, Result};
+use crate::client::mux::MirageMuxPool;
 use crate::client::protect::connect_protected_tcp;
 use crate::config::{
-    CamouflageMode, CipherPreference, PoolConfig, PortRange, ShapingConfig, pick_port,
+    CamouflageMode, CipherPreference, MuxConfig, PoolConfig, PortRange, ShapingConfig, pick_port,
 };
 use crate::crypto::{SecretKey, random_range_u64};
 use crate::protocol::{
-    FLAG_POOLED_TCP, FLAG_TCP_STREAM, MirageReader, MirageWriter, TargetAddr, build_client_init,
-    pump_mirage_stream, read_server_init,
+    FLAG_MUX, FLAG_POOLED_TCP, FLAG_TCP_STREAM, MirageReader, MirageWriter, MuxStream, TargetAddr,
+    build_client_init, pump_mirage_stream, pump_mux_stream, read_server_init,
 };
+
+const HEDGE_DELAY: Duration = Duration::from_millis(1_200);
 
 type MirageStreamPair = (MirageReader<OwnedReadHalf>, MirageWriter<OwnedWriteHalf>);
 
@@ -49,7 +52,9 @@ pub struct MirageTcpClient {
     cipher: CipherPreference,
     shaping: ShapingConfig,
     outbound_iface: Option<String>,
+    hedge_delay: Duration,
     pool: Option<Arc<TcpPool>>,
+    mux: Option<Arc<MirageMuxPool>>,
 }
 
 impl MirageTcpClient {
@@ -70,7 +75,9 @@ impl MirageTcpClient {
             cipher: CipherPreference::Auto,
             shaping,
             outbound_iface,
+            hedge_delay: HEDGE_DELAY,
             pool: None,
+            mux: None,
         }
     }
 
@@ -84,10 +91,48 @@ impl MirageTcpClient {
         self
     }
 
+    pub fn with_mux_config(
+        mut self,
+        mux_cfg: MuxConfig,
+        shutdown: CancellationToken,
+    ) -> Self {
+        self.mux = if mux_cfg.max_conns > 0 {
+            Some(Arc::new(MirageMuxPool::new(mux_cfg, shutdown)))
+        } else {
+            None
+        };
+        self
+    }
+
+    pub fn with_hedge_delay(mut self, delay: Duration) -> Self {
+        self.hedge_delay = delay;
+        self
+    }
+
     fn next_server_addr(&self) -> SocketAddr {
         let port = pick_port(&self.port_ranges, self.server_addr.port())
             .unwrap_or_else(|_| self.server_addr.port());
         SocketAddr::new(self.server_addr.ip(), port)
+    }
+
+    fn next_server_addr_excluding(&self, exclude: Option<SocketAddr>) -> SocketAddr {
+        let mut addr = self.next_server_addr();
+        if let Some(ex) = exclude {
+            let total_ports: u64 = self
+                .port_ranges
+                .iter()
+                .map(|r| u64::from(r.end - r.start) + 1)
+                .sum();
+            if total_ports > 1 {
+                for _ in 0..8 {
+                    if addr != ex {
+                        break;
+                    }
+                    addr = self.next_server_addr();
+                }
+            }
+        }
+        addr
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -153,6 +198,35 @@ impl MirageTcpClient {
         pool_cfg: PoolConfig,
         shutdown: CancellationToken,
     ) -> Arc<Self> {
+        Self::with_pool_mux_cipher_and_ports(
+            server_addr,
+            port_ranges,
+            psk,
+            camouflage,
+            tls_sni,
+            cipher,
+            shaping,
+            outbound_iface,
+            pool_cfg,
+            MuxConfig::default(),
+            shutdown,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_pool_mux_cipher_and_ports(
+        server_addr: SocketAddr,
+        port_ranges: Vec<PortRange>,
+        psk: Arc<SecretKey>,
+        camouflage: CamouflageMode,
+        tls_sni: String,
+        cipher: CipherPreference,
+        shaping: ShapingConfig,
+        outbound_iface: Option<String>,
+        pool_cfg: PoolConfig,
+        mux_cfg: MuxConfig,
+        shutdown: CancellationToken,
+    ) -> Arc<Self> {
         let pool = if pool_cfg.min_idle > 0 {
             Some(Arc::new(TcpPool {
                 cfg: pool_cfg,
@@ -162,8 +236,13 @@ impl MirageTcpClient {
                     next_attempt: Instant::now(),
                 }),
                 refilling: AtomicBool::new(false),
-                shutdown,
+                shutdown: shutdown.clone(),
             }))
+        } else {
+            None
+        };
+        let mux = if mux_cfg.max_conns > 0 {
+            Some(Arc::new(MirageMuxPool::new(mux_cfg, shutdown)))
         } else {
             None
         };
@@ -176,7 +255,9 @@ impl MirageTcpClient {
             cipher,
             shaping,
             outbound_iface,
+            hedge_delay: HEDGE_DELAY,
             pool,
+            mux,
         })
     }
 
@@ -191,8 +272,27 @@ impl MirageTcpClient {
         }
     }
 
-    async fn open_direct_stream(&self, flags: u8, target: TargetAddr) -> Result<MirageStreamPair> {
-        let dest = self.next_server_addr();
+    pub async fn mux_conn_count(&self) -> usize {
+        match &self.mux {
+            Some(m) => m.active_conn_count().await,
+            None => 0,
+        }
+    }
+
+    pub async fn open_mux_stream(&self, target: TargetAddr) -> Result<MuxStream> {
+        let Some(mux) = &self.mux else {
+            return Err(MirageError::Config("mux is disabled".into()));
+        };
+        mux.open_stream(&target, |flags, t| self.open_direct_stream(flags, t))
+            .await
+    }
+
+    async fn open_direct_stream_to(
+        &self,
+        dest: SocketAddr,
+        flags: u8,
+        target: TargetAddr,
+    ) -> Result<MirageStreamPair> {
         let mut stream = tokio::time::timeout(
             Duration::from_secs(10),
             connect_protected_tcp(dest, self.outbound_iface.as_deref()),
@@ -229,6 +329,63 @@ impl MirageTcpClient {
             &self.shaping,
         )?;
         Ok((reader, writer))
+    }
+
+    pub(crate) async fn open_direct_stream(
+        &self,
+        flags: u8,
+        target: TargetAddr,
+    ) -> Result<MirageStreamPair> {
+        let dest1 = self.next_server_addr();
+        if flags != FLAG_TCP_STREAM && flags != FLAG_MUX {
+            return self.open_direct_stream_to(dest1, flags, target).await;
+        }
+        let dest2 = self.next_server_addr_excluding(Some(dest1));
+        let fut1 = self.open_direct_stream_to(dest1, flags, target.clone());
+        tokio::pin!(fut1);
+        tokio::select! {
+            res1 = &mut fut1 => {
+                match res1 {
+                    Ok(pair) => Ok(pair),
+                    Err(_) => {
+                        // Retry once on a fresh random port when multi-port is active.
+                        self.open_direct_stream_to(dest2, flags, target).await
+                    }
+                }
+            }
+            _ = tokio::time::sleep(self.hedge_delay) => {
+                let fut2 = self.open_direct_stream_to(dest2, flags, target);
+                tokio::pin!(fut2);
+                let mut fut1_done = false;
+                let mut fut2_done = false;
+                let mut last_err: Option<MirageError> = None;
+                loop {
+                    tokio::select! {
+                        res1 = &mut fut1, if !fut1_done => {
+                            fut1_done = true;
+                            match res1 {
+                                Ok(pair) => return Ok(pair),
+                                Err(e) => {
+                                    let _ = last_err.insert(e);
+                                }
+                            }
+                        }
+                        res2 = &mut fut2, if !fut2_done => {
+                            fut2_done = true;
+                            match res2 {
+                                Ok(pair) => return Ok(pair),
+                                Err(e) => {
+                                    let _ = last_err.insert(e);
+                                }
+                            }
+                        }
+                    }
+                    if fut1_done && fut2_done {
+                        return Err(last_err.expect("both hedged dials failed"));
+                    }
+                }
+            }
+        }
     }
 
     fn schedule_refill(&self) {
@@ -379,7 +536,142 @@ impl MirageTcpClient {
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
+        if let Some(mux) = &self.mux {
+            match mux
+                .open_stream(&target, |flags, t| self.open_direct_stream(flags, t))
+                .await
+            {
+                Ok(stream) => return pump_mux_stream(local, stream, shutdown).await,
+                Err(e) => debug!("mux open failed ({e}); falling back to pooled/direct TCP"),
+            }
+        }
         let (m_reader, m_writer) = self.open_stream(FLAG_TCP_STREAM, target).await?;
         pump_mirage_stream(local, m_reader, m_writer, shutdown).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{ServerConfig, ShapingProfile, decode_psk, generate_psk};
+    use crate::server::start_server;
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn hedged_dial_wins_on_second_attempt_and_drops_loser() {
+        let psk = generate_psk().unwrap();
+        let psk_key = Arc::new(decode_psk(&psk).unwrap());
+        let srv = start_server(
+            ServerConfig {
+                tcp_listen: "127.0.0.1:0".parse().unwrap(),
+                udp_listen: Some("127.0.0.1:0".parse().unwrap()),
+                psk: psk.clone(),
+                camouflage: CamouflageMode::Tls,
+                tls_sni: "www.example.com".into(),
+                fallback_addr: None,
+                max_clock_skew_secs: 60,
+                allow_private_targets: true,
+                max_probe_tasks: 8,
+                max_idle_pool_sessions: 8,
+                pool_idle_timeout_secs: 60,
+                max_mux_sessions: 16,
+                cipher: CipherPreference::Auto,
+                shaping_profile: Some(ShapingProfile::Fast),
+                shaping: ShapingConfig::default(),
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let (loser_closed_tx, loser_closed_rx) = tokio::sync::oneshot::channel::<()>();
+        let real_srv_addr = srv.tcp_addr;
+
+        // First dial stalls after ClientInit; hedged second dial proxies to real Mirage server.
+        let proxy_task = tokio::spawn(async move {
+            let (mut s1, _) = proxy_listener.accept().await.unwrap();
+            let stall_task = tokio::spawn(async move {
+                let mut drain = [0u8; 2048];
+                loop {
+                    match s1.read(&mut drain).await {
+                        Ok(0) | Err(_) => {
+                            let _ = loser_closed_tx.send(());
+                            break;
+                        }
+                        Ok(_) => continue,
+                    }
+                }
+            });
+            let (mut s2, _) = proxy_listener.accept().await.unwrap();
+            let mut upstream = tokio::net::TcpStream::connect(real_srv_addr).await.unwrap();
+            let _ = tokio::io::copy_bidirectional(&mut s2, &mut upstream).await;
+            let _ = stall_task.await;
+        });
+
+        let client = MirageTcpClient::new(
+            proxy_addr,
+            psk_key,
+            CamouflageMode::Tls,
+            "www.example.com".into(),
+            ShapingProfile::Fast.shaping_config(),
+            None,
+        )
+        .with_hedge_delay(Duration::from_millis(120));
+
+        // Verify FLAG_MUX hedged dial succeeds via attempt #2 and cancels attempt #1.
+        let (r, mut w) = tokio::time::timeout(
+            Duration::from_secs(2),
+            client.open_direct_stream(FLAG_MUX, TargetAddr::None),
+        )
+        .await
+        .expect("hedged dial should not hang")
+        .expect("hedged dial should succeed on second attempt");
+        tokio::time::timeout(Duration::from_secs(1), loser_closed_rx)
+            .await
+            .expect("losing dial socket must be closed cleanly")
+            .unwrap();
+        w.write_close().await.unwrap();
+        drop(r);
+        drop(w);
+        proxy_task.abort();
+        srv.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn hedged_dial_returns_error_when_both_attempts_fail() {
+        let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead_listener.local_addr().unwrap();
+        let accept_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count_ref = Arc::clone(&accept_count);
+        let dead_task = tokio::spawn(async move {
+            loop {
+                let Ok((s, _)) = dead_listener.accept().await else {
+                    break;
+                };
+                count_ref.fetch_add(1, Ordering::Relaxed);
+                drop(s);
+            }
+        });
+
+        let psk = Arc::new(decode_psk(&generate_psk().unwrap()).unwrap());
+        let client = MirageTcpClient::new(
+            dead_addr,
+            psk,
+            CamouflageMode::Tls,
+            "www.example.com".into(),
+            ShapingProfile::Fast.shaping_config(),
+            None,
+        )
+        .with_hedge_delay(Duration::from_millis(100));
+
+        let res = client
+            .open_direct_stream(FLAG_TCP_STREAM, TargetAddr::V4(std::net::Ipv4Addr::new(1, 1, 1, 1), 80))
+            .await;
+        assert!(res.is_err());
+        assert_eq!(accept_count.load(Ordering::Relaxed), 2);
+        dead_task.abort();
     }
 }

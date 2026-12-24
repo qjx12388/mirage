@@ -1,12 +1,13 @@
+use std::collections::{HashMap, VecDeque};
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::pin::Pin;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 use x25519_dalek::EphemeralSecret;
 
@@ -29,6 +30,13 @@ pub const PROTOCOL_VERSION: u8 = 0x02;
 pub const FLAG_TCP_STREAM: u8 = 0x01;
 pub const FLAG_UDP_OVER_TCP: u8 = 0x02;
 pub const FLAG_POOLED_TCP: u8 = 0x03;
+pub const FLAG_MUX: u8 = 0x04;
+
+pub const MUX_MAX_STREAMS_PER_CONN: usize = 128;
+pub const MUX_MAX_DATA_PAYLOAD: usize = MAX_FRAME_PAYLOAD - 4; // 16380
+pub const MUX_INITIAL_WINDOW: u32 = 512 * 1024;
+pub const MUX_WINDOW_UPDATE_THRESHOLD: u32 = 128 * 1024;
+pub const MUX_FIN_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub const CLIENT_HDR_PT_LEN: usize = 32;
 pub const CLIENT_HDR_CT_LEN: usize = CLIENT_HDR_PT_LEN + AEAD_TAG_LEN; // 48
@@ -160,6 +168,11 @@ pub enum FrameType {
     Chaff = 0x03,
     Close = 0x04,
     Connect = 0x05,
+    MuxOpen = 0x06,
+    MuxData = 0x07,
+    MuxFin = 0x08,
+    MuxReset = 0x09,
+    MuxWindowUpdate = 0x0A,
 }
 
 impl FrameType {
@@ -170,6 +183,11 @@ impl FrameType {
             0x03 => Ok(FrameType::Chaff),
             0x04 => Ok(FrameType::Close),
             0x05 => Ok(FrameType::Connect),
+            0x06 => Ok(FrameType::MuxOpen),
+            0x07 => Ok(FrameType::MuxData),
+            0x08 => Ok(FrameType::MuxFin),
+            0x09 => Ok(FrameType::MuxReset),
+            0x0A => Ok(FrameType::MuxWindowUpdate),
             other => Err(MirageError::Protocol(format!("unknown frame type: {other:#x}"))),
         }
     }
@@ -305,7 +323,11 @@ pub fn parse_client_init(
         return Err(MirageError::AuthFailed);
     }
     let flags = hdr[1];
-    if flags != FLAG_TCP_STREAM && flags != FLAG_UDP_OVER_TCP && flags != FLAG_POOLED_TCP {
+    if flags != FLAG_TCP_STREAM
+        && flags != FLAG_UDP_OVER_TCP
+        && flags != FLAG_POOLED_TCP
+        && flags != FLAG_MUX
+    {
         return Err(MirageError::AuthFailed);
     }
     let ts = u64::from_be_bytes(hdr[2..10].try_into().expect("8 bytes"));
@@ -627,9 +649,55 @@ impl<W: AsyncWrite + Unpin> MirageWriter<W> {
             self.seq = 0;
         }
         self.shaper.on_frame_sent_typed(
-            frame_type == FrameType::Data,
+            matches!(frame_type, FrameType::Data | FrameType::MuxData),
             frame_type != FrameType::Connect,
         );
+        Ok(())
+    }
+
+    pub fn shaper_is_early(&self) -> bool {
+        self.shaper.is_early()
+    }
+
+    pub fn next_chaff_len(&mut self) -> usize {
+        self.shaper.next_chaff_len()
+    }
+
+    pub async fn write_frames_batched(&mut self, frames: &[(FrameType, Vec<u8>)]) -> Result<()> {
+        self.scratch.clear();
+        let mut wrote_any = false;
+        for (frame_type, payload) in frames {
+            wrote_any = true;
+            if self.shaper.is_early() {
+                if !self.scratch.is_empty() {
+                    self.inner.write_all(&self.scratch).await?;
+                    self.scratch.clear();
+                }
+                if *frame_type == FrameType::MuxData && self.shaper.should_emit_chaff() {
+                    let chaff_len = self.shaper.next_chaff_len();
+                    let chaff = vec![0u8; chaff_len];
+                    self.write_frame_inner(FrameType::Chaff, &chaff, true)
+                        .await?;
+                }
+                if *frame_type == FrameType::MuxData {
+                    self.shaper.maybe_jitter().await;
+                }
+                self.write_frame_inner(*frame_type, payload, true).await?;
+            } else {
+                self.encode_frame_into_scratch(*frame_type, payload)?;
+                if self.scratch.len() >= BULK_BATCH_BYTES {
+                    self.inner.write_all(&self.scratch).await?;
+                    self.scratch.clear();
+                }
+            }
+        }
+        if !self.scratch.is_empty() {
+            self.inner.write_all(&self.scratch).await?;
+            self.scratch.clear();
+        }
+        if wrote_any {
+            self.inner.flush().await?;
+        }
         Ok(())
     }
 
@@ -642,6 +710,8 @@ impl<W: AsyncWrite + Unpin> MirageWriter<W> {
         self.scratch.clear();
         self.encode_frame_into_scratch(frame_type, payload)?;
         self.inner.write_all(&self.scratch).await?;
+        // Clear so a subsequent bulk write_frames_batched never re-emits the last early frame.
+        self.scratch.clear();
         if flush {
             self.inner.flush().await?;
         }
@@ -771,6 +841,23 @@ impl<R: AsyncRead + Unpin> MirageReader<R> {
     /// Reads the next non-chaff frame into `out`, reusing internal scratch buffers.
     /// Returns `Ok(None)` on `Close` or clean EOF at a frame/record boundary.
     pub async fn read_frame_into(&mut self, out: &mut Vec<u8>) -> Result<Option<FrameType>> {
+        self.read_frame_into_inner(out, true).await
+    }
+
+    /// Reads the next frame into `out` including `Chaff` keepalives.
+    /// Returns `Ok(None)` on `Close` or clean EOF at a frame/record boundary.
+    pub async fn read_frame_including_chaff(
+        &mut self,
+        out: &mut Vec<u8>,
+    ) -> Result<Option<FrameType>> {
+        self.read_frame_into_inner(out, false).await
+    }
+
+    async fn read_frame_into_inner(
+        &mut self,
+        out: &mut Vec<u8>,
+        skip_chaff: bool,
+    ) -> Result<Option<FrameType>> {
         loop {
             let nonce = seq_to_nonce(self.seq);
             let frame_type = match self.camouflage {
@@ -868,9 +955,20 @@ impl<R: AsyncRead + Unpin> MirageReader<R> {
             }
 
             match frame_type {
-                FrameType::Chaff => continue,
+                FrameType::Chaff if skip_chaff => continue,
+                FrameType::Chaff => {
+                    out.clear();
+                    return Ok(Some(FrameType::Chaff));
+                }
                 FrameType::Close => return Ok(None),
-                FrameType::Data | FrameType::UdpOverTcp | FrameType::Connect => {
+                FrameType::Data
+                | FrameType::UdpOverTcp
+                | FrameType::Connect
+                | FrameType::MuxOpen
+                | FrameType::MuxData
+                | FrameType::MuxFin
+                | FrameType::MuxReset
+                | FrameType::MuxWindowUpdate => {
                     return Ok(Some(frame_type));
                 }
             }
@@ -921,6 +1019,763 @@ impl<R: AsyncRead + Unpin> AsyncRead for PrefixedReader<R> {
 
 const HALF_CLOSE_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
+pub fn encode_mux_open(stream_id: u32, target: &TargetAddr) -> Result<Vec<u8>> {
+    if stream_id == 0 {
+        return Err(MirageError::Protocol("mux stream_id must be >= 1".into()));
+    }
+    if *target == TargetAddr::None {
+        return Err(MirageError::Protocol(
+            "MuxOpen requires a target address".into(),
+        ));
+    }
+    let mut out = Vec::with_capacity(32);
+    out.extend_from_slice(&stream_id.to_be_bytes());
+    target.encode(&mut out)?;
+    if out.len() > MAX_FRAME_PAYLOAD {
+        return Err(MirageError::Protocol("MuxOpen payload exceeds max".into()));
+    }
+    Ok(out)
+}
+
+pub fn decode_mux_open(payload: &[u8]) -> Result<(u32, TargetAddr)> {
+    if payload.len() < 5 {
+        return Err(MirageError::Protocol("MuxOpen payload too short".into()));
+    }
+    let stream_id = u32::from_be_bytes(payload[..4].try_into().expect("4 bytes"));
+    if stream_id == 0 {
+        return Err(MirageError::Protocol("mux stream_id must be >= 1".into()));
+    }
+    let (target, consumed) = TargetAddr::decode(&payload[4..])?;
+    if consumed != payload.len() - 4 || target == TargetAddr::None {
+        return Err(MirageError::Protocol("invalid target in MuxOpen".into()));
+    }
+    Ok((stream_id, target))
+}
+
+pub fn encode_mux_data(stream_id: u32, data: &[u8]) -> Result<Vec<u8>> {
+    if stream_id == 0 {
+        return Err(MirageError::Protocol("mux stream_id must be >= 1".into()));
+    }
+    if data.len() > MUX_MAX_DATA_PAYLOAD {
+        return Err(MirageError::Protocol("MuxData payload exceeds max".into()));
+    }
+    let mut out = Vec::with_capacity(4 + data.len());
+    out.extend_from_slice(&stream_id.to_be_bytes());
+    out.extend_from_slice(data);
+    Ok(out)
+}
+
+pub fn decode_mux_data(payload: &[u8]) -> Result<(u32, &[u8])> {
+    if payload.len() < 4 || payload.len() > MAX_FRAME_PAYLOAD {
+        return Err(MirageError::Protocol("MuxData payload out of bounds".into()));
+    }
+    let stream_id = u32::from_be_bytes(payload[..4].try_into().expect("4 bytes"));
+    if stream_id == 0 {
+        return Err(MirageError::Protocol("mux stream_id must be >= 1".into()));
+    }
+    Ok((stream_id, &payload[4..]))
+}
+
+pub fn encode_mux_stream_id(stream_id: u32) -> [u8; 4] {
+    stream_id.to_be_bytes()
+}
+
+pub fn decode_mux_stream_id(payload: &[u8]) -> Result<u32> {
+    if payload.len() != 4 {
+        return Err(MirageError::Protocol("mux control frame must be 4 bytes".into()));
+    }
+    let stream_id = u32::from_be_bytes(payload[..4].try_into().expect("4 bytes"));
+    if stream_id == 0 {
+        return Err(MirageError::Protocol("mux stream_id must be >= 1".into()));
+    }
+    Ok(stream_id)
+}
+
+pub fn encode_mux_window_update(stream_id: u32, increment: u32) -> [u8; 8] {
+    let mut out = [0u8; 8];
+    out[..4].copy_from_slice(&stream_id.to_be_bytes());
+    out[4..8].copy_from_slice(&increment.to_be_bytes());
+    out
+}
+
+pub fn decode_mux_window_update(payload: &[u8]) -> Result<(u32, u32)> {
+    if payload.len() != 8 {
+        return Err(MirageError::Protocol(
+            "MuxWindowUpdate must be 8 bytes".into(),
+        ));
+    }
+    let stream_id = u32::from_be_bytes(payload[..4].try_into().expect("4 bytes"));
+    let increment = u32::from_be_bytes(payload[4..8].try_into().expect("4 bytes"));
+    if stream_id == 0 || increment == 0 {
+        return Err(MirageError::Protocol(
+            "invalid MuxWindowUpdate stream_id or increment".into(),
+        ));
+    }
+    Ok((stream_id, increment))
+}
+
+struct MuxStreamState {
+    recv_buf: VecDeque<u8>,
+    recv_remaining_window: u32,
+    recv_consumed_since_update: u32,
+    send_window: u32,
+    local_fin: bool,
+    remote_fin: bool,
+    reset: bool,
+    conn_closed: bool,
+    removed: bool,
+}
+
+pub(crate) struct MuxStreamInner {
+    id: u32,
+    state: StdMutex<MuxStreamState>,
+    read_notify: Notify,
+    write_notify: Notify,
+    cancel: CancellationToken,
+    registry: Arc<MuxRegistry>,
+}
+
+pub(crate) struct MuxRegistry {
+    streams: StdMutex<HashMap<u32, Arc<MuxStreamInner>>>,
+    ctrl_tx: mpsc::UnboundedSender<(FrameType, Vec<u8>)>,
+    data_tx: mpsc::Sender<(FrameType, Vec<u8>)>,
+    created_at: Instant,
+    last_stream_activity_ms: AtomicU64,
+    last_wire_tx_ms: AtomicU64,
+    retiring: AtomicBool,
+    close_sent: AtomicBool,
+    conn_closed: AtomicBool,
+    stop: CancellationToken,
+}
+
+impl MuxRegistry {
+    pub(crate) fn new(
+        ctrl_tx: mpsc::UnboundedSender<(FrameType, Vec<u8>)>,
+        data_tx: mpsc::Sender<(FrameType, Vec<u8>)>,
+        stop: CancellationToken,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            streams: StdMutex::new(HashMap::new()),
+            ctrl_tx,
+            data_tx,
+            created_at: Instant::now(),
+            last_stream_activity_ms: AtomicU64::new(0),
+            last_wire_tx_ms: AtomicU64::new(0),
+            retiring: AtomicBool::new(false),
+            close_sent: AtomicBool::new(false),
+            conn_closed: AtomicBool::new(false),
+            stop,
+        })
+    }
+
+    pub(crate) fn now_ms(&self) -> u64 {
+        self.created_at.elapsed().as_millis().min(u64::MAX as u128) as u64
+    }
+
+    pub(crate) fn touch_stream_activity(&self) {
+        self.last_stream_activity_ms
+            .store(self.now_ms(), Ordering::Release);
+    }
+
+    pub(crate) fn touch_wire_tx(&self) {
+        self.last_wire_tx_ms.store(self.now_ms(), Ordering::Release);
+    }
+
+    pub(crate) fn stream_idle_elapsed(&self) -> Duration {
+        let last = self.last_stream_activity_ms.load(Ordering::Acquire);
+        Duration::from_millis(self.now_ms().saturating_sub(last))
+    }
+
+    pub(crate) fn wire_tx_idle_elapsed(&self) -> Duration {
+        let last = self.last_wire_tx_ms.load(Ordering::Acquire);
+        Duration::from_millis(self.now_ms().saturating_sub(last))
+    }
+
+    pub(crate) fn active_streams(&self) -> usize {
+        self.streams.lock().expect("mux registry poisoned").len()
+    }
+
+    pub(crate) fn age(&self) -> Duration {
+        self.created_at.elapsed()
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.conn_closed.load(Ordering::Acquire) || self.stop.is_cancelled()
+    }
+
+    pub(crate) fn is_retiring(&self) -> bool {
+        self.retiring.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn send_ctrl(&self, frame_type: FrameType, payload: Vec<u8>) -> bool {
+        self.ctrl_tx.send((frame_type, payload)).is_ok()
+    }
+
+    pub(crate) fn close_gracefully(&self) {
+        self.retiring.store(true, Ordering::Release);
+        if !self.close_sent.swap(true, Ordering::AcqRel) {
+            let _ = self.ctrl_tx.send((FrameType::Close, Vec::new()));
+        }
+    }
+
+    pub(crate) fn mark_retiring(&self) {
+        self.retiring.store(true, Ordering::Release);
+        if self.active_streams() == 0 {
+            self.close_gracefully();
+        }
+    }
+
+    pub(crate) fn try_insert_stream(
+        self: &Arc<Self>,
+        id: u32,
+        max_streams: usize,
+    ) -> Option<Arc<MuxStreamInner>> {
+        if self.is_closed() || id == 0 {
+            return None;
+        }
+        let mut map = self.streams.lock().expect("mux registry poisoned");
+        let cap = max_streams.min(MUX_MAX_STREAMS_PER_CONN);
+        if map.len() >= cap || map.contains_key(&id) {
+            return None;
+        }
+        let inner = Arc::new(MuxStreamInner {
+            id,
+            state: StdMutex::new(MuxStreamState {
+                recv_buf: VecDeque::new(),
+                recv_remaining_window: MUX_INITIAL_WINDOW,
+                recv_consumed_since_update: 0,
+                send_window: MUX_INITIAL_WINDOW,
+                local_fin: false,
+                remote_fin: false,
+                reset: false,
+                conn_closed: false,
+                removed: false,
+            }),
+            read_notify: Notify::new(),
+            write_notify: Notify::new(),
+            cancel: self.stop.child_token(),
+            registry: Arc::clone(self),
+        });
+        map.insert(id, Arc::clone(&inner));
+        drop(map);
+        self.touch_stream_activity();
+        Some(inner)
+    }
+
+    pub(crate) fn remove_stream(&self, id: u32) {
+        let removed_entry = {
+            let mut map = self.streams.lock().expect("mux registry poisoned");
+            map.remove(&id)
+        };
+        if let Some(entry) = removed_entry {
+            entry.state.lock().expect("mux stream poisoned").removed = true;
+        }
+        self.touch_stream_activity();
+        if self.retiring.load(Ordering::Acquire) && self.active_streams() == 0 {
+            self.close_gracefully();
+        }
+    }
+
+    pub(crate) fn on_mux_data(&self, stream_id: u32, data: &[u8]) {
+        self.touch_stream_activity();
+        let stream = {
+            let map = self.streams.lock().expect("mux registry poisoned");
+            map.get(&stream_id).cloned()
+        };
+        let Some(stream) = stream else {
+            return;
+        };
+        let mut send_rst = false;
+        {
+            let mut st = stream.state.lock().expect("mux stream poisoned");
+            if st.reset || st.conn_closed || st.remote_fin {
+                return;
+            }
+            if data.is_empty() {
+                return;
+            }
+            let n = data.len() as u32;
+            if n > st.recv_remaining_window {
+                st.reset = true;
+                st.recv_buf.clear();
+                send_rst = true;
+            } else {
+                st.recv_remaining_window -= n;
+                st.recv_buf.extend(data);
+            }
+        }
+        if send_rst {
+            stream.cancel.cancel();
+            stream.read_notify.notify_waiters();
+            stream.write_notify.notify_waiters();
+            self.remove_stream(stream_id);
+            let _ = self.send_ctrl(FrameType::MuxReset, encode_mux_stream_id(stream_id).to_vec());
+        } else {
+            stream.read_notify.notify_waiters();
+        }
+    }
+
+    pub(crate) fn on_mux_fin(&self, stream_id: u32) {
+        self.touch_stream_activity();
+        let stream = {
+            let map = self.streams.lock().expect("mux registry poisoned");
+            map.get(&stream_id).cloned()
+        };
+        let Some(stream) = stream else {
+            return;
+        };
+        let both_done = {
+            let mut st = stream.state.lock().expect("mux stream poisoned");
+            if st.reset || st.conn_closed {
+                return;
+            }
+            st.remote_fin = true;
+            st.local_fin
+        };
+        stream.read_notify.notify_waiters();
+        if both_done {
+            self.remove_stream(stream_id);
+        }
+    }
+
+    pub(crate) fn on_mux_reset(&self, stream_id: u32) {
+        self.touch_stream_activity();
+        let stream = {
+            let mut map = self.streams.lock().expect("mux registry poisoned");
+            map.remove(&stream_id)
+        };
+        if let Some(stream) = stream {
+            {
+                let mut st = stream.state.lock().expect("mux stream poisoned");
+                st.reset = true;
+                st.removed = true;
+                st.recv_buf.clear();
+            }
+            stream.cancel.cancel();
+            stream.read_notify.notify_waiters();
+            stream.write_notify.notify_waiters();
+        }
+        if self.retiring.load(Ordering::Acquire) && self.active_streams() == 0 {
+            self.close_gracefully();
+        }
+    }
+
+    pub(crate) fn on_mux_window_update(&self, stream_id: u32, increment: u32) {
+        self.touch_stream_activity();
+        let stream = {
+            let map = self.streams.lock().expect("mux registry poisoned");
+            map.get(&stream_id).cloned()
+        };
+        let Some(stream) = stream else {
+            return;
+        };
+        let overflow = {
+            let mut st = stream.state.lock().expect("mux stream poisoned");
+            if st.reset || st.conn_closed || st.local_fin {
+                return;
+            }
+            match st.send_window.checked_add(increment) {
+                Some(new_win) if new_win <= (u32::MAX / 2) => {
+                    st.send_window = new_win;
+                    false
+                }
+                _ => {
+                    st.reset = true;
+                    st.recv_buf.clear();
+                    true
+                }
+            }
+        };
+        if overflow {
+            stream.cancel.cancel();
+            stream.read_notify.notify_waiters();
+            stream.write_notify.notify_waiters();
+            self.remove_stream(stream_id);
+            let _ = self.send_ctrl(FrameType::MuxReset, encode_mux_stream_id(stream_id).to_vec());
+        } else {
+            stream.write_notify.notify_waiters();
+        }
+    }
+
+    pub(crate) fn reset_and_remove(&self, stream_id: u32) {
+        let stream = {
+            let mut map = self.streams.lock().expect("mux registry poisoned");
+            map.remove(&stream_id)
+        };
+        let mut should_send = false;
+        if let Some(stream) = stream {
+            {
+                let mut st = stream.state.lock().expect("mux stream poisoned");
+                if !st.reset && !st.conn_closed {
+                    st.reset = true;
+                    st.recv_buf.clear();
+                    should_send = true;
+                }
+                st.removed = true;
+            }
+            stream.cancel.cancel();
+            stream.read_notify.notify_waiters();
+            stream.write_notify.notify_waiters();
+        }
+        if should_send {
+            let _ = self.send_ctrl(FrameType::MuxReset, encode_mux_stream_id(stream_id).to_vec());
+        }
+        if self.retiring.load(Ordering::Acquire) && self.active_streams() == 0 {
+            self.close_gracefully();
+        }
+    }
+
+    pub(crate) fn close_all(&self) {
+        if self.conn_closed.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        self.retiring.store(true, Ordering::Release);
+        self.stop.cancel();
+        let drained: Vec<Arc<MuxStreamInner>> = {
+            let mut map = self.streams.lock().expect("mux registry poisoned");
+            map.drain().map(|(_, s)| s).collect()
+        };
+        for stream in drained {
+            {
+                let mut st = stream.state.lock().expect("mux stream poisoned");
+                st.conn_closed = true;
+                st.removed = true;
+            }
+            stream.cancel.cancel();
+            stream.read_notify.notify_waiters();
+            stream.write_notify.notify_waiters();
+        }
+    }
+}
+
+/// Logical full-duplex multiplexed stream inside a Mirage v2.1 `FLAG_MUX` connection.
+pub struct MuxStream {
+    inner: Arc<MuxStreamInner>,
+}
+
+impl MuxStream {
+    pub(crate) fn new(inner: Arc<MuxStreamInner>) -> Self {
+        Self { inner }
+    }
+
+    pub fn id(&self) -> u32 {
+        self.inner.id
+    }
+
+    pub async fn read(&self, out: &mut [u8]) -> Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            let (result, win_update, notified) = {
+                let mut st = self.inner.state.lock().expect("mux stream poisoned");
+                if st.reset {
+                    (Some(Err(MirageError::Protocol("mux stream reset".into()))), None, None)
+                } else if !st.recv_buf.is_empty() {
+                    let n = out.len().min(st.recv_buf.len());
+                    let (a, b) = st.recv_buf.as_slices();
+                    let take_a = n.min(a.len());
+                    out[..take_a].copy_from_slice(&a[..take_a]);
+                    if take_a < n {
+                        out[take_a..n].copy_from_slice(&b[..n - take_a]);
+                    }
+                    st.recv_buf.drain(..n);
+                    st.recv_consumed_since_update =
+                        st.recv_consumed_since_update.saturating_add(n as u32);
+                    let update = if !st.remote_fin
+                        && !st.conn_closed
+                        && st.recv_consumed_since_update >= MUX_WINDOW_UPDATE_THRESHOLD
+                    {
+                        let inc = st.recv_consumed_since_update;
+                        st.recv_consumed_since_update = 0;
+                        st.recv_remaining_window = st.recv_remaining_window.saturating_add(inc);
+                        Some(inc)
+                    } else {
+                        None
+                    };
+                    (Some(Ok(n)), update, None)
+                } else if st.remote_fin || st.conn_closed {
+                    (Some(Ok(0)), None, None)
+                } else {
+                    (None, None, Some(self.inner.read_notify.notified()))
+                }
+            };
+
+            if let Some(inc) = win_update {
+                let payload = encode_mux_window_update(self.inner.id, inc).to_vec();
+                let _ = self
+                    .inner
+                    .registry
+                    .send_ctrl(FrameType::MuxWindowUpdate, payload);
+            }
+            if let Some(res) = result {
+                if matches!(res, Ok(n) if n > 0) {
+                    self.inner.registry.touch_stream_activity();
+                }
+                return res;
+            }
+            let notified = notified.expect("notify registered");
+            tokio::pin!(notified);
+            notified.await;
+        }
+    }
+
+    pub async fn write_all(&self, data: &[u8]) -> Result<()> {
+        let mut offset = 0usize;
+        while offset < data.len() {
+            let (chunk_opt, notified) = {
+                let mut st = self.inner.state.lock().expect("mux stream poisoned");
+                if st.reset {
+                    return Err(MirageError::Protocol("mux stream reset".into()));
+                }
+                if st.conn_closed || st.local_fin {
+                    return Err(MirageError::Protocol("mux stream closed".into()));
+                }
+                if st.send_window > 0 {
+                    let n = (data.len() - offset)
+                        .min(MUX_MAX_DATA_PAYLOAD)
+                        .min(st.send_window as usize);
+                    st.send_window -= n as u32;
+                    let payload = encode_mux_data(self.inner.id, &data[offset..offset + n])?;
+                    offset += n;
+                    (Some(payload), None)
+                } else {
+                    (None, Some(self.inner.write_notify.notified()))
+                }
+            };
+
+            if let Some(payload) = chunk_opt {
+                tokio::select! {
+                    _ = self.inner.cancel.cancelled() => {
+                        return Err(MirageError::Protocol("mux stream reset".into()));
+                    }
+                    res = self.inner.registry.data_tx.send((FrameType::MuxData, payload)) => {
+                        if res.is_err() {
+                            return Err(MirageError::Protocol("mux connection closed".into()));
+                        }
+                    }
+                }
+                self.inner.registry.touch_stream_activity();
+            } else {
+                let notified = notified.expect("notify registered");
+                tokio::pin!(notified);
+                tokio::select! {
+                    _ = self.inner.cancel.cancelled() => {
+                        return Err(MirageError::Protocol("mux stream reset".into()));
+                    }
+                    _ = notified => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn close_write(&self) {
+        let (send_fin, both_done) = {
+            let mut st = self.inner.state.lock().expect("mux stream poisoned");
+            if st.reset || st.conn_closed || st.local_fin {
+                return;
+            }
+            st.local_fin = true;
+            (true, st.remote_fin)
+        };
+        if send_fin {
+            // Queue MuxFin on data_tx so it stays strictly ordered after prior MuxData frames.
+            tokio::select! {
+                _ = self.inner.cancel.cancelled() => {}
+                res = self.inner.registry.data_tx.send((
+                    FrameType::MuxFin,
+                    encode_mux_stream_id(self.inner.id).to_vec(),
+                )) => {
+                    if res.is_ok() {
+                        self.inner.registry.touch_stream_activity();
+                    }
+                }
+            }
+        }
+        if both_done {
+            self.inner.registry.remove_stream(self.inner.id);
+        }
+    }
+
+    pub fn reset(&self) {
+        self.inner.registry.reset_and_remove(self.inner.id);
+    }
+}
+
+impl Drop for MuxStream {
+    fn drop(&mut self) {
+        let need_reset = {
+            let st = self.inner.state.lock().expect("mux stream poisoned");
+            !st.removed && !st.reset && !st.conn_closed && !(st.local_fin && st.remote_fin)
+        };
+        if need_reset {
+            self.inner.registry.reset_and_remove(self.inner.id);
+        }
+    }
+}
+
+pub async fn pump_mux_stream<S>(
+    local: S,
+    stream: MuxStream,
+    shutdown: Option<CancellationToken>,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    pump_mux_stream_with_idle_timeout(local, stream, shutdown, MUX_FIN_IDLE_TIMEOUT).await
+}
+
+pub async fn pump_mux_stream_with_idle_timeout<S>(
+    local: S,
+    stream: MuxStream,
+    shutdown: Option<CancellationToken>,
+    half_close_idle: Duration,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let (mut l_read, mut l_write) = tokio::io::split(local);
+    let stop = match shutdown {
+        Some(s) => s.child_token(),
+        None => CancellationToken::new(),
+    };
+    let stop_l = stop.clone();
+    let stop_r = stop.clone();
+    let mux_l = Arc::clone(&stream.inner);
+    let mux_r = Arc::clone(&stream.inner);
+    let peer_l2r_done = Arc::new(AtomicBool::new(false));
+    let peer_r2l_done = Arc::new(AtomicBool::new(false));
+    let notify_l2r_done = Arc::new(Notify::new());
+    let notify_r2l_done = Arc::new(Notify::new());
+
+    let l2r_done_flag = Arc::clone(&peer_l2r_done);
+    let l2r_done_notify = Arc::clone(&notify_l2r_done);
+    let r2l_seen_flag = Arc::clone(&peer_r2l_done);
+    let r2l_seen_notify = Arc::clone(&notify_r2l_done);
+    let stream_ref = &stream;
+    let l2r = async move {
+        let mut buf = vec![0u8; BULK_BATCH_BYTES];
+        let mut half_closed_deadline: Option<Pin<Box<tokio::time::Sleep>>> = None;
+        loop {
+            if half_closed_deadline.is_none() && r2l_seen_flag.load(Ordering::Acquire) {
+                half_closed_deadline = Some(Box::pin(tokio::time::sleep(half_close_idle)));
+            }
+            tokio::select! {
+                _ = stop_l.cancelled() => {
+                    stream_ref.reset();
+                    break;
+                }
+                _ = mux_l.cancel.cancelled() => {
+                    break;
+                }
+                _ = r2l_seen_notify.notified(), if half_closed_deadline.is_none() => {
+                    half_closed_deadline = Some(Box::pin(tokio::time::sleep(half_close_idle)));
+                }
+                _ = async {
+                    if let Some(d) = half_closed_deadline.as_mut() {
+                        d.as_mut().await;
+                    }
+                }, if half_closed_deadline.is_some() => {
+                    stream_ref.close_write().await;
+                    break;
+                }
+                res = l_read.read(&mut buf) => {
+                    match res {
+                        Ok(0) => {
+                            stream_ref.close_write().await;
+                            break;
+                        }
+                        Ok(n) => {
+                            if let Some(d) = half_closed_deadline.as_mut() {
+                                d.as_mut().reset(tokio::time::Instant::now() + half_close_idle);
+                            }
+                            if let Err(e) = stream_ref.write_all(&buf[..n]).await {
+                                stop_l.cancel();
+                                return Err(e);
+                            }
+                        }
+                        Err(e) => {
+                            stream_ref.reset();
+                            stop_l.cancel();
+                            return Err(MirageError::Io(e));
+                        }
+                    }
+                }
+            }
+        }
+        l2r_done_flag.store(true, Ordering::Release);
+        l2r_done_notify.notify_one();
+        Ok::<(), MirageError>(())
+    };
+
+    let l2r_seen_flag = Arc::clone(&peer_l2r_done);
+    let l2r_seen_notify = Arc::clone(&notify_l2r_done);
+    let r2l_done_flag = Arc::clone(&peer_r2l_done);
+    let r2l_done_notify = Arc::clone(&notify_r2l_done);
+    let r2l = async move {
+        let mut buf = vec![0u8; BULK_BATCH_BYTES];
+        let mut half_closed_deadline: Option<Pin<Box<tokio::time::Sleep>>> = None;
+        loop {
+            if half_closed_deadline.is_none() && l2r_seen_flag.load(Ordering::Acquire) {
+                half_closed_deadline = Some(Box::pin(tokio::time::sleep(half_close_idle)));
+            }
+            tokio::select! {
+                _ = stop_r.cancelled() => {
+                    let _ = l_write.shutdown().await;
+                    break;
+                }
+                _ = mux_r.cancel.cancelled() => {
+                    let _ = l_write.shutdown().await;
+                    break;
+                }
+                _ = l2r_seen_notify.notified(), if half_closed_deadline.is_none() => {
+                    half_closed_deadline = Some(Box::pin(tokio::time::sleep(half_close_idle)));
+                }
+                _ = async {
+                    if let Some(d) = half_closed_deadline.as_mut() {
+                        d.as_mut().await;
+                    }
+                }, if half_closed_deadline.is_some() => {
+                    let _ = l_write.shutdown().await;
+                    stream_ref.reset();
+                    break;
+                }
+                res = stream_ref.read(&mut buf) => {
+                    match res {
+                        Ok(0) => {
+                            let _ = l_write.shutdown().await;
+                            break;
+                        }
+                        Ok(n) => {
+                            if let Some(d) = half_closed_deadline.as_mut() {
+                                d.as_mut().reset(tokio::time::Instant::now() + half_close_idle);
+                            }
+                            if let Err(e) = l_write.write_all(&buf[..n]).await {
+                                stream_ref.reset();
+                                stop_r.cancel();
+                                return Err(MirageError::Io(e));
+                            }
+                        }
+                        Err(e) => {
+                            let _ = l_write.shutdown().await;
+                            stop_r.cancel();
+                            return Err(e);
+                        }
+                    }
+                }
+            }
+        }
+        r2l_done_flag.store(true, Ordering::Release);
+        r2l_done_notify.notify_one();
+        Ok::<(), MirageError>(())
+    };
+
+    let (res1, res2) = tokio::join!(l2r, r2l);
+    res1?;
+    res2
+}
+
 /// Bidirectional pump between a plaintext stream and a Mirage encrypted tunnel.
 /// Preserves clean TCP half-close (with a bounded idle drain timeout) while tearing
 /// down the opposite direction promptly on any read/write error or shutdown signal.
@@ -967,7 +1822,7 @@ where
     let r2l_seen_flag = Arc::clone(&peer_r2l_done);
     let r2l_seen_notify = Arc::clone(&notify_r2l_done);
     let l2r = async move {
-        let mut buf = vec![0u8; 16384];
+        let mut buf = vec![0u8; BULK_BATCH_BYTES];
         let mut half_closed_deadline: Option<Pin<Box<tokio::time::Sleep>>> = None;
         loop {
             if half_closed_deadline.is_none() && r2l_seen_flag.load(Ordering::Acquire) {
@@ -1724,5 +2579,213 @@ mod tests {
             .unwrap();
         assert!(res.is_ok(), "expected clean timeout exit, got {res:?}");
         drop(remote_peer);
+    }
+
+    #[derive(Clone)]
+    struct CountingWriter {
+        inner: Arc<StdMutex<(Vec<u8>, usize, usize)>>, // (bytes, write_calls, max_write_len)
+    }
+
+    impl AsyncWrite for CountingWriter {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            let mut guard = self.inner.lock().unwrap();
+            guard.0.extend_from_slice(buf);
+            guard.1 += 1;
+            guard.2 = guard.2.max(buf.len());
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn bulk_64k_l2r_pump_exercises_batching() {
+        let shaping = crate::config::ShapingProfile::Fast.shaping_config();
+        let c2s_d = SecretKey::from_bytes(random_bytes().unwrap());
+        let c2s_l = SecretKey::from_bytes(random_bytes().unwrap());
+        let s2c_d = SecretKey::from_bytes(random_bytes().unwrap());
+        let s2c_l = SecretKey::from_bytes(random_bytes().unwrap());
+
+        let (mut local_app, local_pump) = tokio::io::duplex(256 * 1024);
+        let (_remote_r, remote_r_pump) = tokio::io::duplex(1024);
+        let captured = Arc::new(StdMutex::new((Vec::new(), 0usize, 0usize)));
+        let cw = CountingWriter {
+            inner: Arc::clone(&captured),
+        };
+        let m_reader = MirageReader::new(
+            remote_r_pump,
+            CipherSuite::Aes256Gcm,
+            s2c_d,
+            s2c_l,
+            CamouflageMode::Tls,
+        );
+        let m_writer = MirageWriter::new(
+            cw,
+            CipherSuite::Aes256Gcm,
+            c2s_d.clone(),
+            c2s_l.clone(),
+            CamouflageMode::Tls,
+            &shaping,
+        )
+        .unwrap();
+
+        let pump = tokio::spawn(pump_mirage_stream_with_idle_timeout(
+            local_pump,
+            m_reader,
+            m_writer,
+            None,
+            Duration::from_millis(200),
+        ));
+
+        let payload: Vec<u8> = (0..(256 * 1024)).map(|i| (i % 251) as u8).collect();
+        local_app.write_all(&payload).await.unwrap();
+        local_app.shutdown().await.unwrap();
+        drop(_remote_r);
+        pump.await.unwrap().unwrap();
+
+        let (wire, write_calls, max_write_len) = {
+            let g = captured.lock().unwrap();
+            (g.0.clone(), g.1, g.2)
+        };
+        assert!(
+            max_write_len >= BULK_BATCH_BYTES,
+            "expected >= 64 KiB batched write syscall, got max_write_len={max_write_len}"
+        );
+        assert!(
+            write_calls < 20,
+            "expected batched writes (<20 calls for 256 KiB), got {write_calls}"
+        );
+
+        let mut reader = MirageReader::new(
+            std::io::Cursor::new(wire),
+            CipherSuite::Aes256Gcm,
+            c2s_d,
+            c2s_l,
+            CamouflageMode::Tls,
+        );
+        let mut received = Vec::new();
+        while let Some((ft, data)) = reader.read_frame().await.unwrap() {
+            assert_eq!(ft, FrameType::Data);
+            received.extend_from_slice(&data);
+        }
+        assert_eq!(received, payload);
+    }
+
+    #[test]
+    fn mux_wire_codec_round_trip_and_bounds() {
+        let target = TargetAddr::Domain("example.com".into(), 443);
+        let open = encode_mux_open(7, &target).unwrap();
+        assert_eq!(decode_mux_open(&open).unwrap(), (7, target));
+        assert!(encode_mux_open(0, &TargetAddr::V4(Ipv4Addr::LOCALHOST, 80)).is_err());
+        assert!(encode_mux_open(1, &TargetAddr::None).is_err());
+
+        let max_data = vec![0xAB; MUX_MAX_DATA_PAYLOAD];
+        let enc_data = encode_mux_data(9, &max_data).unwrap();
+        assert_eq!(enc_data.len(), MAX_FRAME_PAYLOAD);
+        assert_eq!(decode_mux_data(&enc_data).unwrap(), (9, max_data.as_slice()));
+        assert!(encode_mux_data(9, &vec![0u8; MUX_MAX_DATA_PAYLOAD + 1]).is_err());
+        assert_eq!(decode_mux_data(&encode_mux_stream_id(3)).unwrap(), (3, &[][..]));
+        assert!(decode_mux_data(&[0, 0, 0]).is_err());
+
+        let fin = encode_mux_stream_id(42);
+        assert_eq!(decode_mux_stream_id(&fin).unwrap(), 42);
+        assert!(decode_mux_stream_id(&encode_mux_stream_id(0)).is_err());
+        assert!(decode_mux_stream_id(&[1, 2, 3]).is_err());
+
+        let wu = encode_mux_window_update(5, MUX_WINDOW_UPDATE_THRESHOLD);
+        assert_eq!(
+            decode_mux_window_update(&wu).unwrap(),
+            (5, MUX_WINDOW_UPDATE_THRESHOLD)
+        );
+        assert!(decode_mux_window_update(&encode_mux_window_update(0, 1024)).is_err());
+        assert!(decode_mux_window_update(&encode_mux_window_update(1, 0)).is_err());
+    }
+
+    #[tokio::test]
+    async fn mux_window_update_fin_drain_and_retiring_close() {
+        let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel();
+        let (data_tx, mut data_rx) = mpsc::channel(32);
+        let stop = CancellationToken::new();
+        let reg = MuxRegistry::new(ctrl_tx, data_tx, stop);
+
+        // 1. Window update emitted when >= 128 KiB consumed.
+        let inner = reg.try_insert_stream(1, MUX_MAX_STREAMS_PER_CONN).unwrap();
+        let stream = MuxStream::new(inner);
+        reg.on_mux_data(1, &vec![0x42u8; MUX_WINDOW_UPDATE_THRESHOLD as usize]);
+        let mut out = vec![0u8; MUX_WINDOW_UPDATE_THRESHOLD as usize];
+        let n = stream.read(&mut out).await.unwrap();
+        assert_eq!(n, MUX_WINDOW_UPDATE_THRESHOLD as usize);
+        let (ft, payload) = ctrl_rx.try_recv().expect("expected MuxWindowUpdate");
+        assert_eq!(ft, FrameType::MuxWindowUpdate);
+        assert_eq!(
+            decode_mux_window_update(&payload).unwrap(),
+            (1, MUX_WINDOW_UPDATE_THRESHOLD)
+        );
+
+        // 2. Peer exceeding remaining receive window triggers MuxReset and removes stream.
+        reg.on_mux_data(1, &vec![1u8; MUX_MAX_DATA_PAYLOAD]);
+        // Exhaust remaining window using valid chunks.
+        let mut rem = MUX_INITIAL_WINDOW as usize - MUX_MAX_DATA_PAYLOAD;
+        while rem > 0 {
+            let chunk = rem.min(MUX_MAX_DATA_PAYLOAD);
+            reg.on_mux_data(1, &vec![2u8; chunk]);
+            rem -= chunk;
+        }
+        reg.on_mux_data(1, &[9u8]); // 1 byte over 512 KiB window
+        let (ft_rst, payload_rst) = ctrl_rx.try_recv().expect("expected MuxReset on overflow");
+        assert_eq!(ft_rst, FrameType::MuxReset);
+        assert_eq!(decode_mux_stream_id(&payload_rst).unwrap(), 1);
+        assert_eq!(reg.active_streams(), 0);
+        drop(stream);
+
+        // 3. MuxFin silent-peer idle drain exits cleanly and sends MuxReset after timeout.
+        let inner2 = reg.try_insert_stream(2, MUX_MAX_STREAMS_PER_CONN).unwrap();
+        let stream2 = MuxStream::new(inner2);
+        let (mut app, pump_end) = tokio::io::duplex(4096);
+        let drain_task = tokio::spawn(pump_mux_stream_with_idle_timeout(
+            pump_end,
+            stream2,
+            None,
+            Duration::from_millis(120),
+        ));
+        app.write_all(b"half-close").await.unwrap();
+        app.shutdown().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), drain_task)
+            .await
+            .expect("silent remote must drain after half-close idle timeout")
+            .unwrap()
+            .unwrap();
+        let (d_ft, d_payload) = data_rx.recv().await.unwrap();
+        assert_eq!(d_ft, FrameType::MuxData);
+        assert_eq!(decode_mux_data(&d_payload).unwrap(), (2, b"half-close".as_slice()));
+        let (f_ft, f_payload) = data_rx.recv().await.unwrap();
+        assert_eq!(f_ft, FrameType::MuxFin);
+        assert_eq!(decode_mux_stream_id(&f_payload).unwrap(), 2);
+        let (r_ft, r_payload) = ctrl_rx.try_recv().unwrap();
+        assert_eq!(r_ft, FrameType::MuxReset);
+        assert_eq!(decode_mux_stream_id(&r_payload).unwrap(), 2);
+
+        // 4. Retiring connection emits outer Close once active streams reach 0.
+        let inner3 = reg.try_insert_stream(3, MUX_MAX_STREAMS_PER_CONN).unwrap();
+        let stream3 = MuxStream::new(inner3);
+        reg.mark_retiring();
+        assert!(ctrl_rx.try_recv().is_err(), "must not close while stream 3 active");
+        assert!(reg.try_insert_stream(4, MUX_MAX_STREAMS_PER_CONN).is_some());
+        reg.remove_stream(4);
+        assert!(ctrl_rx.try_recv().is_err(), "must still wait for stream 3");
+        stream3.close_write().await;
+        reg.on_mux_fin(3);
+        let (c_ft, _) = ctrl_rx.try_recv().expect("expected graceful outer Close");
+        assert_eq!(c_ft, FrameType::Close);
     }
 }

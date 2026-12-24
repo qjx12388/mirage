@@ -11,8 +11,8 @@ use tokio_util::sync::CancellationToken;
 use mirage::client::tcp::MirageTcpClient;
 use mirage::client::udp::{ActiveUdpTransport, MirageUdpClient, UdpReply};
 use mirage::config::{
-    CamouflageMode, CipherPreference, ClientConfig, PoolConfig, ServerConfig, ShapingConfig,
-    UdpMode, decode_psk, generate_psk,
+    CamouflageMode, CipherPreference, ClientConfig, MuxConfig, PoolConfig, ServerConfig,
+    ShapingConfig, ShapingProfile, UdpMode, decode_psk, generate_psk,
 };
 use mirage::crypto::{
     aead_encrypt, derive_tcp_client_body_key, derive_tcp_client_hdr_key, fill_random,
@@ -130,7 +130,9 @@ async fn tcp_proxy_all_modes_multimb_and_half_close() {
             max_probe_tasks: 32,
             max_idle_pool_sessions: 32,
             pool_idle_timeout_secs: 60,
+            max_mux_sessions: 64,
             cipher: CipherPreference::Auto,
+            shaping_profile: None,
             shaping: fast_shaping(),
         };
         let srv = start_server(cfg, CancellationToken::new()).await.unwrap();
@@ -182,7 +184,9 @@ async fn native_udp_ooo_nat_rebinding_and_silent_drop() {
         max_probe_tasks: 32,
         max_idle_pool_sessions: 32,
         pool_idle_timeout_secs: 60,
+        max_mux_sessions: 64,
         cipher: CipherPreference::Auto,
+        shaping_profile: None,
         shaping: fast_shaping(),
     };
     let srv = start_server(cfg, CancellationToken::new()).await.unwrap();
@@ -281,7 +285,9 @@ async fn udp_over_tcp_and_auto_blackhole_failover() {
         max_probe_tasks: 32,
         max_idle_pool_sessions: 32,
         pool_idle_timeout_secs: 60,
+        max_mux_sessions: 64,
         cipher: CipherPreference::Auto,
+        shaping_profile: None,
         shaping: fast_shaping(),
     };
     let srv = start_server(cfg, CancellationToken::new()).await.unwrap();
@@ -391,7 +397,9 @@ async fn active_probe_decoy_replay_expired_and_ssrf_guard() {
             max_probe_tasks: 32,
             max_idle_pool_sessions: 32,
             pool_idle_timeout_secs: 60,
+            max_mux_sessions: 64,
             cipher: CipherPreference::Auto,
+            shaping_profile: None,
             shaping: fast_shaping(),
         },
         CancellationToken::new(),
@@ -450,7 +458,9 @@ async fn active_probe_decoy_replay_expired_and_ssrf_guard() {
             max_probe_tasks: 32,
             max_idle_pool_sessions: 32,
             pool_idle_timeout_secs: 60,
+            max_mux_sessions: 64,
             cipher: CipherPreference::Auto,
+            shaping_profile: None,
             shaping: fast_shaping(),
         },
         CancellationToken::new(),
@@ -517,7 +527,9 @@ async fn active_probe_decoy_replay_expired_and_ssrf_guard() {
             max_probe_tasks: 32,
             max_idle_pool_sessions: 32,
             pool_idle_timeout_secs: 60,
+            max_mux_sessions: 64,
             cipher: CipherPreference::Auto,
+            shaping_profile: None,
             shaping: fast_shaping(),
         },
         CancellationToken::new(),
@@ -549,7 +561,9 @@ async fn active_probe_decoy_replay_expired_and_ssrf_guard() {
             max_probe_tasks: 32,
             max_idle_pool_sessions: 32,
             pool_idle_timeout_secs: 60,
+            max_mux_sessions: 64,
             cipher: CipherPreference::Auto,
+            shaping_profile: None,
             shaping: fast_shaping(),
         },
         CancellationToken::new(),
@@ -630,9 +644,11 @@ fn mirage_uri_export_and_import_round_trip() {
         udp_mode: UdpMode::Auto,
         max_clock_skew_secs: 60,
         cipher: CipherPreference::Auto,
+        shaping_profile: None,
         shaping: fast_shaping(),
         tun: Default::default(),
         pool: PoolConfig::default(),
+        mux: MuxConfig::default(),
     };
 
     let uri = export_uri(&cfg).unwrap();
@@ -693,7 +709,9 @@ async fn tcp_abrupt_reset_does_not_hang() {
             max_probe_tasks: 16,
             max_idle_pool_sessions: 16,
             pool_idle_timeout_secs: 60,
+            max_mux_sessions: 64,
             cipher: CipherPreference::Auto,
+            shaping_profile: None,
             shaping: fast_shaping(),
         },
         CancellationToken::new(),
@@ -753,7 +771,9 @@ async fn udp_auto_failover_resists_replayed_s2c_packets() {
             max_probe_tasks: 16,
             max_idle_pool_sessions: 16,
             pool_idle_timeout_secs: 60,
+            max_mux_sessions: 64,
             cipher: CipherPreference::Auto,
+            shaping_profile: None,
             shaping: fast_shaping(),
         },
         CancellationToken::new(),
@@ -891,7 +911,9 @@ async fn concurrent_tcp_and_udp_stress() {
             max_probe_tasks: 64,
             max_idle_pool_sessions: 64,
             pool_idle_timeout_secs: 60,
+            max_mux_sessions: 64,
             cipher: CipherPreference::Auto,
+            shaping_profile: None,
             shaping: fast_shaping(),
         },
         CancellationToken::new(),
@@ -996,7 +1018,9 @@ async fn udp_large_datagram_oversized_uot_isolation_and_dns_override() {
             max_probe_tasks: 16,
             max_idle_pool_sessions: 16,
             pool_idle_timeout_secs: 60,
+            max_mux_sessions: 64,
             cipher: CipherPreference::Auto,
+            shaping_profile: None,
             shaping: fast_shaping(),
         },
         CancellationToken::new(),
@@ -1177,7 +1201,9 @@ async fn cipher_negotiation_and_mismatch_rejection() {
             max_probe_tasks: 16,
             max_idle_pool_sessions: 16,
             pool_idle_timeout_secs: 60,
+            max_mux_sessions: 64,
             cipher: CipherPreference::Auto,
+            shaping_profile: None,
             shaping: fast_shaping(),
         },
         CancellationToken::new(),
@@ -1251,7 +1277,9 @@ async fn cipher_negotiation_and_mismatch_rejection() {
             max_probe_tasks: 16,
             max_idle_pool_sessions: 16,
             pool_idle_timeout_secs: 60,
+            max_mux_sessions: 64,
             cipher: CipherPreference::ChaCha20Poly1305,
+            shaping_profile: None,
             shaping: fast_shaping(),
         },
         CancellationToken::new(),
@@ -1305,7 +1333,9 @@ async fn udp_closed_port_econnrefused_does_not_fail_send() {
             max_probe_tasks: 16,
             max_idle_pool_sessions: 16,
             pool_idle_timeout_secs: 60,
+            max_mux_sessions: 64,
             cipher: CipherPreference::Auto,
+            shaping_profile: None,
             shaping: fast_shaping(),
         },
         CancellationToken::new(),
@@ -1482,7 +1512,9 @@ async fn udp_auto_recovery_rotates_ephemeral_port() {
             max_probe_tasks: 16,
             max_idle_pool_sessions: 16,
             pool_idle_timeout_secs: 60,
+            max_mux_sessions: 64,
             cipher: CipherPreference::Auto,
+            shaping_profile: None,
             shaping: fast_shaping(),
         },
         CancellationToken::new(),
@@ -1610,7 +1642,9 @@ async fn pooled_tcp_warm_sessions_ssrf_and_idle_timeout() {
             max_probe_tasks: 16,
             max_idle_pool_sessions: 8,
             pool_idle_timeout_secs: 5,
+            max_mux_sessions: 64,
             cipher: CipherPreference::Auto,
+            shaping_profile: None,
             shaping: fast_shaping(),
         },
         CancellationToken::new(),
@@ -1671,7 +1705,9 @@ async fn pooled_tcp_warm_sessions_ssrf_and_idle_timeout() {
             max_probe_tasks: 16,
             max_idle_pool_sessions: 4,
             pool_idle_timeout_secs: 5,
+            max_mux_sessions: 64,
             cipher: CipherPreference::Auto,
+            shaping_profile: None,
             shaping: fast_shaping(),
         },
         CancellationToken::new(),
@@ -1715,5 +1751,353 @@ async fn pooled_tcp_warm_sessions_ssrf_and_idle_timeout() {
 
     shutdown.cancel();
     srv.shutdown().await;
+    srv_strict.shutdown().await;
+}
+
+#[test]
+fn example_client_toml_parses_and_validates() {
+    let cfg = ClientConfig::load("examples/client.toml").expect("examples/client.toml must be valid");
+    assert_eq!(cfg.shaping_profile, Some(ShapingProfile::Balanced));
+    assert_eq!(cfg.mux.max_conns, 0);
+    assert_eq!(cfg.mux.max_streams, 32);
+    assert_eq!(cfg.mux.max_lifetime_secs, 240);
+    assert_eq!(cfg.mux.idle_timeout_secs, 90);
+}
+
+#[tokio::test]
+async fn mux_multi_stream_window_update_ssrf_fin_drain_rotation_and_fallback() {
+    use mirage::protocol::{
+        FLAG_MUX, MUX_INITIAL_WINDOW, MirageReader, MirageWriter, build_client_init,
+        encode_mux_data, encode_mux_open, encode_mux_stream_id, pump_mux_stream_with_idle_timeout,
+        read_server_init,
+    };
+
+    let (echo_addr, echo_conns) = spawn_tcp_echo_server().await;
+    let psk = generate_psk().unwrap();
+    let psk_key = Arc::new(decode_psk(&psk).unwrap());
+
+    // 1. Multi-stream over 1 mux TCP connection + 1 MiB flow-control window update (> 2x 512 KiB).
+    let srv = start_server(
+        ServerConfig {
+            tcp_listen: "127.0.0.1:0".parse().unwrap(),
+            udp_listen: Some("127.0.0.1:0".parse().unwrap()),
+            psk: psk.clone(),
+            camouflage: CamouflageMode::Tls,
+            tls_sni: "www.example.com".into(),
+            fallback_addr: None,
+            max_clock_skew_secs: 60,
+            allow_private_targets: true,
+            max_probe_tasks: 16,
+            max_idle_pool_sessions: 8,
+            pool_idle_timeout_secs: 60,
+            max_mux_sessions: 1,
+            cipher: CipherPreference::Auto,
+            shaping_profile: Some(ShapingProfile::Fast),
+            shaping: fast_shaping(),
+        },
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+
+    let mux_shutdown = CancellationToken::new();
+    let client_1 = MirageTcpClient::with_pool_mux_cipher_and_ports(
+        srv.tcp_addr,
+        Vec::new(),
+        Arc::clone(&psk_key),
+        CamouflageMode::Tls,
+        "www.example.com".into(),
+        CipherPreference::Auto,
+        ShapingProfile::Fast.shaping_config(),
+        None,
+        PoolConfig::default(),
+        MuxConfig {
+            max_conns: 1,
+            max_streams: 32,
+            max_lifetime_secs: 240,
+            idle_timeout_secs: 90,
+        },
+        mux_shutdown.clone(),
+    );
+
+    let mut handles = Vec::new();
+    for i in 0..8usize {
+        let c = Arc::clone(&client_1);
+        handles.push(tokio::spawn(async move {
+            let (mut app, proxy_end) = tokio::io::duplex(64 * 1024);
+            let proxy_task = tokio::spawn(async move {
+                c.proxy_bidirectional_with_shutdown(
+                    proxy_end,
+                    TargetAddr::from_socket_addr(echo_addr),
+                    None,
+                )
+                .await
+            });
+            let payload = format!("mux-stream-{i}-payload").repeat(128).into_bytes();
+            app.write_all(&payload).await.unwrap();
+            app.shutdown().await.unwrap();
+            let mut got = Vec::new();
+            app.read_to_end(&mut got).await.unwrap();
+            let proxy_res = proxy_task.await.unwrap();
+            assert_eq!(got, payload, "stream {i} proxy_res={proxy_res:?}");
+            proxy_res.unwrap();
+        }));
+    }
+    for h in handles {
+        h.await.unwrap();
+    }
+    assert_eq!(client_1.mux_conn_count().await, 1);
+    assert_eq!(echo_conns.load(Ordering::Relaxed), 8);
+
+    // 1 MiB transfer exercises MuxWindowUpdate refills across 512 KiB initial window.
+    {
+        let (mut app, proxy_end) = tokio::io::duplex(128 * 1024);
+        let c = Arc::clone(&client_1);
+        let proxy_task = tokio::spawn(async move {
+            c.proxy_bidirectional_with_shutdown(
+                proxy_end,
+                TargetAddr::from_socket_addr(echo_addr),
+                None,
+            )
+            .await
+        });
+        let big_len = (MUX_INITIAL_WINDOW as usize) * 2 + 65_536;
+        let big: Vec<u8> = (0..big_len).map(|i| (i % 253) as u8).collect();
+        let big_send = big.clone();
+        let writer = tokio::spawn(async move {
+            app.write_all(&big_send).await.unwrap();
+            app.shutdown().await.unwrap();
+            let mut got = Vec::new();
+            app.read_to_end(&mut got).await.unwrap();
+            got
+        });
+        let got = tokio::time::timeout(Duration::from_secs(10), writer)
+            .await
+            .expect("1 MiB mux transfer must not stall on flow control window")
+            .unwrap();
+        assert_eq!(got.len(), big.len());
+        assert_eq!(got, big);
+        proxy_task.await.unwrap().unwrap();
+    }
+
+    // 2. Fallback: srv has max_mux_sessions = 1 (already occupied by client_1).
+    // A second client with mux enabled must transparently fall back to direct TCP.
+    let fallback_shutdown = CancellationToken::new();
+    let client_fallback = MirageTcpClient::with_pool_mux_cipher_and_ports(
+        srv.tcp_addr,
+        Vec::new(),
+        Arc::clone(&psk_key),
+        CamouflageMode::Tls,
+        "www.example.com".into(),
+        CipherPreference::Auto,
+        ShapingProfile::Fast.shaping_config(),
+        None,
+        PoolConfig::default(),
+        MuxConfig {
+            max_conns: 1,
+            max_streams: 32,
+            max_lifetime_secs: 240,
+            idle_timeout_secs: 90,
+        },
+        fallback_shutdown.clone(),
+    );
+    {
+        let (mut app, proxy_end) = tokio::io::duplex(16 * 1024);
+        let c = Arc::clone(&client_fallback);
+        let task = tokio::spawn(async move {
+            c.proxy_bidirectional_with_shutdown(
+                proxy_end,
+                TargetAddr::from_socket_addr(echo_addr),
+                None,
+            )
+            .await
+        });
+        app.write_all(b"fallback-after-mux-limit").await.unwrap();
+        app.shutdown().await.unwrap();
+        let mut got = Vec::new();
+        app.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got, b"fallback-after-mux-limit");
+        task.await.unwrap().unwrap();
+    }
+    mux_shutdown.cancel();
+    fallback_shutdown.cancel();
+    srv.shutdown().await;
+
+    // 3. Rotation across max_conns = 2 when max_streams = 1 (concurrent streams force 2 mux conns).
+    let srv_rot = start_server(
+        ServerConfig {
+            tcp_listen: "127.0.0.1:0".parse().unwrap(),
+            udp_listen: Some("127.0.0.1:0".parse().unwrap()),
+            psk: psk.clone(),
+            camouflage: CamouflageMode::Tls,
+            tls_sni: "www.example.com".into(),
+            fallback_addr: None,
+            max_clock_skew_secs: 60,
+            allow_private_targets: true,
+            max_probe_tasks: 16,
+            max_idle_pool_sessions: 8,
+            pool_idle_timeout_secs: 60,
+            max_mux_sessions: 16,
+            cipher: CipherPreference::Auto,
+            shaping_profile: Some(ShapingProfile::Fast),
+            shaping: fast_shaping(),
+        },
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    let rot_shutdown = CancellationToken::new();
+    let client_rot = MirageTcpClient::with_pool_mux_cipher_and_ports(
+        srv_rot.tcp_addr,
+        Vec::new(),
+        Arc::clone(&psk_key),
+        CamouflageMode::Tls,
+        "www.example.com".into(),
+        CipherPreference::Auto,
+        ShapingProfile::Fast.shaping_config(),
+        None,
+        PoolConfig::default(),
+        MuxConfig {
+            max_conns: 2,
+            max_streams: 1,
+            max_lifetime_secs: 240,
+            idle_timeout_secs: 90,
+        },
+        rot_shutdown.clone(),
+    );
+    let s1 = client_rot
+        .open_mux_stream(TargetAddr::from_socket_addr(echo_addr))
+        .await
+        .unwrap();
+    let s2 = client_rot
+        .open_mux_stream(TargetAddr::from_socket_addr(echo_addr))
+        .await
+        .unwrap();
+    assert_eq!(client_rot.mux_conn_count().await, 2);
+    // Outer Chaff keepalive + 0-RTT optimistic data both work cleanly across rotated conns.
+    s1.write_all(b"conn-one").await.unwrap();
+    s2.write_all(b"conn-two").await.unwrap();
+    s1.close_write().await;
+    s2.close_write().await;
+    let mut b1 = [0u8; 64];
+    let mut b2 = [0u8; 64];
+    let n1 = s1.read(&mut b1).await.unwrap();
+    let n2 = s2.read(&mut b2).await.unwrap();
+    assert_eq!(&b1[..n1], b"conn-one");
+    assert_eq!(&b2[..n2], b"conn-two");
+    drop(s1);
+    drop(s2);
+
+    // 4. MuxFin half-close idle drain test (shortened timeout).
+    let s_drain = client_rot
+        .open_mux_stream(TargetAddr::from_socket_addr(echo_addr))
+        .await
+        .unwrap();
+    let (mut app, proxy_end) = tokio::io::duplex(4096);
+    let drain_task = tokio::spawn(pump_mux_stream_with_idle_timeout(
+        proxy_end,
+        s_drain,
+        None,
+        Duration::from_millis(150),
+    ));
+    app.write_all(b"drain-ok").await.unwrap();
+    app.shutdown().await.unwrap();
+    let mut drain_got = Vec::new();
+    app.read_to_end(&mut drain_got).await.unwrap();
+    assert_eq!(drain_got, b"drain-ok");
+    tokio::time::timeout(Duration::from_secs(2), drain_task)
+        .await
+        .expect("MuxFin drain must finish cleanly")
+        .unwrap()
+        .unwrap();
+    rot_shutdown.cancel();
+    srv_rot.shutdown().await;
+
+    // 5. SSRF guard returns MuxReset (verified directly on wire) and keeps mux conn alive.
+    let srv_strict = start_server(
+        ServerConfig {
+            tcp_listen: "127.0.0.1:0".parse().unwrap(),
+            udp_listen: Some("127.0.0.1:0".parse().unwrap()),
+            psk: psk.clone(),
+            camouflage: CamouflageMode::Tls,
+            tls_sni: "www.example.com".into(),
+            fallback_addr: None,
+            max_clock_skew_secs: 60,
+            allow_private_targets: false,
+            max_probe_tasks: 16,
+            max_idle_pool_sessions: 4,
+            pool_idle_timeout_secs: 60,
+            max_mux_sessions: 8,
+            cipher: CipherPreference::Auto,
+            shaping_profile: Some(ShapingProfile::Fast),
+            shaping: fast_shaping(),
+        },
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    let mut raw = TcpStream::connect(srv_strict.tcp_addr).await.unwrap();
+    let (wire, c_state) = build_client_init(
+        &psk_key,
+        FLAG_MUX,
+        &TargetAddr::None,
+        CamouflageMode::Tls,
+        "www.example.com",
+        CipherPreference::Auto,
+    )
+    .unwrap();
+    raw.write_all(&wire).await.unwrap();
+    raw.flush().await.unwrap();
+    let (mut rr, ww) = raw.into_split();
+    let keys = read_server_init(&mut rr, c_state, &psk_key, CamouflageMode::Tls)
+        .await
+        .unwrap();
+    let mut m_reader = MirageReader::new(
+        rr,
+        keys.cipher,
+        keys.s2c_data,
+        keys.s2c_len,
+        CamouflageMode::Tls,
+    );
+    let mut m_writer = MirageWriter::new(
+        ww,
+        keys.cipher,
+        keys.c2s_data,
+        keys.c2s_len,
+        CamouflageMode::Tls,
+        &ShapingProfile::Fast.shaping_config(),
+    )
+    .unwrap();
+    // Send outer Chaff keepalive + 0-RTT optimistic MuxOpen/MuxData/MuxFin to blocked loopback.
+    m_writer.write_frame(FrameType::Chaff, &[0u8; 32]).await.unwrap();
+    let open = encode_mux_open(1, &TargetAddr::from_socket_addr(echo_addr)).unwrap();
+    m_writer.write_frame(FrameType::MuxOpen, &open).await.unwrap();
+    let data = encode_mux_data(1, b"blocked-ssrf").unwrap();
+    m_writer.write_frame(FrameType::MuxData, &data).await.unwrap();
+    m_writer
+        .write_frame(FrameType::MuxFin, &encode_mux_stream_id(1))
+        .await
+        .unwrap();
+    let (ft, payload) = tokio::time::timeout(Duration::from_secs(2), m_reader.read_frame())
+        .await
+        .expect("server must respond promptly with MuxReset")
+        .unwrap()
+        .expect("must not close outer mux connection on single-stream SSRF denial");
+    assert_eq!(ft, FrameType::MuxReset);
+    assert_eq!(u32::from_be_bytes(payload.try_into().unwrap()), 1);
+
+    // Confirm a second blocked stream also gets MuxReset on the SAME mux connection.
+    let open2 = encode_mux_open(2, &TargetAddr::from_socket_addr(echo_addr)).unwrap();
+    m_writer.write_frame(FrameType::MuxOpen, &open2).await.unwrap();
+    let (ft2, payload2) = tokio::time::timeout(Duration::from_secs(2), m_reader.read_frame())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(ft2, FrameType::MuxReset);
+    assert_eq!(u32::from_be_bytes(payload2.try_into().unwrap()), 2);
+
+    // Graceful outer Close.
+    m_writer.write_close().await.unwrap();
     srv_strict.shutdown().await;
 }

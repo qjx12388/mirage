@@ -2,8 +2,8 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
 use crate::config::{
-    CamouflageMode, CipherPreference, ClientConfig, PoolConfig, ShapingConfig, TunConfig, UdpMode,
-    decode_psk, parse_port_ranges, validate_sni,
+    CamouflageMode, CipherPreference, ClientConfig, MuxConfig, PoolConfig, ShapingConfig,
+    TunConfig, UdpMode, decode_psk, parse_port_ranges, validate_sni,
 };
 use crate::{MirageError, Result};
 
@@ -239,9 +239,11 @@ impl MirageUri {
             udp_mode: self.udp_mode,
             max_clock_skew_secs: 60,
             cipher: CipherPreference::default(),
+            shaping_profile: None,
             shaping: ShapingConfig::default(),
             tun: TunConfig::default(),
             pool: PoolConfig::default(),
+            mux: MuxConfig::default(),
         }
     }
 }
@@ -427,9 +429,11 @@ mod tests {
             udp_mode: UdpMode::Auto,
             max_clock_skew_secs: 60,
             cipher: CipherPreference::default(),
+            shaping_profile: None,
             shaping: ShapingConfig::default(),
             tun: TunConfig::default(),
             pool: PoolConfig::default(),
+            mux: MuxConfig::default(),
         };
         let uri = MirageUri::from_client_config(&cfg, None)
             .unwrap()
@@ -463,9 +467,11 @@ mod tests {
             udp_mode: UdpMode::Auto,
             max_clock_skew_secs: 60,
             cipher: CipherPreference::default(),
+            shaping_profile: None,
             shaping: ShapingConfig::default(),
             tun: TunConfig::default(),
             pool: PoolConfig::default(),
+            mux: MuxConfig::default(),
         };
         assert!(MirageUri::from_client_config(&cfg, None).is_err());
         assert!(split_endpoint("2001:db8::1:443").is_err());

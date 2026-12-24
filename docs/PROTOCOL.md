@@ -46,7 +46,7 @@ Ciphers:
 client_salt[16] || enc_hdr[48] || enc_body[body_len + 16]
 ```
 - `enc_hdr = ChaCha20Poly1305(hdr_key, nonce=0, aad=camouflage_aad, pt=hdr[32])`
-  - `hdr`: `version(1)=0x02 || flags(1) [0x01=TCP, 0x02=UoT, 0x03=PooledTCP] || timestamp(8 BE) || body_len(2 BE, <=1024) || pad_len(2 BE, <=512) || cipher_offer(1 bitmask) || cipher_prefer(1) || rand(16)`
+  - `hdr`: `version(1)=0x02 || flags(1) [0x01=TCP, 0x02=UoT, 0x03=PooledTCP, 0x04=Mux] || timestamp(8 BE) || body_len(2 BE, <=1024) || pad_len(2 BE, <=512) || cipher_offer(1 bitmask) || cipher_prefer(1) || rand(16)`
   - `cipher_offer` must contain the bit corresponding to `cipher_prefer`.
 - `enc_body = ChaCha20Poly1305(body_key, nonce=1, aad=client_salt||enc_hdr, pt=body[body_len])`
   - `body`: `c_eph_pub[32] || target_addr || pad[pad_len]` (padding is zero-filled before AEAD encryption).
@@ -64,7 +64,7 @@ server_salt[16] || enc_srv_hdr[56] || enc_srv_pad[pad_len + 16]
 
 ### Data Frames (per-direction monotonic `seq: u64`, auto-rekey at `2^20`)
 
-`frame_type`: `0x01` Data, `0x02` UdpOverTcp (`session_id[8] || target_addr || payload`), `0x03` Chaff (silently skipped), `0x04` Close (half-close), `0x05` Connect (`target_addr`, pooled TCP).
+`frame_type`: `0x01` Data, `0x02` UdpOverTcp (`session_id[8] || target_addr || payload`), `0x03` Chaff (silently skipped; resets idle keepalive timer on `FLAG_MUX`), `0x04` Close (half-close / graceful mux close), `0x05` Connect (`target_addr`, pooled TCP), `0x06` MuxOpen, `0x07` MuxData, `0x08` MuxFin, `0x09` MuxReset, `0x0A` MuxWindowUpdate.
 
 **`tls` mode (single-AEAD RFC 8446-style record framing):**
 ```
@@ -151,3 +151,29 @@ mirage://<base64url_psk>@<host>:<port>?camo=<tls|printable|none>&sni=<domain>&ud
 - **Handshake**: Client sends `ClientInit` with `flags = 0x03` (`FLAG_POOLED_TCP`) and `target_addr = 0x00` (`None`). Server replies immediately with `ServerInit` and holds the session idle (bounded by `max_idle_pool_sessions` and `pool_idle_timeout_secs`, ignoring `Chaff` keepalives, sending `Close` on expiry).
 - **0-RTT Optimistic Activation**: When popped for a flow, the client sends `FrameType::Connect` (`0x05`, payload = encoded `target_addr`) followed immediately by application `Data` frames (no `ConnectAck` RTT). Server decodes `target_addr`, enforces the SSRF guard, dials upstream, and enters normal bidirectional forwarding.
 - **Configuration**: Opt-in local client configuration (`pool.min_idle = 0` default; not carried in `mirage://` URIs); clients back off exponentially (up to 30s) and fall back to direct `FLAG_TCP_STREAM` if pooling fails.
+
+---
+
+## 10. Mirage v2.1 Rotating Multi-Stream Multiplexing (`FLAG_MUX = 0x04`)
+
+- **Handshake**: Client sends `ClientInit` with `version = 0x02`, `flags = 0x04` (`FLAG_MUX`), and `target_addr = 0x00` (`None`). Server replies with `ServerInit` (bounded by `max_mux_sessions`, default `64`).
+- **Mux Frame Payloads**:
+  - `MuxOpen (0x06)`: `stream_id[4 BE] || target_addr` (0-RTT optimistic; `stream_id >= 1`; max `128` concurrent streams per connection). Server enforces the SSRF guard and emits `MuxReset` on disallowed targets, duplicate/invalid IDs, capacity exhaustion, or upstream dial errors.
+  - `MuxData (0x07)`: `stream_id[4 BE] || data[0..=16380]`.
+  - `MuxFin (0x08)`: `stream_id[4 BE]` (logical half-close with `30 s` idle drain).
+  - `MuxReset (0x09)`: `stream_id[4 BE]` (immediate stream abort).
+  - `MuxWindowUpdate (0x0A)`: `stream_id[4 BE] || increment[4 BE]`. Each stream starts with a `512 KiB` per-stream receive window; receivers emit `MuxWindowUpdate` once `>= 128 KiB` has been consumed.
+- **Keepalive & Graceful Close**: Outer `FrameType::Chaff` serves as an authenticated keepalive (resetting idle timers on the server without extending client idle-with-zero-streams shutdown). Outer `FrameType::Close` performs graceful mux shutdown.
+- **Rotation & Fallback**: Clients maintain up to `mux.max_conns` (`0..=8`, `0` = disabled) rotating mux connections across random ports (when multi-port is active), retiring connections past `mux.max_lifetime_secs` (`30..=3600`, default `240`), closing idle connections past `mux.idle_timeout_secs` (`15..=600`, default `90`), and capping active streams per connection at `mux.max_streams` (`1..=128`, default `32`). If opening a mux connection fails, clients fall back automatically to pooled or direct TCP.
+
+---
+
+## 11. Shaping Presets (`shaping_profile`)
+
+| Preset | `early_frames` | `early_chunk` | `bulk_chunk` | `early_pad` | `bulk_pad_max` | `jitter_max_ms` | `chaff_prob` | `udp_max_wire_size` | `udp_pad_max` |
+|---|---|---|---|---|---|---|---|---|---|
+| `balanced` (default) | `4..10` | `128..1400` | `4096..16384` | `48..512` | `48` | `12` | `0.15` | `1280` | `96` |
+| `fast` | `2..4` | `256..1400` | `8192..16384` | `16..160` | `16` | `0` | `0.0` | `1280` | `32` |
+| `stealth` | `6..14` | `128..1200` | `4096..16384` | `64..512` | `96` | `20` | `0.25` | `1280` | `128` |
+
+When `shaping_profile` is omitted, explicit `[shaping]` fields are used verbatim for backwards compatibility.

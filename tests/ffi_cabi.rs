@@ -75,7 +75,9 @@ fn c_abi_end_to_end_and_null_safety() {
                 max_probe_tasks: 16,
                 max_idle_pool_sessions: 16,
                 pool_idle_timeout_secs: 60,
+                max_mux_sessions: 64,
                 cipher: CipherPreference::Auto,
+                shaping_profile: None,
                 shaping: ShapingConfig {
                     jitter_max_ms: 0,
                     chaff_prob: 0.0,
@@ -233,7 +235,9 @@ fn c_abi_concurrent_stream_and_udp_io() {
                 max_probe_tasks: 16,
                 max_idle_pool_sessions: 16,
                 pool_idle_timeout_secs: 60,
+                max_mux_sessions: 64,
                 cipher: CipherPreference::Auto,
+                shaping_profile: None,
                 shaping: ShapingConfig {
                     jitter_max_ms: 0,
                     chaff_prob: 0.0,

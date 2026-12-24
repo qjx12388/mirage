@@ -58,7 +58,87 @@ pub enum CipherPreference {
     ChaCha20Poly1305,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShapingProfile {
+    #[default]
+    Balanced,
+    Fast,
+    Stealth,
+}
+
+impl ShapingProfile {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ShapingProfile::Balanced => "balanced",
+            ShapingProfile::Fast => "fast",
+            ShapingProfile::Stealth => "stealth",
+        }
+    }
+
+    pub fn parse_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "balanced" => Ok(ShapingProfile::Balanced),
+            "fast" => Ok(ShapingProfile::Fast),
+            "stealth" => Ok(ShapingProfile::Stealth),
+            other => Err(MirageError::Config(format!(
+                "invalid shaping profile: {other}"
+            ))),
+        }
+    }
+
+    pub fn shaping_config(self) -> ShapingConfig {
+        match self {
+            ShapingProfile::Balanced => ShapingConfig {
+                early_frames_min: 4,
+                early_frames_max: 10,
+                early_chunk_min: 128,
+                early_chunk_max: 1400,
+                bulk_chunk_min: 4096,
+                bulk_chunk_max: 16384,
+                early_pad_min: 48,
+                early_pad_max: 512,
+                bulk_pad_max: 48,
+                jitter_max_ms: 12,
+                chaff_prob: 0.15,
+                udp_max_wire_size: 1280,
+                udp_pad_max: 96,
+            },
+            ShapingProfile::Fast => ShapingConfig {
+                early_frames_min: 2,
+                early_frames_max: 4,
+                early_chunk_min: 256,
+                early_chunk_max: 1400,
+                bulk_chunk_min: 8192,
+                bulk_chunk_max: 16384,
+                early_pad_min: 16,
+                early_pad_max: 160,
+                bulk_pad_max: 16,
+                jitter_max_ms: 0,
+                chaff_prob: 0.0,
+                udp_max_wire_size: 1280,
+                udp_pad_max: 32,
+            },
+            ShapingProfile::Stealth => ShapingConfig {
+                early_frames_min: 6,
+                early_frames_max: 14,
+                early_chunk_min: 128,
+                early_chunk_max: 1200,
+                bulk_chunk_min: 4096,
+                bulk_chunk_max: 16384,
+                early_pad_min: 64,
+                early_pad_max: 512,
+                bulk_pad_max: 96,
+                jitter_max_ms: 20,
+                chaff_prob: 0.25,
+                udp_max_wire_size: 1280,
+                udp_pad_max: 128,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ShapingConfig {
     pub early_frames_min: usize,
@@ -78,25 +158,15 @@ pub struct ShapingConfig {
 
 impl Default for ShapingConfig {
     fn default() -> Self {
-        Self {
-            early_frames_min: 4,
-            early_frames_max: 10,
-            early_chunk_min: 128,
-            early_chunk_max: 1400,
-            bulk_chunk_min: 4096,
-            bulk_chunk_max: 16384,
-            early_pad_min: 48,
-            early_pad_max: 512,
-            bulk_pad_max: 48,
-            jitter_max_ms: 12,
-            chaff_prob: 0.15,
-            udp_max_wire_size: 1280,
-            udp_pad_max: 96,
-        }
+        ShapingProfile::Balanced.shaping_config()
     }
 }
 
 impl ShapingConfig {
+    pub fn from_profile(profile: ShapingProfile) -> Self {
+        profile.shaping_config()
+    }
+
     pub fn validate(&self) -> Result<()> {
         if self.early_frames_min > self.early_frames_max {
             return Err(MirageError::Config(
@@ -169,8 +239,12 @@ pub struct ServerConfig {
     pub max_idle_pool_sessions: usize,
     #[serde(default = "default_pool_idle_timeout_secs")]
     pub pool_idle_timeout_secs: u64,
+    #[serde(default = "default_max_mux_sessions")]
+    pub max_mux_sessions: usize,
     #[serde(default)]
     pub cipher: CipherPreference,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shaping_profile: Option<ShapingProfile>,
     #[serde(default)]
     pub shaping: ShapingConfig,
 }
@@ -186,6 +260,13 @@ impl ServerConfig {
 
     pub fn effective_udp_listen(&self) -> SocketAddr {
         self.udp_listen.unwrap_or(self.tcp_listen)
+    }
+
+    pub fn effective_shaping(&self) -> ShapingConfig {
+        match self.shaping_profile {
+            Some(profile) => profile.shaping_config(),
+            None => self.shaping.clone(),
+        }
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -208,8 +289,12 @@ impl ServerConfig {
                 "pool_idle_timeout_secs must be in [5, 600]".into(),
             ));
         }
+        if self.max_mux_sessions == 0 {
+            return Err(MirageError::Config("max_mux_sessions must be >= 1".into()));
+        }
         validate_sni(&self.tls_sni)?;
         self.shaping.validate()?;
+        self.effective_shaping().validate()?;
         Ok(())
     }
 }
@@ -275,6 +360,54 @@ impl PoolConfig {
         if !(5..=300).contains(&self.idle_ttl_secs) {
             return Err(MirageError::Config(
                 "pool.idle_ttl_secs must be in [5, 300]".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MuxConfig {
+    /// Number of rotating FLAG_MUX connections (0 disables multiplexing).
+    pub max_conns: usize,
+    /// Maximum concurrent streams per mux connection.
+    pub max_streams: usize,
+    /// Maximum lifetime (seconds) of a mux connection before rotating.
+    pub max_lifetime_secs: u64,
+    /// Idle timeout (seconds) for a mux connection with zero active streams.
+    pub idle_timeout_secs: u64,
+}
+
+impl Default for MuxConfig {
+    fn default() -> Self {
+        Self {
+            max_conns: 0,
+            max_streams: 32,
+            max_lifetime_secs: 240,
+            idle_timeout_secs: 90,
+        }
+    }
+}
+
+impl MuxConfig {
+    pub fn validate(&self) -> Result<()> {
+        if self.max_conns > 8 {
+            return Err(MirageError::Config("mux.max_conns must be <= 8".into()));
+        }
+        if !(1..=128).contains(&self.max_streams) {
+            return Err(MirageError::Config(
+                "mux.max_streams must be in [1, 128]".into(),
+            ));
+        }
+        if !(30..=3600).contains(&self.max_lifetime_secs) {
+            return Err(MirageError::Config(
+                "mux.max_lifetime_secs must be in [30, 3600]".into(),
+            ));
+        }
+        if !(15..=600).contains(&self.idle_timeout_secs) {
+            return Err(MirageError::Config(
+                "mux.idle_timeout_secs must be in [15, 600]".into(),
             ));
         }
         Ok(())
@@ -373,12 +506,16 @@ pub struct ClientConfig {
     pub max_clock_skew_secs: u64,
     #[serde(default)]
     pub cipher: CipherPreference,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shaping_profile: Option<ShapingProfile>,
     #[serde(default)]
     pub shaping: ShapingConfig,
     #[serde(default)]
     pub tun: TunConfig,
     #[serde(default)]
     pub pool: PoolConfig,
+    #[serde(default)]
+    pub mux: MuxConfig,
 }
 
 impl ClientConfig {
@@ -392,6 +529,13 @@ impl ClientConfig {
 
     pub fn effective_server_udp(&self) -> &str {
         self.server_udp.as_deref().unwrap_or(&self.server_tcp)
+    }
+
+    pub fn effective_shaping(&self) -> ShapingConfig {
+        match self.shaping_profile {
+            Some(profile) => profile.shaping_config(),
+            None => self.shaping.clone(),
+        }
     }
 
     pub fn multi_port_enabled(&self) -> bool {
@@ -460,7 +604,9 @@ impl ClientConfig {
             let _ = parse_ipv4_cidr(cidr)?;
         }
         self.pool.validate()?;
+        self.mux.validate()?;
         self.shaping.validate()?;
+        self.effective_shaping().validate()?;
         Ok(())
     }
 }
@@ -483,6 +629,10 @@ fn default_max_idle_pool_sessions() -> usize {
 
 fn default_pool_idle_timeout_secs() -> u64 {
     60
+}
+
+fn default_max_mux_sessions() -> usize {
+    64
 }
 
 pub fn validate_sni(sni: &str) -> Result<()> {
@@ -701,9 +851,11 @@ mod tests {
             udp_mode: UdpMode::Auto,
             max_clock_skew_secs: 60,
             cipher: CipherPreference::Auto,
+            shaping_profile: None,
             shaping: ShapingConfig::default(),
             tun: TunConfig::default(),
             pool: PoolConfig::default(),
+            mux: MuxConfig::default(),
         };
         assert!(base.validate().is_ok());
 
@@ -722,6 +874,124 @@ mod tests {
         let mut bad_pool = base;
         bad_pool.pool.min_idle = 9;
         assert!(bad_pool.validate().is_err());
+    }
+
+    #[test]
+    fn shaping_profiles_and_mux_bounds() {
+        let balanced = ShapingProfile::Balanced.shaping_config();
+        assert_eq!(balanced, ShapingConfig::default());
+        assert_eq!(
+            (balanced.early_frames_min, balanced.early_frames_max),
+            (4, 10)
+        );
+        assert_eq!(
+            (balanced.early_chunk_min, balanced.early_chunk_max),
+            (128, 1400)
+        );
+        assert_eq!(
+            (balanced.bulk_chunk_min, balanced.bulk_chunk_max),
+            (4096, 16384)
+        );
+        assert_eq!((balanced.early_pad_min, balanced.early_pad_max), (48, 512));
+        assert_eq!(balanced.bulk_pad_max, 48);
+        assert_eq!(balanced.jitter_max_ms, 12);
+        assert_eq!(balanced.chaff_prob, 0.15);
+        assert_eq!(balanced.udp_max_wire_size, 1280);
+        assert_eq!(balanced.udp_pad_max, 96);
+
+        let fast = ShapingProfile::Fast.shaping_config();
+        assert_eq!((fast.early_frames_min, fast.early_frames_max), (2, 4));
+        assert_eq!((fast.early_chunk_min, fast.early_chunk_max), (256, 1400));
+        assert_eq!((fast.bulk_chunk_min, fast.bulk_chunk_max), (8192, 16384));
+        assert_eq!((fast.early_pad_min, fast.early_pad_max), (16, 160));
+        assert_eq!(fast.bulk_pad_max, 16);
+        assert_eq!(fast.jitter_max_ms, 0);
+        assert_eq!(fast.chaff_prob, 0.0);
+        assert_eq!(fast.udp_max_wire_size, 1280);
+        assert_eq!(fast.udp_pad_max, 32);
+
+        let stealth = ShapingProfile::Stealth.shaping_config();
+        assert_eq!(
+            (stealth.early_frames_min, stealth.early_frames_max),
+            (6, 14)
+        );
+        assert_eq!(
+            (stealth.early_chunk_min, stealth.early_chunk_max),
+            (128, 1200)
+        );
+        assert_eq!(
+            (stealth.bulk_chunk_min, stealth.bulk_chunk_max),
+            (4096, 16384)
+        );
+        assert_eq!((stealth.early_pad_min, stealth.early_pad_max), (64, 512));
+        assert_eq!(stealth.bulk_pad_max, 96);
+        assert_eq!(stealth.jitter_max_ms, 20);
+        assert_eq!(stealth.chaff_prob, 0.25);
+        assert_eq!(stealth.udp_max_wire_size, 1280);
+        assert_eq!(stealth.udp_pad_max, 128);
+
+        for p in [
+            ShapingProfile::Balanced,
+            ShapingProfile::Fast,
+            ShapingProfile::Stealth,
+        ] {
+            assert_eq!(ShapingProfile::parse_str(p.as_str()).unwrap(), p);
+            p.shaping_config().validate().unwrap();
+        }
+        assert!(ShapingProfile::parse_str("turbo").is_err());
+
+        let psk = generate_psk().unwrap();
+        let legacy_toml = format!(
+            "server_tcp = \"203.0.113.10:443\"\npsk = \"{psk}\"\n[shaping]\njitter_max_ms = 3\n"
+        );
+        let parsed_legacy: ClientConfig = toml::from_str(&legacy_toml).unwrap();
+        assert_eq!(parsed_legacy.shaping_profile, None);
+        assert_eq!(parsed_legacy.effective_shaping().jitter_max_ms, 3);
+        assert_eq!(parsed_legacy.mux.max_conns, 0);
+        assert_eq!(parsed_legacy.mux.max_streams, 32);
+        assert_eq!(parsed_legacy.mux.max_lifetime_secs, 240);
+        assert_eq!(parsed_legacy.mux.idle_timeout_secs, 90);
+        parsed_legacy.validate().unwrap();
+
+        let modern_toml = format!(
+            "server_tcp = \"203.0.113.10:443\"\npsk = \"{psk}\"\nshaping_profile = \"fast\"\n\
+             [pool]\nmin_idle = 4\nidle_ttl_secs = 25\n\
+             [mux]\nmax_conns = 4\nmax_streams = 64\nmax_lifetime_secs = 180\nidle_timeout_secs = 60\n"
+        );
+        let parsed_modern: ClientConfig = toml::from_str(&modern_toml).unwrap();
+        assert_eq!(parsed_modern.shaping_profile, Some(ShapingProfile::Fast));
+        assert_eq!(parsed_modern.effective_shaping(), fast);
+        assert_eq!(parsed_modern.pool.min_idle, 4);
+        assert_eq!(parsed_modern.pool.idle_ttl_secs, 25);
+        assert_eq!(parsed_modern.mux.max_conns, 4);
+        assert_eq!(parsed_modern.mux.max_streams, 64);
+        assert_eq!(parsed_modern.mux.max_lifetime_secs, 180);
+        assert_eq!(parsed_modern.mux.idle_timeout_secs, 60);
+        parsed_modern.validate().unwrap();
+
+        let srv_toml = format!(
+            "tcp_listen = \"0.0.0.0:30443\"\npsk = \"{psk}\"\nshaping_profile = \"stealth\"\n"
+        );
+        let parsed_srv: ServerConfig = toml::from_str(&srv_toml).unwrap();
+        assert_eq!(parsed_srv.max_mux_sessions, 64);
+        assert_eq!(parsed_srv.effective_shaping(), stealth);
+        parsed_srv.validate().unwrap();
+
+        let mut bad_mux = MuxConfig::default();
+        bad_mux.max_conns = 9;
+        assert!(bad_mux.validate().is_err());
+        bad_mux = MuxConfig { max_streams: 0, ..Default::default() };
+        assert!(bad_mux.validate().is_err());
+        bad_mux = MuxConfig { max_streams: 129, ..Default::default() };
+        assert!(bad_mux.validate().is_err());
+        bad_mux = MuxConfig { max_lifetime_secs: 29, ..Default::default() };
+        assert!(bad_mux.validate().is_err());
+        bad_mux = MuxConfig { max_lifetime_secs: 3601, ..Default::default() };
+        assert!(bad_mux.validate().is_err());
+        bad_mux = MuxConfig { idle_timeout_secs: 14, ..Default::default() };
+        assert!(bad_mux.validate().is_err());
+        bad_mux = MuxConfig { idle_timeout_secs: 601, ..Default::default() };
+        assert!(bad_mux.validate().is_err());
     }
 
     #[test]
@@ -754,9 +1024,11 @@ mod tests {
             udp_mode: UdpMode::Auto,
             max_clock_skew_secs: 60,
             cipher: CipherPreference::Auto,
+            shaping_profile: None,
             shaping: ShapingConfig::default(),
             tun: TunConfig::default(),
             pool: PoolConfig::default(),
+            mux: MuxConfig::default(),
         };
         assert!(cfg.validate().is_ok());
         assert!(!cfg.multi_port_enabled());

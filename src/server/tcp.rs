@@ -13,13 +13,14 @@ use crate::config::{CamouflageMode, ServerConfig, is_target_ip_allowed};
 use crate::crypto::{AEAD_TAG_LEN, SecretKey, random_range_u64};
 use crate::obfs::{PRINTABLE_PREFIX_LEN, TLS_RECORD_HEADER_LEN, unwrap_client_init};
 use crate::protocol::{
-    CLIENT_FIXED_INNER_LEN, FLAG_POOLED_TCP, FLAG_TCP_STREAM, FLAG_UDP_OVER_TCP, FrameType,
-    MAX_BODY_LEN, MAX_HANDSHAKE_WIRE, MirageReader, MirageWriter, ParsedClientInit,
+    CLIENT_FIXED_INNER_LEN, FLAG_MUX, FLAG_POOLED_TCP, FLAG_TCP_STREAM, FLAG_UDP_OVER_TCP,
+    FrameType, MAX_BODY_LEN, MAX_HANDSHAKE_WIRE, MirageReader, MirageWriter, ParsedClientInit,
     PrefixedReader, TargetAddr, UdpOverTcpPacket, build_server_init, parse_client_init,
     peek_client_hdr, pump_mirage_stream,
 };
 use crate::replay::{ReplayCache, unix_now};
 use crate::server::fallback::handle_probe_fallback;
+use crate::server::mux::handle_mux;
 use crate::{MirageError, Result};
 
 const MAX_UOT_SESSIONS_PER_CONN: usize = 512;
@@ -40,6 +41,7 @@ pub async fn run_tcp_server(
 ) {
     let probe_sem = Arc::new(Semaphore::new(cfg.max_probe_tasks));
     let pool_sem = Arc::new(Semaphore::new(cfg.max_idle_pool_sessions));
+    let mux_sem = Arc::new(Semaphore::new(cfg.max_mux_sessions));
     loop {
         tokio::select! {
             _ = shutdown.cancelled() => break,
@@ -53,9 +55,10 @@ pub async fn run_tcp_server(
                         let replay = Arc::clone(&replay_cache);
                         let sem = Arc::clone(&probe_sem);
                         let pool_sem = Arc::clone(&pool_sem);
+                        let mux_sem = Arc::clone(&mux_sem);
                         let shutdown = shutdown.clone();
                         tokio::spawn(async move {
-                            handle_client(stream, peer, cfg, psk, replay, sem, pool_sem, shutdown).await;
+                            handle_client(stream, peer, cfg, psk, replay, sem, pool_sem, mux_sem, shutdown).await;
                         });
                     }
                     Err(e) => {
@@ -77,6 +80,7 @@ async fn handle_client(
     replay_cache: Arc<ReplayCache>,
     probe_sem: Arc<Semaphore>,
     pool_sem: Arc<Semaphore>,
+    mux_sem: Arc<Semaphore>,
     shutdown: CancellationToken,
 ) {
     let (parsed, leftover) = match read_and_auth(&mut stream, &cfg, &psk, &replay_cache).await {
@@ -108,6 +112,13 @@ async fn handle_client(
                 handle_pooled_tcp(stream, leftover, parsed, &cfg, &psk, pool_sem, shutdown).await
             {
                 debug!("pooled TCP session from {peer} ended: {e}");
+            }
+        }
+        FLAG_MUX => {
+            if let Err(e) =
+                handle_mux(stream, leftover, parsed, &cfg, &psk, mux_sem, shutdown).await
+            {
+                debug!("mux session from {peer} ended: {e}");
             }
         }
         _ => {}
@@ -326,13 +337,14 @@ async fn handle_tcp_tunnel(
         keys.c2s_len,
         cfg.camouflage,
     );
+    let shaping = cfg.effective_shaping();
     let m_writer = MirageWriter::new(
         c_write,
         keys.cipher,
         keys.s2c_data,
         keys.s2c_len,
         cfg.camouflage,
-        &cfg.shaping,
+        &shaping,
     )?;
 
     pump_mirage_stream(target, m_reader, m_writer, Some(shutdown)).await
@@ -369,13 +381,14 @@ async fn handle_pooled_tcp(
         keys.c2s_len,
         cfg.camouflage,
     );
+    let shaping = cfg.effective_shaping();
     let mut m_writer = MirageWriter::new(
         c_write,
         keys.cipher,
         keys.s2c_data,
         keys.s2c_len,
         cfg.camouflage,
-        &cfg.shaping,
+        &shaping,
     )?;
 
     let mut connect_buf = Vec::new();
@@ -465,13 +478,14 @@ async fn handle_udp_over_tcp(
         keys.c2s_len,
         cfg.camouflage,
     );
+    let shaping = cfg.effective_shaping();
     let mut m_writer = MirageWriter::new(
         c_write,
         keys.cipher,
         keys.s2c_data,
         keys.s2c_len,
         cfg.camouflage,
-        &cfg.shaping,
+        &shaping,
     )?;
 
     let (reply_tx, mut reply_rx) = mpsc::channel::<Vec<u8>>(256);

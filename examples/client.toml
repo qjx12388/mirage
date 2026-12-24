@@ -19,6 +19,9 @@ tls_sni = "www.example.com"
 udp_mode = "auto"
 # TCP data-plane cipher: "auto" (prefers AES-256-GCM on hardware AES), "aes256gcm", or "chacha20poly1305"
 cipher = "auto"
+# Shaping preset: "balanced" (default), "fast", or "stealth".
+# When omitted, the explicit [shaping] table below is used.
+shaping_profile = "balanced"
 max_clock_skew_secs = 60
 
 [tun]
@@ -46,6 +49,15 @@ offload = false
 min_idle = 0
 idle_ttl_secs = 35
 
+[mux]
+# Opt-in Mirage v2.1 FLAG_MUX rotating multi-stream pool (0 disables mux).
+# Auto-falls back to pooled/direct TCP if mux dial fails.
+max_conns = 0
+max_streams = 32
+max_lifetime_secs = 240
+idle_timeout_secs = 90
+
+# Explicit shaping overrides (used when shaping_profile is omitted)
 [shaping]
 early_frames_min = 4
 early_frames_max = 10
