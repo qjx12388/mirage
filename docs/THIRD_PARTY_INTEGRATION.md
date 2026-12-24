@@ -1,6 +1,6 @@
-# Native Third-Party Integration (Pure Mirage v1)
+# Native Third-Party Integration (Pure Mirage v2)
 
-Mirage v1 contains **no legacy proxy wrappers** — every client, SDK, and adapter speaks the **Mirage v1** wire protocol directly over the network.
+Mirage v2 contains **no legacy proxy wrappers** — every client, SDK, and adapter speaks the **Mirage v2** wire protocol directly over the network.
 
 ---
 
@@ -23,7 +23,7 @@ mirage import "mirage://<PSK>@203.0.113.10:30443?camo=tls&sni=www.example.com&ud
 
 ## 2. Native Go SDK (`sdk/go/mirage`) — `sing-box` & `Mihomo`
 
-The pure-Go client SDK implements the exact Mirage v1 wire protocol (`ChaCha20Poly1305`, `XChaCha20Poly1305`, `X25519`, `BLAKE3`, TLS 1.3 / Printable / None camouflage, stochastic morphing, auto-rekeying, and native UDP / UDP-over-TCP auto failover).
+The pure-Go client SDK implements the exact Mirage v2 wire protocol (auto-negotiated `AES-256-GCM` / `ChaCha20Poly1305`, C2SP `XAES-256-GCM` native UDP, `X25519`, `BLAKE3`, TLS 1.3 single-AEAD / Printable / None camouflage, stochastic morphing, auto-rekeying, and native UDP / UDP-over-TCP auto failover).
 
 Ready-to-wire native adapters live in:
 - **`sing-box`**: [sdk/go/adapters/singbox](../sdk/go/adapters/singbox) (`type: "mirage"`, see its README).
@@ -44,10 +44,10 @@ cd sdk/go && go test -v ./...
 - `target/release/libmirage.a` (static library)
 - Header: [include/mirage.h](../include/mirage.h)
 
-Any iOS Swift (`NEPacketTunnelProvider`), macOS, Android JNI, or C/C++ app can embed Mirage v1 directly via `mirage_client_new_from_uri`, `mirage_tcp_connect`/`read`/`write`/`close_write`, and `mirage_udp_open`/`send`/`recv`.
+Any iOS Swift (`NEPacketTunnelProvider`), macOS, Android JNI, or C/C++ app can embed Mirage v2 directly via `mirage_client_new_from_uri`, `mirage_tcp_connect`/`read`/`write`/`close_write`, and `mirage_udp_open`/`send`/`recv`.
 
 ---
 
 ## 4. Status on Closed-Source Clients (e.g. Shadowrocket)
 
-Because App Store **Shadowrocket** is closed-source and compiles only protocols chosen by its author, an unmodified Shadowrocket binary cannot decode a newly invented wire protocol natively. To support Mirage v1 natively in Shadowrocket, its developer would need to adopt the specification in [PROTOCOL.md](./PROTOCOL.md) (and the `mirage://` URI format) or link `libmirage` ([include/mirage.h](../include/mirage.h)).
+Because App Store **Shadowrocket** is closed-source and compiles only protocols chosen by its author, an unmodified Shadowrocket binary cannot decode a newly invented wire protocol natively. To support Mirage v2 natively in Shadowrocket, its developer would need to adopt the specification in [PROTOCOL.md](./PROTOCOL.md) (and the `mirage://` URI format) or link `libmirage` ([include/mirage.h](../include/mirage.h)).

@@ -7,7 +7,7 @@ High-randomness anti-DPI TCP/UDP proxy protocol written in Rust (Edition 2024, M
 <table>
   <tr>
     <td align="center" valign="top" width="50%">
-      <img src="docs/screenshots/protocol-architecture.png" alt="Mirage v1 wire and proxy architecture diagram" width="100%" /><br />
+      <img src="docs/screenshots/protocol-architecture.png" alt="Mirage v2 wire and proxy architecture diagram" width="100%" /><br />
       <sub><b>Protocol Architecture</b> — Clients, camouflage/morphing pipeline, encrypted TCP/UDP transports, and active-probe fallback</sub>
     </td>
     <td align="center" valign="top" width="50%">
@@ -34,8 +34,8 @@ High-randomness anti-DPI TCP/UDP proxy protocol written in Rust (Edition 2024, M
   - `printable`: Prepends 24 fresh CSPRNG printable ASCII bytes (`0x21..=0x7E`) authenticated as AAD.
   - `none`: Raw AEAD ciphertext with encrypted lengths (~7.99 bits/byte entropy).
 - **Cryptography & Forward Secrecy**:
-  - **TCP & UDP-over-TCP**: 1-RTT forward secrecy via ephemeral `X25519` ECDH (public keys encrypted on the wire, contributory check enforced), `BLAKE3` key derivation bound to the handshake transcript, `ChaCha20Poly1305` AEAD, encrypted frame-length headers, and automatic key ratcheting every `2^20` frames. Logical half-close sends an in-band encrypted `Close` frame to avoid middlebox RSTs on outer TCP FIN.
-  - **Native UDP**: 0-RTT per-datagram `XChaCha20Poly1305` with 24-byte CSPRNG nonces, hourly epoch keys (`±1` boundary window), NAT rebinding, 2048-bit sliding replay window, and automatic failover to `UDP-over-TCP` in `udp_mode = "auto"`. Set `udp_mode = "over_tcp"` if forward secrecy is also required for UDP.
+  - **TCP & UDP-over-TCP**: 1-RTT forward secrecy via ephemeral `X25519` ECDH (public keys encrypted on the wire, contributory check enforced), `BLAKE3` v2 key derivation bound to the handshake transcript and negotiated cipher, auto-negotiated `AES-256-GCM` (hardware-accelerated) / `ChaCha20Poly1305` AEAD, single-AEAD TLS 1.3-style framing (with 2-step encrypted frame-length headers in `none`/`printable` modes), and automatic key ratcheting every `2^20` frames. Logical half-close sends an in-band encrypted `Close` frame to avoid middlebox RSTs on outer TCP FIN.
+  - **Native UDP**: 0-RTT per-datagram C2SP `XAES-256-GCM` with 24-byte CSPRNG nonces, hourly epoch keys (`±1` boundary window), NAT rebinding, 2048-bit sliding replay window, and automatic failover to `UDP-over-TCP` in `udp_mode = "auto"`. Set `udp_mode = "over_tcp"` if forward secrecy is also required for UDP.
 - **Stochastic Traffic Morphing**: Per-session `SessionMorphProfile` splits early-flight frames irregularly with wide random padding, micro-jitter, and probabilistic cover chaff, then tapers to large chunks with low padding (`<2%` overhead) for bulk throughput.
 - **Active-Probe & SSRF Defenses**: Bounded timestamp window, two-generation fail-closed `ReplayCache` (committed only after AEAD succeeds), verbatim decoy splicing to `fallback_addr` (or semaphore-capped silent-drain tarpit) for invalid TCP probes, silent drop for invalid UDP packets, and an SSRF guard blocking loopback, RFC1918, CGNAT, link-local, multicast, `::/96`, `fec0::/10`, `100::/64`, ULA, and non-public NAT64 targets unless `allow_private_targets = true`.
 - **Clients & Integrations**:
@@ -49,7 +49,7 @@ High-randomness anti-DPI TCP/UDP proxy protocol written in Rust (Edition 2024, M
 | :--- | :--- |
 | `src/` | Rust core: crypto, obfuscation/morphing, protocol framing, replay cache, server, TUN client, CLI, URI/export, C-ABI FFI |
 | `include/mirage.h` | C-ABI header for `libmirage` |
-| `sdk/go/mirage` | Pure-Go Mirage v1 client SDK |
+| `sdk/go/mirage` | Pure-Go Mirage v2 client SDK |
 | `sdk/go/adapters/` | Native `sing-box` and `Mihomo` (`Clash.Meta`) outbound adapters |
 | `examples/` | Sample `server.toml` and `client.toml` configurations |
 | `scripts/` | Manual split-default route helpers (`route-linux.sh`, `route-macos.sh`) |

@@ -1,4 +1,4 @@
-# Mirage v1 Client Configuration (local machine)
+# Mirage v2 Client Configuration (local machine)
 # Replace placeholder PSK with output of: mirage keygen
 
 server_tcp = "203.0.113.10:30443"
@@ -11,6 +11,8 @@ tls_sni = "www.example.com"
 
 # UDP transport: "auto" (native with UDP-over-TCP failover), "native", or "over_tcp"
 udp_mode = "auto"
+# TCP data-plane cipher: "auto" (prefers AES-256-GCM on hardware AES), "aes256gcm", or "chacha20poly1305"
+cipher = "auto"
 max_clock_skew_secs = 60
 
 [tun]
@@ -27,6 +29,16 @@ auto_route = false
 # Optional: rewrite DNS queries sent to `tun.peer:53` to an external resolver
 # dns_override = "1.1.1.1:53"
 bypass_cidrs = []
+# Per-socket smoltcp TCP window (bytes); 1 MiB handles ~45+ Mbps/flow at 180 ms RTT.
+tcp_window_bytes = 1048576
+# Opt-in Linux TUN IFF_VNET_HDR GSO/GRO batching (no-op on macOS; falls back if unsupported).
+offload = false
+
+[pool]
+# Opt-in warm 1-to-1 FLAG_POOLED_TCP session pool (0 disables pooling).
+# Auto-falls back to direct FLAG_TCP_STREAM if pooling fails.
+min_idle = 0
+idle_ttl_secs = 35
 
 [shaping]
 early_frames_min = 4
