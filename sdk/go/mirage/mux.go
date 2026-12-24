@@ -72,6 +72,8 @@ func encodeMuxWindowUpdate(id uint32, inc uint32) [8]byte {
 type muxPool struct {
 	client *Client
 	cfg    MuxConfig
+	ctx    context.Context
+	cancel context.CancelFunc
 
 	// Overridable timings for unit tests.
 	finDrain          time.Duration
@@ -83,6 +85,8 @@ type muxPool struct {
 	dialing     int
 	dialWait    chan struct{}
 	lastDialErr error
+	bgBackoff   time.Duration
+	bgNext      time.Time
 	closed      bool
 }
 
@@ -94,9 +98,16 @@ func newMuxPool(client *Client, cfg MuxConfig) *muxPool {
 	if ka < muxMinKeepaliveEvery {
 		ka = muxMinKeepaliveEvery
 	}
+	baseCtx := context.Background()
+	if client != nil && client.poolCtx != nil {
+		baseCtx = client.poolCtx
+	}
+	ctx, cancel := context.WithCancel(baseCtx)
 	return &muxPool{
 		client:            client,
 		cfg:               cfg,
+		ctx:               ctx,
+		cancel:            cancel,
 		finDrain:          muxDefaultFinDrain,
 		keepaliveInterval: ka,
 		dialWait:          make(chan struct{}),
@@ -163,6 +174,48 @@ func (p *muxPool) pruneLocked(now time.Time) (toClose []*muxSession, activeCount
 	return toClose, activeCount, best
 }
 
+func (p *muxPool) dialBackground() {
+	dialCtx, cancel := context.WithTimeout(p.ctx, 10*time.Second)
+	conn, err := p.client.openStream(dialCtx, flagMux, TargetAddr{None: true})
+	cancel()
+
+	p.mu.Lock()
+	p.dialing--
+	if err != nil {
+		if p.bgBackoff == 0 {
+			p.bgBackoff = time.Second
+		} else {
+			p.bgBackoff *= 2
+			if p.bgBackoff > 30*time.Second {
+				p.bgBackoff = 30 * time.Second
+			}
+		}
+		p.bgNext = time.Now().Add(p.bgBackoff)
+		if len(p.sessions) == 0 {
+			p.lastDialErr = err
+		}
+		p.notifyDialWaitLocked()
+		p.mu.Unlock()
+		return
+	}
+	if p.closed {
+		p.notifyDialWaitLocked()
+		p.mu.Unlock()
+		_ = conn.CloseWrite()
+		_ = conn.Close()
+		return
+	}
+	sess := newMuxSession(p, conn)
+	p.sessions = append(p.sessions, sess)
+	p.bgBackoff = 0
+	p.bgNext = time.Time{}
+	p.lastDialErr = nil
+	p.notifyDialWaitLocked()
+	p.mu.Unlock()
+	go sess.readLoop()
+	go sess.keepaliveLoop()
+}
+
 func (p *muxPool) openStream(ctx context.Context, target TargetAddr) (*muxStream, error) {
 	waited := false
 	for {
@@ -182,12 +235,19 @@ func (p *muxPool) openStream(ctx context.Context, target TargetAddr) (*muxStream
 			closeMuxSessions(toClose)
 			return nil, err
 		}
-		needDial := activeCount+p.dialing < p.cfg.MaxConns && !(activeCount == 0 && p.dialing > 0 && p.lastDialErr != nil)
+		var spawnBG bool
+		var needDial bool
 		var waitCh chan struct{}
-		if needDial {
-			p.dialing++
-		} else if best == nil {
-			if p.dialing > 0 {
+		if best != nil {
+			if activeCount+p.dialing < p.cfg.MaxConns && !now.Before(p.bgNext) {
+				p.dialing++
+				spawnBG = true
+			}
+		} else {
+			needDial = activeCount+p.dialing < p.cfg.MaxConns && !(activeCount == 0 && p.dialing > 0 && p.lastDialErr != nil)
+			if needDial {
+				p.dialing++
+			} else if p.dialing > 0 {
 				waitCh = p.dialWait
 			} else if p.lastDialErr != nil && activeCount == 0 {
 				err := p.lastDialErr
@@ -203,6 +263,10 @@ func (p *muxPool) openStream(ctx context.Context, target TargetAddr) (*muxStream
 		p.mu.Unlock()
 
 		closeMuxSessions(toClose)
+
+		if spawnBG {
+			go p.dialBackground()
+		}
 
 		if waitCh != nil {
 			waited = true
@@ -239,6 +303,8 @@ func (p *muxPool) openStream(ctx context.Context, target TargetAddr) (*muxStream
 			} else {
 				sess = newMuxSession(p, conn)
 				p.sessions = append(p.sessions, sess)
+				p.bgBackoff = 0
+				p.bgNext = time.Time{}
 				p.lastDialErr = nil
 				p.notifyDialWaitLocked()
 				p.mu.Unlock()
@@ -289,6 +355,7 @@ func (p *muxPool) Close() error {
 	p.sessions = nil
 	p.notifyDialWaitLocked()
 	p.mu.Unlock()
+	p.cancel()
 
 	closeMuxSessions(sessions)
 	return nil
@@ -386,8 +453,11 @@ func (s *muxSession) openStream(ctx context.Context, target TargetAddr) (*muxStr
 	s.mu.Unlock()
 
 	binary.BigEndian.PutUint32(payload[:4], id)
-	dl, _ := ctx.Deadline()
-	if err := s.writeMuxFrame(frameMuxOpen, payload, dl); err != nil {
+	if err := ctx.Err(); err != nil {
+		s.removeStream(id)
+		return nil, err
+	}
+	if err := s.writeMuxFrame(frameMuxOpen, payload, time.Time{}); err != nil {
 		s.removeStream(id)
 		s.abort()
 		return nil, err
@@ -889,7 +959,7 @@ func (ms *muxStream) Write(p []byte) (int, error) {
 		ms.sess.lastActive = time.Now()
 		ms.sess.mu.Unlock()
 
-		if err := ms.sess.writeMuxFrame(frameMuxData, framePayload, dl); err != nil {
+		if err := ms.sess.writeMuxFrame(frameMuxData, framePayload, time.Time{}); err != nil {
 			ms.sess.abort()
 			return offset, err
 		}
@@ -915,12 +985,11 @@ func (ms *muxStream) CloseWrite() error {
 	if !remove {
 		ms.startOrResetFinTimerLocked()
 	}
-	dl := ms.writeDL
 	ms.mu.Unlock()
 
 	if !skipSend {
 		fin := encodeMuxStreamID(ms.id)
-		if err := ms.sess.writeMuxFrame(frameMuxFin, fin[:], dl); err != nil {
+		if err := ms.sess.writeMuxFrame(frameMuxFin, fin[:], time.Time{}); err != nil {
 			ms.sess.abort()
 			return err
 		}
@@ -953,7 +1022,7 @@ func (ms *muxStream) Close() error {
 
 	if !skipSend {
 		fin := encodeMuxStreamID(ms.id)
-		if err := ms.sess.writeMuxFrame(frameMuxFin, fin[:], time.Now().Add(muxGracefulCloseLimit)); err != nil {
+		if err := ms.sess.writeMuxFrame(frameMuxFin, fin[:], time.Time{}); err != nil {
 			ms.sess.abort()
 		}
 	}

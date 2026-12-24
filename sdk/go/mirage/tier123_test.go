@@ -1336,6 +1336,131 @@ func TestMuxMaxStreamsRotationAndOverflow(t *testing.T) {
 	}
 }
 
+func TestMuxPoolWarmReuseScalesInBackground(t *testing.T) {
+	psk := newTestPSK()
+	srv := newMockMirageServer(psk)
+	srvAddr := startMockServerAddr(t, srv)
+	baseDialer := &net.Dialer{Timeout: 5 * time.Second}
+
+	client, err := NewClient(&Config{
+		ServerHost:     "127.0.0.1",
+		TCPPort:        30443,
+		PSK:            psk,
+		Camouflage:     ModeNone,
+		ShapingProfile: "fast",
+		Mux: MuxConfig{
+			MaxConns:    4,
+			MaxStreams:  32,
+			MaxLifetime: 240 * time.Second,
+			IdleTimeout: 90 * time.Second,
+		},
+		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			timer := time.NewTimer(150 * time.Millisecond)
+			defer timer.Stop()
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			return baseDialer.DialContext(ctx, network, srvAddr)
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer client.Close()
+
+	s1, err := client.DialTCP(context.Background(), "warm1.example:443")
+	if err != nil {
+		t.Fatalf("s1: %v", err)
+	}
+	defer s1.Close()
+
+	for i := 2; i <= 4; i++ {
+		t0 := time.Now()
+		s, err := client.DialTCP(context.Background(), fmt.Sprintf("warm%d.example:443", i))
+		elapsed := time.Since(t0)
+		if err != nil {
+			t.Fatalf("s%d: %v", i, err)
+		}
+		defer s.Close()
+		if s.mux == nil {
+			t.Fatalf("s%d did not use mux", i)
+		}
+		if elapsed >= 50*time.Millisecond {
+			t.Fatalf("s%d blocked for %v (expected <50ms warm reuse)", i, elapsed)
+		}
+	}
+
+	deadline := time.Now().Add(time.Second)
+	for srv.muxConns.Load() < 2 && time.Now().Before(deadline) {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if mc := srv.muxConns.Load(); mc < 2 {
+		t.Fatalf("expected background scaling to open >=2 mux conns within 1s, got %d", mc)
+	}
+}
+
+func TestMuxStreamWriteDeadlineDoesNotAbortSession(t *testing.T) {
+	psk := newTestPSK()
+	srv := newMockMirageServer(psk)
+
+	client, err := NewClient(&Config{
+		ServerHost:     "127.0.0.1",
+		TCPPort:        30443,
+		PSK:            psk,
+		Camouflage:     ModeNone,
+		ShapingProfile: "fast",
+		Mux: MuxConfig{
+			MaxConns:    1,
+			MaxStreams:  32,
+			MaxLifetime: 240 * time.Second,
+			IdleTimeout: 90 * time.Second,
+		},
+		DialContext: makeMockDialer(t, srv, nil, nil),
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer client.Close()
+
+	sA, err := client.DialTCP(context.Background(), "a.example:443")
+	if err != nil {
+		t.Fatalf("sA: %v", err)
+	}
+	defer sA.Close()
+	sB, err := client.DialTCP(context.Background(), "b.example:443")
+	if err != nil {
+		t.Fatalf("sB: %v", err)
+	}
+	defer sB.Close()
+	if sA.mux == nil || sB.mux == nil || sA.mux.sess != sB.mux.sess {
+		t.Fatalf("expected both streams on the same mux session")
+	}
+
+	if err := sA.SetWriteDeadline(time.Now().Add(-time.Second)); err != nil {
+		t.Fatalf("sA.SetWriteDeadline: %v", err)
+	}
+	if _, err := sA.Write([]byte("expired")); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("expected ErrDeadlineExceeded on sA.Write, got %v", err)
+	}
+
+	msg := []byte("sibling-alive-after-deadline")
+	if _, err := sB.Write(msg); err != nil {
+		t.Fatalf("sB.Write: %v", err)
+	}
+	if err := sB.CloseWrite(); err != nil {
+		t.Fatalf("sB.CloseWrite: %v", err)
+	}
+	got, err := io.ReadAll(sB)
+	if err != nil {
+		t.Fatalf("sB ReadAll: %v", err)
+	}
+	if !bytes.Equal(got, msg) {
+		t.Fatalf("sB echo mismatch: got %q want %q", got, msg)
+	}
+}
+
 func TestRustInteropMuxPoolShaping(t *testing.T) {
 	bin, err := filepath.Abs("../../../target/debug/mirage")
 	if err != nil {
