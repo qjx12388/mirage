@@ -162,7 +162,7 @@ mirage://<base64url_psk>@<host>:<port>?camo=<tls|printable|none>&sni=<domain>&ud
   - `MuxData (0x07)`: `stream_id[4 BE] || data[0..=16380]`.
   - `MuxFin (0x08)`: `stream_id[4 BE]` (logical half-close with `30 s` idle drain).
   - `MuxReset (0x09)`: `stream_id[4 BE]` (immediate stream abort).
-  - `MuxWindowUpdate (0x0A)`: `stream_id[4 BE] || increment[4 BE]`. Each stream starts with a `512 KiB` per-stream receive window; receivers emit `MuxWindowUpdate` once `>= 128 KiB` has been consumed.
+  - `MuxWindowUpdate (0x0A)`: `stream_id[4 BE] || increment[4 BE]`. Each stream starts with a `4 MiB` per-stream receive window; receivers emit `MuxWindowUpdate` once `>= 1 MiB` has been consumed.
 - **Keepalive & Graceful Close**: Outer `FrameType::Chaff` serves as an authenticated keepalive (resetting idle timers on the server without extending client idle-with-zero-streams shutdown). Outer `FrameType::Close` performs graceful mux shutdown.
 - **Rotation & Fallback**: Clients maintain up to `mux.max_conns` (`0..=8`, `0` = disabled) rotating mux connections across random ports (when multi-port is active), retiring connections past `mux.max_lifetime_secs` (`30..=3600`, default `240`), closing idle connections past `mux.idle_timeout_secs` (`15..=600`, default `90`), and capping active streams per connection at `mux.max_streams` (`1..=128`, default `32`). If opening a mux connection fails, clients fall back automatically to pooled or direct TCP.
 

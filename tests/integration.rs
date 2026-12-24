@@ -1776,7 +1776,7 @@ async fn mux_multi_stream_window_update_ssrf_fin_drain_rotation_and_fallback() {
     let psk = generate_psk().unwrap();
     let psk_key = Arc::new(decode_psk(&psk).unwrap());
 
-    // 1. Multi-stream over 1 mux TCP connection + 1 MiB flow-control window update (> 2x 512 KiB).
+    // 1. Multi-stream over 1 mux TCP connection + >8 MiB flow-control window update (> 2x 4 MiB).
     let srv = start_server(
         ServerConfig {
             tcp_listen: "127.0.0.1:0".parse().unwrap(),
@@ -1849,7 +1849,7 @@ async fn mux_multi_stream_window_update_ssrf_fin_drain_rotation_and_fallback() {
     assert_eq!(client_1.mux_conn_count().await, 1);
     assert_eq!(echo_conns.load(Ordering::Relaxed), 8);
 
-    // 1 MiB transfer exercises MuxWindowUpdate refills across 512 KiB initial window.
+    // >8 MiB transfer exercises MuxWindowUpdate refills across 4 MiB initial window (1 MiB step).
     {
         let (mut app, proxy_end) = tokio::io::duplex(128 * 1024);
         let c = Arc::clone(&client_1);
@@ -1871,9 +1871,9 @@ async fn mux_multi_stream_window_update_ssrf_fin_drain_rotation_and_fallback() {
             app.read_to_end(&mut got).await.unwrap();
             got
         });
-        let got = tokio::time::timeout(Duration::from_secs(10), writer)
+        let got = tokio::time::timeout(Duration::from_secs(15), writer)
             .await
-            .expect("1 MiB mux transfer must not stall on flow control window")
+            .expect(">8 MiB mux transfer must not stall on flow control window")
             .unwrap();
         assert_eq!(got.len(), big.len());
         assert_eq!(got, big);

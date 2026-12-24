@@ -34,8 +34,8 @@ pub const FLAG_MUX: u8 = 0x04;
 
 pub const MUX_MAX_STREAMS_PER_CONN: usize = 128;
 pub const MUX_MAX_DATA_PAYLOAD: usize = MAX_FRAME_PAYLOAD - 4; // 16380
-pub const MUX_INITIAL_WINDOW: u32 = 512 * 1024;
-pub const MUX_WINDOW_UPDATE_THRESHOLD: u32 = 128 * 1024;
+pub const MUX_INITIAL_WINDOW: u32 = 4 * 1024 * 1024;
+pub const MUX_WINDOW_UPDATE_THRESHOLD: u32 = 1024 * 1024;
 pub const MUX_FIN_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub const CLIENT_HDR_PT_LEN: usize = 32;
@@ -1485,6 +1485,9 @@ impl MuxStream {
                         out[take_a..n].copy_from_slice(&b[..n - take_a]);
                     }
                     st.recv_buf.drain(..n);
+                    if st.recv_buf.is_empty() && st.recv_buf.capacity() > 64 * 1024 {
+                        st.recv_buf.shrink_to_fit();
+                    }
                     st.recv_consumed_since_update =
                         st.recv_consumed_since_update.saturating_add(n as u32);
                     let update = if !st.remote_fin
@@ -2725,7 +2728,7 @@ mod tests {
         let stop = CancellationToken::new();
         let reg = MuxRegistry::new(ctrl_tx, data_tx, stop);
 
-        // 1. Window update emitted when >= 128 KiB consumed.
+        // 1. Window update emitted when >= 1 MiB consumed.
         let inner = reg.try_insert_stream(1, MUX_MAX_STREAMS_PER_CONN).unwrap();
         let stream = MuxStream::new(inner);
         reg.on_mux_data(1, &vec![0x42u8; MUX_WINDOW_UPDATE_THRESHOLD as usize]);
@@ -2739,7 +2742,7 @@ mod tests {
             (1, MUX_WINDOW_UPDATE_THRESHOLD)
         );
 
-        // 2. Peer exceeding remaining receive window triggers MuxReset and removes stream.
+        // 2. Peer exceeding remaining 4 MiB receive window triggers MuxReset and removes stream.
         reg.on_mux_data(1, &vec![1u8; MUX_MAX_DATA_PAYLOAD]);
         // Exhaust remaining window using valid chunks.
         let mut rem = MUX_INITIAL_WINDOW as usize - MUX_MAX_DATA_PAYLOAD;
@@ -2748,7 +2751,7 @@ mod tests {
             reg.on_mux_data(1, &vec![2u8; chunk]);
             rem -= chunk;
         }
-        reg.on_mux_data(1, &[9u8]); // 1 byte over 512 KiB window
+        reg.on_mux_data(1, &[9u8]); // 1 byte over 4 MiB window
         let (ft_rst, payload_rst) = ctrl_rx.try_recv().expect("expected MuxReset on overflow");
         assert_eq!(ft_rst, FrameType::MuxReset);
         assert_eq!(decode_mux_stream_id(&payload_rst).unwrap(), 1);
