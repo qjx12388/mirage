@@ -22,20 +22,26 @@ const (
 )
 
 type ClientConfig struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Address       string                 `protobuf:"bytes,1,opt,name=address,proto3" json:"address,omitempty"`
-	Port          uint32                 `protobuf:"varint,2,opt,name=port,proto3" json:"port,omitempty"`
-	UdpPort       uint32                 `protobuf:"varint,3,opt,name=udp_port,json=udpPort,proto3" json:"udp_port,omitempty"`
-	Psk           string                 `protobuf:"bytes,4,opt,name=psk,proto3" json:"psk,omitempty"`
-	Camouflage    string                 `protobuf:"bytes,5,opt,name=camouflage,proto3" json:"camouflage,omitempty"`
-	Sni           string                 `protobuf:"bytes,6,opt,name=sni,proto3" json:"sni,omitempty"`
-	UdpMode       string                 `protobuf:"bytes,7,opt,name=udp_mode,json=udpMode,proto3" json:"udp_mode,omitempty"`
-	Cipher        string                 `protobuf:"bytes,8,opt,name=cipher,proto3" json:"cipher,omitempty"`
-	Ports         string                 `protobuf:"bytes,9,opt,name=ports,proto3" json:"ports,omitempty"`
-	HopInterval   uint32                 `protobuf:"varint,10,opt,name=hop_interval,json=hopInterval,proto3" json:"hop_interval,omitempty"`
-	MultiPort     *bool                  `protobuf:"varint,11,opt,name=multi_port,json=multiPort,proto3,oneof" json:"multi_port,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	Address        string                 `protobuf:"bytes,1,opt,name=address,proto3" json:"address,omitempty"`
+	Port           uint32                 `protobuf:"varint,2,opt,name=port,proto3" json:"port,omitempty"`
+	UdpPort        uint32                 `protobuf:"varint,3,opt,name=udp_port,json=udpPort,proto3" json:"udp_port,omitempty"`
+	Psk            string                 `protobuf:"bytes,4,opt,name=psk,proto3" json:"psk,omitempty"`
+	Camouflage     string                 `protobuf:"bytes,5,opt,name=camouflage,proto3" json:"camouflage,omitempty"`
+	Sni            string                 `protobuf:"bytes,6,opt,name=sni,proto3" json:"sni,omitempty"`
+	UdpMode        string                 `protobuf:"bytes,7,opt,name=udp_mode,json=udpMode,proto3" json:"udp_mode,omitempty"`
+	Cipher         string                 `protobuf:"bytes,8,opt,name=cipher,proto3" json:"cipher,omitempty"`
+	Ports          string                 `protobuf:"bytes,9,opt,name=ports,proto3" json:"ports,omitempty"`
+	HopInterval    uint32                 `protobuf:"varint,10,opt,name=hop_interval,json=hopInterval,proto3" json:"hop_interval,omitempty"`
+	MultiPort      *bool                  `protobuf:"varint,11,opt,name=multi_port,json=multiPort,proto3,oneof" json:"multi_port,omitempty"`
+	Shaping        string                 `protobuf:"bytes,12,opt,name=shaping,proto3" json:"shaping,omitempty"`
+	PoolMinIdle    uint32                 `protobuf:"varint,13,opt,name=pool_min_idle,json=poolMinIdle,proto3" json:"pool_min_idle,omitempty"`
+	PoolIdleTtl    uint32                 `protobuf:"varint,14,opt,name=pool_idle_ttl,json=poolIdleTtl,proto3" json:"pool_idle_ttl,omitempty"`
+	MuxConns       uint32                 `protobuf:"varint,15,opt,name=mux_conns,json=muxConns,proto3" json:"mux_conns,omitempty"`
+	MuxMaxStreams  uint32                 `protobuf:"varint,16,opt,name=mux_max_streams,json=muxMaxStreams,proto3" json:"mux_max_streams,omitempty"`
+	MuxMaxLifetime uint32                 `protobuf:"varint,17,opt,name=mux_max_lifetime,json=muxMaxLifetime,proto3" json:"mux_max_lifetime,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *ClientConfig) Reset() {
@@ -145,11 +151,53 @@ func (x *ClientConfig) GetMultiPort() bool {
 	return false
 }
 
+func (x *ClientConfig) GetShaping() string {
+	if x != nil {
+		return x.Shaping
+	}
+	return ""
+}
+
+func (x *ClientConfig) GetPoolMinIdle() uint32 {
+	if x != nil {
+		return x.PoolMinIdle
+	}
+	return 0
+}
+
+func (x *ClientConfig) GetPoolIdleTtl() uint32 {
+	if x != nil {
+		return x.PoolIdleTtl
+	}
+	return 0
+}
+
+func (x *ClientConfig) GetMuxConns() uint32 {
+	if x != nil {
+		return x.MuxConns
+	}
+	return 0
+}
+
+func (x *ClientConfig) GetMuxMaxStreams() uint32 {
+	if x != nil {
+		return x.MuxMaxStreams
+	}
+	return 0
+}
+
+func (x *ClientConfig) GetMuxMaxLifetime() uint32 {
+	if x != nil {
+		return x.MuxMaxLifetime
+	}
+	return 0
+}
+
 var File_proxy_mirage_config_proto protoreflect.FileDescriptor
 
 const file_proxy_mirage_config_proto_rawDesc = "" +
 	"\n" +
-	"\x19proxy/mirage/config.proto\x12\x11xray.proxy.mirage\"\xba\x02\n" +
+	"\x19proxy/mirage/config.proto\x12\x11xray.proxy.mirage\"\x8b\x04\n" +
 	"\fClientConfig\x12\x18\n" +
 	"\aaddress\x18\x01 \x01(\tR\aaddress\x12\x12\n" +
 	"\x04port\x18\x02 \x01(\rR\x04port\x12\x19\n" +
@@ -165,7 +213,13 @@ const file_proxy_mirage_config_proto_rawDesc = "" +
 	"\fhop_interval\x18\n" +
 	" \x01(\rR\vhopInterval\x12\"\n" +
 	"\n" +
-	"multi_port\x18\v \x01(\bH\x00R\tmultiPort\x88\x01\x01B\r\n" +
+	"multi_port\x18\v \x01(\bH\x00R\tmultiPort\x88\x01\x01\x12\x18\n" +
+	"\ashaping\x18\f \x01(\tR\ashaping\x12\"\n" +
+	"\rpool_min_idle\x18\r \x01(\rR\vpoolMinIdle\x12\"\n" +
+	"\rpool_idle_ttl\x18\x0e \x01(\rR\vpoolIdleTtl\x12\x1b\n" +
+	"\tmux_conns\x18\x0f \x01(\rR\bmuxConns\x12&\n" +
+	"\x0fmux_max_streams\x18\x10 \x01(\rR\rmuxMaxStreams\x12(\n" +
+	"\x10mux_max_lifetime\x18\x11 \x01(\rR\x0emuxMaxLifetimeB\r\n" +
 	"\v_multi_portBU\n" +
 	"\x15com.xray.proxy.mirageP\x01Z&github.com/xtls/xray-core/proxy/mirage\xaa\x02\x11Xray.Proxy.Mirageb\x06proto3"
 

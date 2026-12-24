@@ -39,16 +39,22 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		return nil, err
 	}
 	client, err := miragesb.NewOutbound(tag, miragesb.Options{
-		Server:     options.Server,
-		ServerPort:  options.ServerPort,
-		UDPPort:     options.UDPPort,
-		MultiPort:   options.MultiPort,
-		Ports:       options.Ports,
-		HopInterval: options.HopInterval,
-		PSK:         options.PSK,
-		Camouflage: options.Camouflage,
-		TLSSNI:     options.TLSSNI,
-		UDPMode:    options.UDPMode,
+		Server:         options.Server,
+		ServerPort:     options.ServerPort,
+		UDPPort:        options.UDPPort,
+		MultiPort:      options.MultiPort,
+		Ports:          options.Ports,
+		HopInterval:    options.HopInterval,
+		PSK:            options.PSK,
+		Camouflage:     options.Camouflage,
+		TLSSNI:         options.TLSSNI,
+		UDPMode:        options.UDPMode,
+		Shaping:        options.Shaping,
+		PoolMinIdle:    options.PoolMinIdle,
+		PoolIdleTTL:    options.PoolIdleTTL,
+		MuxConns:       options.MuxConns,
+		MuxMaxStreams:  options.MuxMaxStreams,
+		MuxMaxLifetime: options.MuxMaxLifetime,
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			dest := M.ParseSocksaddr(addr)
 			if !dest.IsValid() {

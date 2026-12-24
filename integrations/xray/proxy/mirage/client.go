@@ -55,18 +55,24 @@ func NewClient(ctx context.Context, config *ClientConfig) (*Client, error) {
 		udpPort = uint16(config.Port)
 	}
 	adapter, err := miragexray.NewAdapter(miragexray.Settings{
-		Address:     config.Address,
-		Port:        uint16(config.Port),
-		UDPPort:     udpPort,
-		MultiPort:   config.MultiPort,
-		Ports:       config.Ports,
-		HopInterval: int(config.HopInterval),
-		PSK:         config.Psk,
-		Camouflage:  config.Camouflage,
-		SNI:         config.Sni,
-		UDPMode:     config.UdpMode,
-		Cipher:      config.Cipher,
-		DialContext: c.dialSystem,
+		Address:        config.Address,
+		Port:           uint16(config.Port),
+		UDPPort:        udpPort,
+		MultiPort:      config.MultiPort,
+		Ports:          config.Ports,
+		HopInterval:    int(config.HopInterval),
+		PSK:            config.Psk,
+		Camouflage:     config.Camouflage,
+		SNI:            config.Sni,
+		UDPMode:        config.UdpMode,
+		Cipher:         config.Cipher,
+		Shaping:        config.Shaping,
+		PoolMinIdle:    int(config.PoolMinIdle),
+		PoolIdleTTL:    int(config.PoolIdleTtl),
+		MuxConns:       int(config.MuxConns),
+		MuxMaxStreams:  int(config.MuxMaxStreams),
+		MuxMaxLifetime: int(config.MuxMaxLifetime),
+		DialContext:    c.dialSystem,
 	})
 	if err != nil {
 		return nil, errors.New("mirage: failed to initialize adapter").Base(err)
