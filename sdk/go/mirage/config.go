@@ -53,27 +53,78 @@ type ShapingConfig struct {
 	UDPPadMax      int
 }
 
-func DefaultShapingConfig() ShapingConfig {
-	return ShapingConfig{
-		EarlyFramesMin: 4,
-		EarlyFramesMax: 10,
-		EarlyChunkMin:  128,
-		EarlyChunkMax:  1400,
-		BulkChunkMin:   4096,
-		BulkChunkMax:   16384,
-		EarlyPadMin:    48,
-		EarlyPadMax:    512,
-		BulkPadMax:     48,
-		JitterMaxMS:    12,
-		ChaffProb:      0.15,
-		UDPMaxWireSize: 1280,
-		UDPPadMax:      96,
+// ShapingConfigForProfile returns the ShapingConfig preset for profile.
+// An empty profile selects "balanced".
+func ShapingConfigForProfile(profile string) (ShapingConfig, error) {
+	switch strings.ToLower(strings.TrimSpace(profile)) {
+	case "", "balanced":
+		return ShapingConfig{
+			EarlyFramesMin: 4,
+			EarlyFramesMax: 10,
+			EarlyChunkMin:  128,
+			EarlyChunkMax:  1400,
+			BulkChunkMin:   4096,
+			BulkChunkMax:   16384,
+			EarlyPadMin:    48,
+			EarlyPadMax:    512,
+			BulkPadMax:     48,
+			JitterMaxMS:    12,
+			ChaffProb:      0.15,
+			UDPMaxWireSize: 1280,
+			UDPPadMax:      96,
+		}, nil
+	case "fast":
+		return ShapingConfig{
+			EarlyFramesMin: 2,
+			EarlyFramesMax: 4,
+			EarlyChunkMin:  256,
+			EarlyChunkMax:  1400,
+			BulkChunkMin:   8192,
+			BulkChunkMax:   16384,
+			EarlyPadMin:    16,
+			EarlyPadMax:    160,
+			BulkPadMax:     16,
+			JitterMaxMS:    0,
+			ChaffProb:      0.0,
+			UDPMaxWireSize: 1280,
+			UDPPadMax:      32,
+		}, nil
+	case "stealth":
+		return ShapingConfig{
+			EarlyFramesMin: 6,
+			EarlyFramesMax: 14,
+			EarlyChunkMin:  128,
+			EarlyChunkMax:  1200,
+			BulkChunkMin:   4096,
+			BulkChunkMax:   16384,
+			EarlyPadMin:    64,
+			EarlyPadMax:    512,
+			BulkPadMax:     96,
+			JitterMaxMS:    20,
+			ChaffProb:      0.25,
+			UDPMaxWireSize: 1280,
+			UDPPadMax:      128,
+		}, nil
+	default:
+		return ShapingConfig{}, fmt.Errorf("mirage: unknown shaping profile %q (expected balanced, fast, or stealth)", profile)
 	}
+}
+
+func DefaultShapingConfig() ShapingConfig {
+	cfg, _ := ShapingConfigForProfile("balanced")
+	return cfg
 }
 
 type PoolConfig struct {
 	MinIdle int
 	IdleTTL time.Duration
+}
+
+type MuxConfig struct {
+	MaxConns    int
+	MaxStreams  int
+	MaxLifetime time.Duration
+	IdleTimeout time.Duration
 }
 
 type PortRange struct {
@@ -158,8 +209,10 @@ type Config struct {
 	UDPMode          UDPMode
 	Cipher           CipherPreference
 	MaxClockSkewSecs uint64
+	ShapingProfile   string
 	Shaping          ShapingConfig
 	Pool             PoolConfig
+	Mux              MuxConfig
 	Tag              string
 	// Optional custom transport dialer for TCP ("tcp") and native UDP ("udp").
 	// When set, DialUDP and native UDP rotation call DialContext directly
@@ -413,6 +466,11 @@ func (c *Config) Validate() error {
 	if c.MaxClockSkewSecs > 600 {
 		return errors.New("mirage: max_clock_skew_secs must be in [1, 600]")
 	}
+	if strings.TrimSpace(c.ShapingProfile) != "" {
+		if _, err := ShapingConfigForProfile(c.ShapingProfile); err != nil {
+			return err
+		}
+	}
 	if c.Shaping != (ShapingConfig{}) {
 		if err := c.Shaping.Validate(); err != nil {
 			return err
@@ -423,6 +481,18 @@ func (c *Config) Validate() error {
 	}
 	if c.Pool.IdleTTL < 0 || (c.Pool.IdleTTL > 0 && (c.Pool.IdleTTL < 5*time.Second || c.Pool.IdleTTL > 5*time.Minute)) {
 		return errors.New("mirage: pool.idle_ttl must be in [5s, 5m]")
+	}
+	if c.Mux.MaxConns < 0 || c.Mux.MaxConns > 8 {
+		return errors.New("mirage: mux.max_conns must be in [0, 8]")
+	}
+	if c.Mux.MaxStreams < 0 || c.Mux.MaxStreams > 128 {
+		return errors.New("mirage: mux.max_streams must be in [1, 128]")
+	}
+	if c.Mux.MaxLifetime < 0 || (c.Mux.MaxLifetime > 0 && (c.Mux.MaxLifetime < 30*time.Second || c.Mux.MaxLifetime > 3600*time.Second)) {
+		return errors.New("mirage: mux.max_lifetime must be in [30s, 3600s]")
+	}
+	if c.Mux.IdleTimeout < 0 || (c.Mux.IdleTimeout > 0 && (c.Mux.IdleTimeout < 15*time.Second || c.Mux.IdleTimeout > 600*time.Second)) {
+		return errors.New("mirage: mux.idle_timeout must be in [15s, 600s]")
 	}
 	return nil
 }

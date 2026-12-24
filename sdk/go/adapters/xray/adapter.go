@@ -14,18 +14,24 @@ const Protocol = "mirage"
 
 // Settings mirrors the outbound settings JSON emitted by `mirage export --format xray`.
 type Settings struct {
-	Address     string                                                            `json:"address"`
-	Port        uint16                                                            `json:"port"`
-	UDPPort     uint16                                                            `json:"udpPort,omitempty"`
-	MultiPort   *bool                                                             `json:"multiPort,omitempty"`
-	Ports       string                                                            `json:"ports,omitempty"`
-	HopInterval int                                                               `json:"hopInterval,omitempty"`
-	PSK         string                                                            `json:"psk"`
-	Camouflage  string                                                            `json:"camouflage,omitempty"`
-	SNI         string                                                            `json:"sni,omitempty"`
-	UDPMode     string                                                            `json:"udpMode,omitempty"`
-	Cipher      string                                                            `json:"cipher,omitempty"`
-	DialContext func(ctx context.Context, network, addr string) (net.Conn, error) `json:"-"`
+	Address        string                                                            `json:"address"`
+	Port           uint16                                                            `json:"port"`
+	UDPPort        uint16                                                            `json:"udpPort,omitempty"`
+	MultiPort      *bool                                                             `json:"multiPort,omitempty"`
+	Ports          string                                                            `json:"ports,omitempty"`
+	HopInterval    int                                                               `json:"hopInterval,omitempty"`
+	PSK            string                                                            `json:"psk"`
+	Camouflage     string                                                            `json:"camouflage,omitempty"`
+	SNI            string                                                            `json:"sni,omitempty"`
+	UDPMode        string                                                            `json:"udpMode,omitempty"`
+	Cipher         string                                                            `json:"cipher,omitempty"`
+	Shaping        string                                                            `json:"shaping,omitempty"`
+	PoolMinIdle    int                                                               `json:"poolMinIdle,omitempty"`
+	PoolIdleTTL    int                                                               `json:"poolIdleTtl,omitempty"`
+	MuxConns       int                                                               `json:"muxConns,omitempty"`
+	MuxMaxStreams  int                                                               `json:"muxMaxStreams,omitempty"`
+	MuxMaxLifetime int                                                               `json:"muxMaxLifetime,omitempty"`
+	DialContext    func(ctx context.Context, network, addr string) (net.Conn, error) `json:"-"`
 }
 
 // Adapter is a native Mirage v2 outbound adapter for Xray-core, with zero extra dependencies.
@@ -61,19 +67,28 @@ func NewAdapter(s Settings) (*Adapter, error) {
 		cipher = mirage.CipherPreference(strings.ToLower(strings.TrimSpace(s.Cipher)))
 	}
 	cfg := mirage.Config{
-		ServerHost:  s.Address,
-		TCPPort:     s.Port,
-		UDPPort:     udpPort,
-		MultiPort:   s.MultiPort,
-		Ports:       s.Ports,
-		HopInterval: time.Duration(s.HopInterval) * time.Second,
-		PSK:         psk,
-		PSKBase64:   s.PSK,
-		Camouflage:  camo,
-		TLSSNI:      sni,
-		UDPMode:     udpMode,
-		Cipher:      cipher,
-		Shaping:     mirage.DefaultShapingConfig(),
+		ServerHost:     s.Address,
+		TCPPort:        s.Port,
+		UDPPort:        udpPort,
+		MultiPort:      s.MultiPort,
+		Ports:          s.Ports,
+		HopInterval:    time.Duration(s.HopInterval) * time.Second,
+		PSK:            psk,
+		PSKBase64:      s.PSK,
+		Camouflage:     camo,
+		TLSSNI:         sni,
+		UDPMode:        udpMode,
+		Cipher:         cipher,
+		ShapingProfile: s.Shaping,
+		Pool: mirage.PoolConfig{
+			MinIdle: s.PoolMinIdle,
+			IdleTTL: time.Duration(s.PoolIdleTTL) * time.Second,
+		},
+		Mux: mirage.MuxConfig{
+			MaxConns:    s.MuxConns,
+			MaxStreams:  s.MuxMaxStreams,
+			MaxLifetime: time.Duration(s.MuxMaxLifetime) * time.Second,
+		},
 		DialContext: s.DialContext,
 	}
 	c, err := mirage.NewClient(&cfg)

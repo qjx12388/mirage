@@ -18,6 +18,7 @@ const (
 	flagTCPStream      = 0x01
 	flagUDPOverTCP     = 0x02
 	flagPooledTCP      = 0x03
+	flagMux            = 0x04
 	clientHdrPTLen     = 32
 	clientFixedInner   = salt16Len + clientHdrPTLen + aeadTagLen
 	serverHdrPTLen     = 40
@@ -41,11 +42,16 @@ const (
 )
 
 const (
-	frameData       byte = 0x01
-	frameUDPOverTCP byte = 0x02
-	frameChaff      byte = 0x03
-	frameClose      byte = 0x04
-	frameConnect    byte = 0x05
+	frameData            byte = 0x01
+	frameUDPOverTCP      byte = 0x02
+	frameChaff           byte = 0x03
+	frameClose           byte = 0x04
+	frameConnect         byte = 0x05
+	frameMuxOpen         byte = 0x06
+	frameMuxData         byte = 0x07
+	frameMuxFin          byte = 0x08
+	frameMuxReset        byte = 0x09
+	frameMuxWindowUpdate byte = 0x0A
 )
 
 type TargetAddr struct {
@@ -303,8 +309,10 @@ func readServerInit(r io.Reader, state handshakeState, psk [32]byte, mode Camouf
 	return deriveSessionKeys(psk, shared, state.clientEphPub, serverEphPub, state.clientSalt, serverSalt, protocolVersion, chosen), chosen, nil
 }
 
-// Conn is an encrypted Mirage v2 stream implementing net.Conn and CloseWrite.
+// Conn is an encrypted Mirage v2/v2.1 stream implementing net.Conn and CloseWrite.
 type Conn struct {
+	pooled      *pooledConn
+	mux         *muxStream
 	raw         net.Conn
 	mode        CamouflageMode
 	cipherSuite byte
@@ -512,6 +520,12 @@ func (c *Conn) writeFrame(ftype byte, payload []byte) error {
 }
 
 func (c *Conn) Write(p []byte) (int, error) {
+	if c.mux != nil {
+		return c.mux.Write(p)
+	}
+	if c.pooled != nil {
+		return c.pooled.Write(p)
+	}
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 	if c.wClosed {
@@ -696,7 +710,8 @@ func (c *Conn) readFrameLocked() (byte, []byte, bool, error) {
 			continue
 		case frameClose:
 			return 0, nil, true, nil
-		case frameData, frameUDPOverTCP, frameConnect:
+		case frameData, frameUDPOverTCP, frameConnect,
+			frameMuxOpen, frameMuxData, frameMuxFin, frameMuxReset, frameMuxWindowUpdate:
 			return ftype, payload, false, nil
 		default:
 			return 0, nil, false, fmt.Errorf("mirage: unknown frame type 0x%02x", ftype)
@@ -705,6 +720,12 @@ func (c *Conn) readFrameLocked() (byte, []byte, bool, error) {
 }
 
 func (c *Conn) Read(p []byte) (int, error) {
+	if c.mux != nil {
+		return c.mux.Read(p)
+	}
+	if c.pooled != nil {
+		return c.pooled.Read(p)
+	}
 	c.readMu.Lock()
 	defer c.readMu.Unlock()
 	if len(c.readBuf) > 0 {
@@ -739,6 +760,12 @@ func (c *Conn) Read(p []byte) (int, error) {
 }
 
 func (c *Conn) CloseWrite() error {
+	if c.mux != nil {
+		return c.mux.CloseWrite()
+	}
+	if c.pooled != nil {
+		return c.pooled.CloseWrite()
+	}
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 	if c.wClosed {
@@ -757,12 +784,65 @@ func (c *Conn) CloseWrite() error {
 	return c.flushPendingLocked()
 }
 
-func (c *Conn) Close() error                       { return c.raw.Close() }
-func (c *Conn) LocalAddr() net.Addr                { return c.raw.LocalAddr() }
-func (c *Conn) RemoteAddr() net.Addr               { return c.raw.RemoteAddr() }
-func (c *Conn) SetDeadline(t time.Time) error      { return c.raw.SetDeadline(t) }
-func (c *Conn) SetReadDeadline(t time.Time) error  { return c.raw.SetReadDeadline(t) }
-func (c *Conn) SetWriteDeadline(t time.Time) error { return c.raw.SetWriteDeadline(t) }
+func (c *Conn) Close() error {
+	if c.mux != nil {
+		return c.mux.Close()
+	}
+	if c.pooled != nil {
+		return c.pooled.Close()
+	}
+	return c.raw.Close()
+}
+
+func (c *Conn) LocalAddr() net.Addr {
+	if c.mux != nil {
+		return c.mux.LocalAddr()
+	}
+	if c.pooled != nil {
+		return c.pooled.LocalAddr()
+	}
+	return c.raw.LocalAddr()
+}
+
+func (c *Conn) RemoteAddr() net.Addr {
+	if c.mux != nil {
+		return c.mux.RemoteAddr()
+	}
+	if c.pooled != nil {
+		return c.pooled.RemoteAddr()
+	}
+	return c.raw.RemoteAddr()
+}
+
+func (c *Conn) SetDeadline(t time.Time) error {
+	if c.mux != nil {
+		return c.mux.SetDeadline(t)
+	}
+	if c.pooled != nil {
+		return c.pooled.SetDeadline(t)
+	}
+	return c.raw.SetDeadline(t)
+}
+
+func (c *Conn) SetReadDeadline(t time.Time) error {
+	if c.mux != nil {
+		return c.mux.SetReadDeadline(t)
+	}
+	if c.pooled != nil {
+		return c.pooled.SetReadDeadline(t)
+	}
+	return c.raw.SetReadDeadline(t)
+}
+
+func (c *Conn) SetWriteDeadline(t time.Time) error {
+	if c.mux != nil {
+		return c.mux.SetWriteDeadline(t)
+	}
+	if c.pooled != nil {
+		return c.pooled.SetWriteDeadline(t)
+	}
+	return c.raw.SetWriteDeadline(t)
+}
 
 type udpOverTCPPacket struct {
 	sessionID uint64

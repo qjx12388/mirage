@@ -13,19 +13,25 @@ const Type = "mirage"
 
 // Option mirrors the YAML proxy block emitted by `mirage export --format mihomo`.
 type Option struct {
-	Name        string                                                            `proxy:"name"`
-	Server      string                                                            `proxy:"server"`
-	Port        uint16                                                            `proxy:"port"`
-	UDPPort     uint16                                                            `proxy:"udp-port,omitempty"`
-	MultiPort   *bool                                                             `proxy:"multi-port,omitempty" json:"multi-port,omitempty"`
-	Ports       string                                                            `proxy:"ports,omitempty" json:"ports,omitempty"`
-	HopInterval int                                                               `proxy:"hop-interval,omitempty" json:"hop-interval,omitempty"`
-	PSK         string                                                            `proxy:"psk"`
-	Camouflage  string                                                            `proxy:"camouflage,omitempty"`
-	SNI         string                                                            `proxy:"sni,omitempty"`
-	UDPMode     string                                                            `proxy:"udp-mode,omitempty"`
-	UDP         bool                                                              `proxy:"udp,omitempty"`
-	DialContext func(ctx context.Context, network, addr string) (net.Conn, error) `proxy:"-" json:"-"`
+	Name           string                                                            `proxy:"name"`
+	Server         string                                                            `proxy:"server"`
+	Port           uint16                                                            `proxy:"port"`
+	UDPPort        uint16                                                            `proxy:"udp-port,omitempty"`
+	MultiPort      *bool                                                             `proxy:"multi-port,omitempty" json:"multi-port,omitempty"`
+	Ports          string                                                            `proxy:"ports,omitempty" json:"ports,omitempty"`
+	HopInterval    int                                                               `proxy:"hop-interval,omitempty" json:"hop-interval,omitempty"`
+	PSK            string                                                            `proxy:"psk"`
+	Camouflage     string                                                            `proxy:"camouflage,omitempty"`
+	SNI            string                                                            `proxy:"sni,omitempty"`
+	UDPMode        string                                                            `proxy:"udp-mode,omitempty"`
+	UDP            bool                                                              `proxy:"udp,omitempty"`
+	Shaping        string                                                            `proxy:"shaping,omitempty"`
+	PoolMinIdle    int                                                               `proxy:"pool-min-idle,omitempty"`
+	PoolIdleTTL    int                                                               `proxy:"pool-idle-ttl,omitempty"`
+	MuxConns       int                                                               `proxy:"mux-conns,omitempty"`
+	MuxMaxStreams  int                                                               `proxy:"mux-max-streams,omitempty"`
+	MuxMaxLifetime int                                                               `proxy:"mux-max-lifetime,omitempty"`
+	DialContext    func(ctx context.Context, network, addr string) (net.Conn, error) `proxy:"-" json:"-"`
 }
 
 // Adapter is a native Mirage v2 proxy adapter for Mihomo (Clash.Meta), with zero SOCKS5.
@@ -58,18 +64,27 @@ func NewAdapter(opt Option) (*Adapter, error) {
 		udpMode = mirage.UDPMode(strings.ToLower(strings.TrimSpace(opt.UDPMode)))
 	}
 	cfg := &mirage.Config{
-		ServerHost:  opt.Server,
-		TCPPort:     opt.Port,
-		UDPPort:     udpPort,
-		MultiPort:   opt.MultiPort,
-		Ports:       opt.Ports,
-		HopInterval: time.Duration(opt.HopInterval) * time.Second,
-		PSK:         psk,
-		PSKBase64:   opt.PSK,
-		Camouflage:  camo,
-		TLSSNI:      sni,
-		UDPMode:     udpMode,
-		Shaping:     mirage.DefaultShapingConfig(),
+		ServerHost:     opt.Server,
+		TCPPort:        opt.Port,
+		UDPPort:        udpPort,
+		MultiPort:      opt.MultiPort,
+		Ports:          opt.Ports,
+		HopInterval:    time.Duration(opt.HopInterval) * time.Second,
+		PSK:            psk,
+		PSKBase64:      opt.PSK,
+		Camouflage:     camo,
+		TLSSNI:         sni,
+		UDPMode:        udpMode,
+		ShapingProfile: opt.Shaping,
+		Pool: mirage.PoolConfig{
+			MinIdle: opt.PoolMinIdle,
+			IdleTTL: time.Duration(opt.PoolIdleTTL) * time.Second,
+		},
+		Mux: mirage.MuxConfig{
+			MaxConns:    opt.MuxConns,
+			MaxStreams:  opt.MuxMaxStreams,
+			MaxLifetime: time.Duration(opt.MuxMaxLifetime) * time.Second,
+		},
 		DialContext: opt.DialContext,
 	}
 	c, err := mirage.NewClient(cfg)

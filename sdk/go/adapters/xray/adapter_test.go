@@ -148,7 +148,7 @@ func TestNewAdapterFromExportedSettings(t *testing.T) {
 	var raw [32]byte
 	raw[0] = 5
 	psk := base64.RawURLEncoding.EncodeToString(raw[:])
-	payload := `{"outbounds":[{"tag":"mirage-out","protocol":"mirage","settings":{"address":"203.0.113.10","port":443,"udpPort":8443,"psk":"` + psk + `","camouflage":"tls","sni":"www.example.com","udpMode":"auto","cipher":"chacha20poly1305"}}]}`
+	payload := `{"outbounds":[{"tag":"mirage-out","protocol":"mirage","settings":{"address":"203.0.113.10","port":443,"udpPort":8443,"psk":"` + psk + `","camouflage":"tls","sni":"www.example.com","udpMode":"auto","cipher":"chacha20poly1305","shaping":"fast","poolMinIdle":4,"poolIdleTtl":25,"muxConns":4,"muxMaxStreams":32,"muxMaxLifetime":240}}]}`
 	var doc exportedConfig
 	if err := json.Unmarshal([]byte(payload), &doc); err != nil {
 		t.Fatalf("unmarshal exported xray config: %v", err)
@@ -157,6 +157,9 @@ func TestNewAdapterFromExportedSettings(t *testing.T) {
 		t.Fatalf("unexpected outbounds: %+v", doc.Outbounds)
 	}
 	settings := doc.Outbounds[0].Settings
+	if settings.Shaping != "fast" || settings.PoolMinIdle != 4 || settings.PoolIdleTTL != 25 || settings.MuxConns != 4 || settings.MuxMaxStreams != 32 || settings.MuxMaxLifetime != 240 {
+		t.Fatalf("unexpected decoded settings: %+v", settings)
+	}
 	settings.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
 		return nil, context.Canceled
 	}
@@ -181,6 +184,15 @@ func TestNewAdapterFromExportedSettings(t *testing.T) {
 	}
 	if _, err := NewAdapter(Settings{Address: "203.0.113.10", Port: 443, PSK: "bad"}); err == nil {
 		t.Fatalf("expected error for invalid PSK")
+	}
+	if _, err := NewAdapter(Settings{Address: "203.0.113.10", Port: 443, PSK: psk, Shaping: "bogus"}); err == nil {
+		t.Fatalf("expected error for invalid shaping profile")
+	}
+	if _, err := NewAdapter(Settings{Address: "203.0.113.10", Port: 443, PSK: psk, PoolIdleTTL: 2}); err == nil {
+		t.Fatalf("expected error for invalid poolIdleTtl")
+	}
+	if _, err := NewAdapter(Settings{Address: "203.0.113.10", Port: 443, PSK: psk, MuxMaxLifetime: 10}); err == nil {
+		t.Fatalf("expected error for invalid muxMaxLifetime")
 	}
 }
 
