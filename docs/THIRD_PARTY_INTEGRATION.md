@@ -27,8 +27,28 @@ mirage import "mirage://<PSK>@203.0.113.10:30443?camo=tls&sni=www.example.com&ud
 The pure-Go client SDK (`go 1.24`, zero core dependencies in [sdk/go/go.mod](../sdk/go/go.mod)) implements the exact Mirage v2 wire protocol (auto-negotiated `AES-256-GCM` / `ChaCha20Poly1305`, C2SP `XAES-256-GCM` native UDP, `X25519`, `BLAKE3`, TLS 1.3 single-AEAD / Printable / None camouflage, stochastic morphing, auto-rekeying, and native UDP / UDP-over-TCP auto failover).
 
 - **Custom `DialContext` hook:** `mirage.Config.DialContext func(ctx context.Context, network, addr string) (net.Conn, error)` intercepts TCP (`openStream`), native UDP (`DialUDP`), and UDP port rotation (`rotateNative` / `hopNative`). When non-nil, `DialUDP` and rotation call `DialContext` directly without `net.ResolveUDPAddr`, preserving host-core socket controls (Android `VpnService.protect`, OpenWrt `fwmark`, `dialer-proxy`/`detour`, and Fake-IP/core DNS).
-- **Port range rotation:** Optional `multi-port` (`multi_port` / `multiPort` boolean toggle), `ports` (e.g. `"30000-35000"`, comma-separated single ports or `start-end` ranges), and `hop-interval` (`hop_interval` / `hopInterval`, `5..=3600` seconds, default `30`) randomly rotate destination ports for every new TCP connection (including pool refills) and periodically hop native UDP sockets with a 3-second drain on the previous socket. Set `multi-port: false` to stay on the fixed `port`/`udp-port` while keeping `ports` in the file, `true` to require `ports`, or omit to auto-enable when `ports` is non-empty. Pair with server-side `iptables -t nat -A PREROUTING -i <nic> -p {tcp,udp} --dport 30000:35000 -j REDIRECT --to-ports 30443` and matching firewall rules; no wire-protocol or server changes are needed.
-- **Lifecycle cleanup:** `mirage.Client.Close()` and `Close() error` on all three adapters stop background pool refills and close idle pooled sessions.
+- **Port range rotation:** Optional `multi-port` (`multi_port` / `multiPort` boolean toggle), `ports` (e.g. `"30000-35000"`, comma-separated single ports or `start-end` ranges), and `hop-interval` (`hop_interval` / `hopInterval`, `5..=3600` seconds, default `30`) randomly rotate destination ports for every new TCP connection (including pool refills and mux flows) and periodically hop native UDP sockets with a 3-second drain on the previous socket. Set `multi-port: false` to stay on the fixed `port`/`udp-port` while keeping `ports` in the file, `true` to require `ports`, or omit to auto-enable when `ports` is non-empty. Pair with server-side `iptables -t nat -A PREROUTING -i <nic> -p {tcp,udp} --dport 30000:35000 -j REDIRECT --to-ports 30443` and matching firewall rules; no wire-protocol or server changes are needed.
+- **Traffic shaping presets:** Optional `shaping` (Rust TOML: `shaping_profile` on both client and server; defaults to `"balanced"` when omitted):
+  - `"balanced"` (default): `early_frames: 4..10`, `early_chunk: 128..1400`, `bulk_chunk: 4096..16384`, `early_pad: 48..512`, `bulk_pad_max: 48`, `jitter_max_ms: 12`, `chaff_prob: 0.15`, `udp_max_wire_size: 1280`, `udp_pad_max: 96`.
+  - `"fast"`: `early_frames: 2..4`, `early_chunk: 256..1400`, `bulk_chunk: 8192..16384`, `early_pad: 16..160`, `bulk_pad_max: 16`, `jitter_max_ms: 0`, `chaff_prob: 0.0`, `udp_max_wire_size: 1280`, `udp_pad_max: 32`.
+  - `"stealth"`: `early_frames: 6..14`, `early_chunk: 128..1200`, `bulk_chunk: 4096..16384`, `early_pad: 64..512`, `bulk_pad_max: 96`, `jitter_max_ms: 20`, `chaff_prob: 0.25`, `udp_max_wire_size: 1280`, `udp_pad_max: 128`.
+- **Warm 1-to-1 TCP pool (`FLAG_POOLED_TCP`) & Mirage v2.1 multiplexing (`FLAG_MUX = 0x04`):**
+  - The warm pool pre-establishes idle 1-to-1 TCP tunnels (serving direct streams when mux is off or as fallback if mux dialing fails), with transparent immediate-EOF/reset redial+replay on the first write (`<= 4096 B`) in the Go SDK.
+  - Rotating multi-stream mux opens up to `mux_conns` outer TCP flows (across random ports when multi-port is active) carrying 0-RTT optimistic streams (`MuxOpen`/`MuxData`/`MuxFin`/`MuxReset`/`MuxWindowUpdate`, max `16380 B` `MuxData` payload, `512 KiB` per-stream initial window with updates at `>= 128 KiB` consumed, 30 s `MuxFin` idle drain, SSRF guard returning `MuxReset`, outer `Chaff` keepalive, graceful outer `Close`, and automatic fallback to warm pool / direct TCP). Leave core-native mux wrappers (e.g. Xray `mux`, sing-box `multiplex`, Mihomo `smux`) disabled on Mirage outbounds.
+  - Field mapping & bounds across Rust TOML and all 3 cores:
+
+| Parameter | Rust Client TOML | Mihomo YAML | sing-box JSON | Xray JSON / Proto | Bounds & Default |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| Shaping preset | `shaping_profile` | `shaping` | `shaping` | `shaping` (`12`) | `"balanced"` (default), `"fast"`, `"stealth"` |
+| Pool min idle | `[pool] min_idle` | `pool-min-idle` | `pool_min_idle` | `poolMinIdle` (`13`) | `0..=8` (default `0`) |
+| Pool idle TTL (s) | `[pool] idle_ttl_secs` | `pool-idle-ttl` | `pool_idle_ttl` | `poolIdleTtl` (`14`) | `5..=300` (default `35`) |
+| Mux connections | `[mux] max_conns` | `mux-conns` | `mux_conns` | `muxConns` (`15`) | `0..=8` (`0` = off) |
+| Mux max streams/conn | `[mux] max_streams` | `mux-max-streams` | `mux_max_streams` | `muxMaxStreams` (`16`) | `1..=128` (default `32`) |
+| Mux max lifetime (s) | `[mux] max_lifetime_secs` | `mux-max-lifetime` | `mux_max_lifetime` | `muxMaxLifetime` (`17`) | `30..=3600` (default `240`) |
+| Mux idle timeout (s) | `[mux] idle_timeout_secs` | *(SDK default)* | *(SDK default)* | *(SDK default)* | `15..=600` (default `90`) |
+
+  On the Rust server TOML, `shaping_profile` configures server-side shaping and `max_mux_sessions` (default `64`) bounds concurrent inbound mux sessions.
+- **Lifecycle cleanup:** `mirage.Client.Close()` and `Close() error` on all three adapters stop background pool refills and close idle pooled/muxed sessions.
 
 Ready-to-wire native adapters and upstream core patch kits:
 

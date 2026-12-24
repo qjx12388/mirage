@@ -18,4 +18,10 @@ message ClientConfig {
   string ports = 9;
   uint32 hop_interval = 10;
   optional bool multi_port = 11;
+  string shaping = 12;
+  uint32 pool_min_idle = 13;
+  uint32 pool_idle_ttl = 14;
+  uint32 mux_conns = 15;
+  uint32 mux_max_streams = 16;
+  uint32 mux_max_lifetime = 17;
 }

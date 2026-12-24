@@ -42,7 +42,7 @@ Upstream `Xray-core` `v26.12.22` differs substantially from older Xray 1.8.x exa
    - **UDP (FullCone):** Opens one `net.PacketConn` via `adapter.ListenPacketContext(ctx)`. `udpWriter` honors per-packet `b.UDP` destinations (preserving domain targets via `stringAddr` so Mirage sends them to the server without local resolution) and falls back to `target`. `udpReader` allocates `buf.Size` (8192-byte) buffers and attaches the reply source `*net.UDPAddr` back to `b.UDP` via `net.UDPDestination`.
 5. **JSON config loader (`infra/conf/xray.go` + `infra/conf/mirage.go`):**
    - `outboundConfigLoader` in `infra/conf/xray.go` maps `"mirage"` to `new(MirageClientConfig)`.
-   - `MirageClientConfig` decodes the exact JSON emitted by `mirage export --format xray`: `address`, `port`, `udpPort`, `psk`, `camouflage`, `sni`, `udpMode`, `cipher`.
+   - `MirageClientConfig` decodes the JSON emitted by `mirage export --format xray` plus optional port-rotation, shaping, pool, and mux fields: `address`, `port`, `udpPort`, `multiPort`, `ports`, `hopInterval`, `psk`, `camouflage`, `sni`, `udpMode`, `cipher`, `shaping` (`"balanced"` default / `"fast"` / `"stealth"`, proto `12`), `poolMinIdle` (`0..=8`, proto `13`), `poolIdleTtl` (`5..=300` s, default `35`, proto `14`), `muxConns` (`0..=8`, `0` = off, proto `15`), `muxMaxStreams` (`1..=128`, default `32`, proto `16`), and `muxMaxLifetime` (`30..=3600` s, default `240`, proto `17`). The SDK uses its `90` s idle timeout default (configurable as `[mux] idle_timeout_secs` `15..=600` s in Rust TOML). Leave Xray's built-in outbound `"mux"` object disabled on Mirage outbounds — `muxConns` drives Mirage v2.1 `FLAG_MUX = 0x04` natively with automatic fallback to the warm pool / direct TCP. See [docs/THIRD_PARTY_INTEGRATION.md](../THIRD_PARTY_INTEGRATION.md#2-native-go-sdk-sdkgomirage--core-adapters) for full shaping preset parameters and Rust TOML equivalents.
 
 ### Files in `integrations/xray/`
 
@@ -106,7 +106,13 @@ cd /tmp/Xray-core && go run ./infra/vprotogen -pwd .
         "psk": "<32-BYTE-BASE64URL-PSK>",
         "camouflage": "tls",
         "sni": "www.example.com",
-        "udpMode": "auto"
+        "udpMode": "auto",
+        "shaping": "balanced",
+        "poolMinIdle": 4,
+        "poolIdleTtl": 35,
+        "muxConns": 4,
+        "muxMaxStreams": 32,
+        "muxMaxLifetime": 240
       }
     }
   ],
@@ -188,6 +194,6 @@ Copy the resulting `libv2ray.aar` into v2rayNG's Android libs directory when bui
 
 - `V2rayNG/app/src/main/java/com/v2ray/ang/AppConfig.kt` — add `const val MIRAGE = "mirage://"`
 - `V2rayNG/app/src/main/java/com/v2ray/ang/enums/EConfigType.kt` — add `MIRAGE` enum value
-- `V2rayNG/app/src/main/java/com/v2ray/ang/dto/V2rayConfig.kt` — extend `OutSettingsBean` with `udpPort`, `psk`, `camouflage`, `sni`, `udpMode`, `cipher` (which also fixes `CUSTOM_OUTBOUND`)
+- `V2rayNG/app/src/main/java/com/v2ray/ang/dto/V2rayConfig.kt` — extend `OutSettingsBean` with `udpPort`, `multiPort`, `ports`, `hopInterval`, `psk`, `camouflage`, `sni`, `udpMode`, `cipher`, `shaping`, `poolMinIdle`, `poolIdleTtl`, `muxConns`, `muxMaxStreams`, and `muxMaxLifetime` (which also fixes `CUSTOM_OUTBOUND`)
 - `V2rayNG/app/src/main/java/com/v2ray/ang/fmt/MirageFmt.kt` (new) + register in `AngConfigManager.kt` (`configFmtParsers`, lines 44-58)
 - `V2rayNG/app/src/main/java/com/v2ray/ang/core/CoreOutboundBuilder.kt` (`convert`, lines 25-38) — add `toOutboundMirage(profileItem)`

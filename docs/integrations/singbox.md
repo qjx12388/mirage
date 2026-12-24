@@ -43,7 +43,11 @@ The integration assets live in [`integrations/singbox/`](../../integrations/sing
 ### How Mirage's Adapter Maps onto `sing-box`
 
 1. **Options (`integrations/singbox/option/mirage.go`):**
-   `MirageOutboundOptions` embeds `option.DialerOptions` and `option.ServerOptions`, adds `udp_port`, `psk`, `camouflage`, `tls_sni`, `udp_mode`, and `network`. Because `ServerOptions` implements `ServerOptionsWrapper`, `options.ServerIsDomain()` and downstream tools like Hiddify's `CountUsableProxies` work automatically. Note that `badjson.UnmarshallExcludedContext` rejects unknown fields, so the schema matches `mirage export --format sing-box` exactly.
+   `MirageOutboundOptions` embeds `option.DialerOptions` and `option.ServerOptions`, adds `udp_port`, `multi_port`, `ports`, `hop_interval`, `psk`, `camouflage`, `tls_sni`, `udp_mode`, `shaping`, `pool_min_idle`, `pool_idle_ttl`, `mux_conns`, `mux_max_streams`, `mux_max_lifetime`, and `network`. Because `ServerOptions` implements `ServerOptionsWrapper`, `options.ServerIsDomain()` and downstream tools like Hiddify's `CountUsableProxies` work automatically. Note that `badjson.UnmarshallExcludedContext` rejects unknown fields, so the schema matches `mirage export --format sing-box` (plus the optional pool, mux, shaping, and multi-port keys) exactly.
+   - `shaping`: `"balanced"` (default), `"fast"`, or `"stealth"` (matching Rust `shaping_profile`).
+   - Warm TCP pool (`FLAG_POOLED_TCP`): `pool_min_idle` (`0..=8`, default `0`), `pool_idle_ttl` (`5..=300` s, default `35`).
+   - Mirage v2.1 rotating multi-stream mux (`FLAG_MUX = 0x04`): `mux_conns` (`0..=8`, `0` = off), `mux_max_streams` (`1..=128`, default `32`), `mux_max_lifetime` (`30..=3600` s, default `240`), with SDK default `90` s idle timeout (`15..=600` s in Rust `[mux] idle_timeout_secs`). Leave sing-box's built-in `multiplex` block unset on Mirage outbounds.
+   - See [docs/THIRD_PARTY_INTEGRATION.md](../THIRD_PARTY_INTEGRATION.md#2-native-go-sdk-sdkgomirage--core-adapters) for full preset parameters and Rust TOML equivalents.
 2. **Dialer forwarding (`integrations/singbox/protocol/mirage/outbound.go`):**
    `NewOutbound` creates `outboundDialer, err := dialer.New(ctx, options.DialerOptions, options.ServerIsDomain())` and passes a `DialContext` closure into `miragesb.Options`:
    ```go
@@ -227,5 +231,5 @@ To add first-class `mirage://` URI import, share-link export, and GUI editing (i
    - Add `EConfigType.Mirage` to `SingboxSupportConfigType` (and route it to `ECoreType.sing_box`).
 3. `ServiceLib/Handler/Fmt/MirageFmt.cs` (new, mirroring `AnytlsFmt.cs`): implement `Resolve(string str, out string msg)` and `ToUri(ProfileItem? item)` for `mirage://<psk>@<host>:<port>?camo=&sni=&udp=&udp_port=#<tag>`.
 4. `ServiceLib/Handler/Fmt/FmtHandler.cs`: dispatch `EConfigType.Mirage` in `GetShareUri` and `Global.ProtocolShares[EConfigType.Mirage]` in `ResolveConfig`.
-5. `ServiceLib/Services/CoreConfig/Singbox/SingboxOutboundService.cs`: add a `case EConfigType.Mirage:` branch inside `FillOutbound` emitting `udp_port`, `psk`, `camouflage`, `tls_sni`, and `udp_mode` (and add matching nullable properties on `Outbound4Sbox` in `ServiceLib/Models/CoreConfigs/SingboxConfig.cs`).
+5. `ServiceLib/Services/CoreConfig/Singbox/SingboxOutboundService.cs`: add a `case EConfigType.Mirage:` branch inside `FillOutbound` emitting `udp_port`, `psk`, `camouflage`, `tls_sni`, `udp_mode`, plus optional `shaping`, `pool_min_idle`, `pool_idle_ttl`, `mux_conns`, `mux_max_streams`, and `mux_max_lifetime` (and add matching nullable properties on `Outbound4Sbox` in `ServiceLib/Models/CoreConfigs/SingboxConfig.cs`).
 6. `ServiceLib/Handler/Builder/NodeValidator.cs` & `ServiceLib/Handler/Data/ConfigDbHandler.cs`: allow `EConfigType.Mirage` on `ECoreType.sing_box` and default its `CoreType = ECoreType.sing_box`.

@@ -43,8 +43,8 @@ Native Mirage v2 (`type: mirage`) integration for **MetaCubeX/mihomo** and analy
 
 ### Files in `integrations/mihomo/`
 
-- [`outbound_mirage.go`](../../integrations/mihomo/outbound_mirage.go) — copied to `adapter/outbound/mirage.go`. Embeds `*Base` and wraps `github.com/mirage-protocol/mirage-go/adapters/mihomo`, embedding `BasicOption` and `mirageadapter.Option`. Wires `outbound.dialer.DialContext` into `adapterOpt.DialContext` (disabling `tfo` for UDP), calls `m.ResolveUDP(ctx, metadata)` in `ListenPacketContext`, returns `false` from `SupportUOT()` (Mirage runs UDP-over-TCP natively inside `ListenPacketContext`, not sing-box's `sp.udp-over-tcp.arpa` over `DialContext`), forwards `DialerProxy` in `ProxyInfo()`, and delegates `Close()`.
-- [`mihomo.patch`](../../integrations/mihomo/mihomo.patch) — minimal diff against `af0c8cd6fe314e01cad8bb6bfbe3df717262a1a0` adding `C.Mirage` in `constant/adapters.go` and `case "mirage":` in `adapter/parser.go`.
+- [`outbound_mirage.go`](../../integrations/mihomo/outbound_mirage.go) — copied to `adapter/outbound/mirage.go`. Embeds `*Base` and wraps `github.com/mirage-protocol/mirage-go/adapters/mihomo`, embedding `BasicOption` and `mirageadapter.Option` (so shaping, warm TCP pool, and rotating mux fields are inherited automatically via `structure.Decoder` with no extra glue). Wires `outbound.dialer.DialContext` into `adapterOpt.DialContext` (disabling `tfo` for UDP), calls `m.ResolveUDP(ctx, metadata)` in `ListenPacketContext`, returns `false` from `SupportUOT()` (Mirage runs UDP-over-TCP natively inside `ListenPacketContext`, not sing-box's `sp.udp-over-tcp.arpa` over `DialContext`), forwards `DialerProxy` in `ProxyInfo()`, and delegates `Close()`.
+- [`mihomo.patch`](../../integrations/mihomo/mihomo.patch) — minimal diff against `af0c8cd6fe314e01cad8bb6bfbe3df717262a1a0` (also verified `git apply --check` clean on `Meta` `d3dadabf36a8bc9b957f3b023e2b41d47cc17cd0`) adding `C.Mirage` in `constant/adapters.go` and `case "mirage":` in `adapter/parser.go`.
 - [`apply.sh`](../../integrations/mihomo/apply.sh) — copies `outbound_mirage.go`, applies `mihomo.patch` (idempotently), bumps `go.mod` to `go 1.24`, adds `require`/`replace` for `github.com/mirage-protocol/mirage-go`, and optionally runs `go mod tidy`.
 
 ### Build & Verify
@@ -87,6 +87,15 @@ proxies:
     sni: "www.example.com"
     udp-mode: auto
     udp: true
+    # Optional shaping preset: "balanced" (default), "fast", or "stealth"
+    # shaping: balanced
+    # Optional warm 1-to-1 TCP pool (FLAG_POOLED_TCP; fallback when mux fails)
+    # pool-min-idle: 4   # 0..=8 (default 0)
+    # pool-idle-ttl: 35  # 5..=300 s (default 35)
+    # Optional Mirage v2.1 rotating multi-stream mux (FLAG_MUX = 0x04; leave mihomo smux off)
+    # mux-conns: 4         # 0..=8 (0 = off)
+    # mux-max-streams: 32  # 1..=128 (default 32)
+    # mux-max-lifetime: 240 # 30..=3600 s (default 240)
     # Optional standard mihomo BasicOption fields (all supported):
     # interface-name: en0
     # routing-mark: 0
@@ -94,6 +103,8 @@ proxies:
     # dialer-proxy: upstream-group
     # tfo: false  # applied to TCP only; native UDP ignores tfo
 ```
+
+For full shaping preset parameters, Rust `[pool]` / `[mux]` TOML equivalents, and protocol details, see [docs/THIRD_PARTY_INTEGRATION.md](../THIRD_PARTY_INTEGRATION.md#2-native-go-sdk-sdkgomirage--core-adapters).
 
 ---
 
