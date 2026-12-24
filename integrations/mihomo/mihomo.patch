@@ -1,0 +1,37 @@
+diff --git a/constant/adapters.go b/constant/adapters.go
+--- a/constant/adapters.go
++++ b/constant/adapters.go
+@@ -55,6 +55,7 @@
+ 	ZeroTier
+ 	EasyTier
+ 	GostRelay
++	Mirage
+ )
+ 
+ const (
+@@ -242,6 +243,8 @@
+ 		return "EasyTier"
+ 	case GostRelay:
+ 		return "GostRelay"
++	case Mirage:
++		return "Mirage"
+ 	case Relay:
+ 		return "Relay"
+ 	case Selector:
+diff --git a/adapter/parser.go b/adapter/parser.go
+--- a/adapter/parser.go
++++ b/adapter/parser.go
+@@ -223,6 +223,13 @@
+ 			break
+ 		}
+ 		proxy, err = outbound.NewEasyTier(*easyTierOption)
++	case "mirage":
++		mirageOption := &outbound.MirageOption{BasicOption: basicOption}
++		err = decoder.Decode(mapping, mirageOption)
++		if err != nil {
++			break
++		}
++		proxy, err = outbound.NewMirage(*mirageOption)
+ 	default:
+ 		return nil, fmt.Errorf("unsupport proxy type: %s", proxyType)
+ 	}
