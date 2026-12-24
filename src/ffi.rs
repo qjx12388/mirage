@@ -113,7 +113,7 @@ pub unsafe extern "C" fn mirage_string_free(s: *mut c_char) {
     }));
 }
 
-/// Creates a Mirage v1 client handle from a `mirage://` share URI.
+/// Creates a Mirage v2 client handle from a `mirage://` share URI.
 ///
 /// # Safety
 /// `uri` must be a valid NUL-terminated C string; `err_out` must be null or writable.
@@ -239,7 +239,7 @@ pub unsafe extern "C" fn mirage_client_free(client: *mut MirageClient) {
     }));
 }
 
-/// Opens a forward-secret Mirage v1 TCP tunnel stream to `host:port`.
+/// Opens a forward-secret Mirage v2 TCP tunnel stream to `host:port`.
 ///
 /// # Safety
 /// `client` must be valid, `host` must be a valid NUL-terminated C string, and `err_out` must be null or writable.
@@ -335,7 +335,7 @@ pub unsafe extern "C" fn mirage_tcp_read(
     cap: usize,
 ) -> isize {
     catch_unwind(AssertUnwindSafe(|| {
-        if stream.is_null() || (buf.is_null() && cap > 0) {
+        if stream.is_null() || (buf.is_null() && cap > 0) || cap > isize::MAX as usize {
             return -1;
         }
         if cap == 0 {
@@ -347,8 +347,8 @@ pub unsafe extern "C" fn mirage_tcp_read(
             let mut st = s.reader.lock().await;
             if st.read_pos < st.read_buf.len() {
                 let n = (st.read_buf.len() - st.read_pos).min(cap);
-                let dst = unsafe { std::slice::from_raw_parts_mut(buf, cap) };
-                dst[..n].copy_from_slice(&st.read_buf[st.read_pos..st.read_pos + n]);
+                let dst = unsafe { std::slice::from_raw_parts_mut(buf, n) };
+                dst.copy_from_slice(&st.read_buf[st.read_pos..st.read_pos + n]);
                 st.read_pos += n;
                 if st.read_pos >= st.read_buf.len() {
                     st.read_buf.clear();
@@ -370,8 +370,8 @@ pub unsafe extern "C" fn mirage_tcp_read(
                             continue;
                         }
                         let n = data.len().min(cap);
-                        let dst = unsafe { std::slice::from_raw_parts_mut(buf, cap) };
-                        dst[..n].copy_from_slice(&data[..n]);
+                        let dst = unsafe { std::slice::from_raw_parts_mut(buf, n) };
+                        dst.copy_from_slice(&data[..n]);
                         if n < data.len() {
                             st.read_buf = data;
                             st.read_pos = n;
@@ -428,7 +428,7 @@ pub unsafe extern "C" fn mirage_tcp_free(stream: *mut MirageStream) {
     }));
 }
 
-/// Opens a logical Mirage v1 UDP socket (supports native UDP & automatic UDP-over-TCP).
+/// Opens a logical Mirage v2 UDP socket (supports native UDP & automatic UDP-over-TCP).
 ///
 /// # Safety
 /// `client` must be valid and `err_out` must be null or writable.
@@ -463,7 +463,7 @@ pub unsafe extern "C" fn mirage_udp_open(
     })
 }
 
-/// Sends a UDP datagram via Mirage v1 to `host:port`. Returns payload len or -1 on error.
+/// Sends a UDP datagram via Mirage v2 to `host:port`. Returns payload len or -1 on error.
 ///
 /// # Safety
 /// `sock` must be valid, `host` must be a valid NUL-terminated C string, and `data` must be readable for `len` bytes when `len > 0`.
@@ -523,7 +523,11 @@ pub unsafe extern "C" fn mirage_udp_recv(
     src_port_out: *mut u16,
 ) -> isize {
     catch_unwind(AssertUnwindSafe(|| {
-        if sock.is_null() || (buf.is_null() && cap > 0) {
+        if sock.is_null()
+            || (buf.is_null() && cap > 0)
+            || cap > isize::MAX as usize
+            || src_host_cap > isize::MAX as usize
+        {
             return -1;
         }
         // SAFETY: caller guarantees non-null valid pointers.
@@ -539,8 +543,8 @@ pub unsafe extern "C" fn mirage_udp_recv(
         };
         let n = reply.payload.len().min(cap);
         if n > 0 {
-            let dst = unsafe { std::slice::from_raw_parts_mut(buf, cap) };
-            dst[..n].copy_from_slice(&reply.payload[..n]);
+            let dst = unsafe { std::slice::from_raw_parts_mut(buf, n) };
+            dst.copy_from_slice(&reply.payload[..n]);
         }
         if !src_host_buf.is_null() && src_host_cap > 0 {
             let ip_str = reply.remote.ip().to_string();
@@ -561,7 +565,7 @@ pub unsafe extern "C" fn mirage_udp_recv(
     .unwrap_or(-1)
 }
 
-/// Closes a logical Mirage v1 UDP socket and releases its NAT table entries.
+/// Closes a logical Mirage v2 UDP socket and releases its NAT table entries.
 ///
 /// # Safety
 /// `sock` must be null or a valid pointer returned by `mirage_udp_open`.

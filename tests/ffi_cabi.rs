@@ -5,7 +5,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UdpSocket};
 use tokio_util::sync::CancellationToken;
 
-use mirage::config::{CamouflageMode, ServerConfig, ShapingConfig};
+use mirage::config::{CamouflageMode, CipherPreference, ServerConfig, ShapingConfig};
 use mirage::ffi::{
     mirage_client_free, mirage_client_new_from_uri, mirage_keygen, mirage_string_free,
     mirage_tcp_close_write, mirage_tcp_connect, mirage_tcp_free, mirage_tcp_read, mirage_tcp_write,
@@ -73,6 +73,9 @@ fn c_abi_end_to_end_and_null_safety() {
                 max_clock_skew_secs: 60,
                 allow_private_targets: true,
                 max_probe_tasks: 16,
+                max_idle_pool_sessions: 16,
+                pool_idle_timeout_secs: 60,
+                cipher: CipherPreference::Auto,
                 shaping: ShapingConfig {
                     jitter_max_ms: 0,
                     chaff_prob: 0.0,
@@ -120,6 +123,10 @@ fn c_abi_end_to_end_and_null_safety() {
         received.extend_from_slice(&chunk[..n as usize]);
     }
     assert_eq!(received, payload);
+    assert_eq!(
+        unsafe { mirage_tcp_read(stream, chunk.as_mut_ptr(), usize::MAX) },
+        -1
+    );
     unsafe { mirage_tcp_free(stream) };
 
     // UDP open + send + recv.
@@ -151,6 +158,34 @@ fn c_abi_end_to_end_and_null_safety() {
         .to_str()
         .unwrap();
     assert_eq!(src_str, "127.0.0.1");
+    assert_eq!(
+        unsafe {
+            mirage_udp_recv(
+                sock,
+                ubuf.as_mut_ptr(),
+                usize::MAX,
+                10,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+            )
+        },
+        -1
+    );
+    assert_eq!(
+        unsafe {
+            mirage_udp_recv(
+                sock,
+                ubuf.as_mut_ptr(),
+                ubuf.len(),
+                10,
+                src_ip.as_mut_ptr().cast(),
+                usize::MAX,
+                std::ptr::null_mut(),
+            )
+        },
+        -1
+    );
     unsafe {
         mirage_udp_free(sock);
         mirage_client_free(client);
@@ -196,6 +231,9 @@ fn c_abi_concurrent_stream_and_udp_io() {
                 max_clock_skew_secs: 60,
                 allow_private_targets: true,
                 max_probe_tasks: 16,
+                max_idle_pool_sessions: 16,
+                pool_idle_timeout_secs: 60,
+                cipher: CipherPreference::Auto,
                 shaping: ShapingConfig {
                     jitter_max_ms: 0,
                     chaff_prob: 0.0,
