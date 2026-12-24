@@ -7,12 +7,27 @@ import (
 	"net"
 	"os"
 	"sync"
+	"syscall"
 	"time"
 )
 
+type idleSession struct {
+	conn      *Conn
+	createdAt time.Time
+}
+
 type Client struct {
-	cfg    *Config
-	dialer net.Dialer
+	cfg      *Config
+	dialer   net.Dialer
+	udpCache *udpEpochCache
+
+	poolMu        sync.Mutex
+	poolIdle      []idleSession
+	poolRefilling bool
+	poolBackoff   time.Duration
+	poolNext      time.Time
+	poolCtx       context.Context
+	poolCancel    context.CancelFunc
 }
 
 func NewClient(cfg *Config) (*Client, error) {
@@ -38,10 +53,123 @@ func NewClient(cfg *Config) (*Client, error) {
 	if cp.UDPPort == 0 {
 		cp.UDPPort = cp.TCPPort
 	}
+	if cp.Pool.MinIdle > 0 && cp.Pool.IdleTTL == 0 {
+		cp.Pool.IdleTTL = 35 * time.Second
+	}
 	if err := cp.Validate(); err != nil {
 		return nil, err
 	}
-	return &Client{cfg: &cp}, nil
+	poolCtx, poolCancel := context.WithCancel(context.Background())
+	return &Client{
+		cfg:        &cp,
+		udpCache:   newUDPEpochCache(cp.PSK),
+		poolCtx:    poolCtx,
+		poolCancel: poolCancel,
+	}, nil
+}
+
+// Close stops background pool refills and closes any idle pooled connections.
+func (c *Client) Close() error {
+	c.poolCancel()
+	c.poolMu.Lock()
+	idle := c.poolIdle
+	c.poolIdle = nil
+	c.poolMu.Unlock()
+	for _, s := range idle {
+		_ = s.conn.Close()
+	}
+	return nil
+}
+
+func (c *Client) poolIdleLen() int {
+	c.poolMu.Lock()
+	defer c.poolMu.Unlock()
+	return len(c.poolIdle)
+}
+
+func (c *Client) schedulePoolRefill() {
+	if c.cfg.Pool.MinIdle <= 0 || c.poolCtx.Err() != nil {
+		return
+	}
+	c.poolMu.Lock()
+	if c.poolRefilling {
+		c.poolMu.Unlock()
+		return
+	}
+	c.poolRefilling = true
+	nextAttempt := c.poolNext
+	c.poolMu.Unlock()
+
+	go func() {
+		defer func() {
+			c.poolMu.Lock()
+			c.poolRefilling = false
+			c.poolMu.Unlock()
+		}()
+		jitterMS, err := randomRangeInt(100, 600)
+		if err != nil {
+			jitterMS = 250
+		}
+		waitUntil := time.Now().Add(time.Duration(jitterMS) * time.Millisecond)
+		if nextAttempt.After(waitUntil) {
+			waitUntil = nextAttempt
+		}
+		if d := time.Until(waitUntil); d > 0 {
+			timer := time.NewTimer(d)
+			select {
+			case <-c.poolCtx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+		}
+
+		ttl := c.cfg.Pool.IdleTTL
+		c.poolMu.Lock()
+		now := time.Now()
+		kept := c.poolIdle[:0]
+		for _, s := range c.poolIdle {
+			if now.Sub(s.createdAt) < ttl {
+				kept = append(kept, s)
+			} else {
+				_ = s.conn.Close()
+			}
+		}
+		c.poolIdle = kept
+		needed := c.cfg.Pool.MinIdle - len(c.poolIdle)
+		c.poolMu.Unlock()
+
+		for needed > 0 && c.poolCtx.Err() == nil {
+			ctx, cancel := context.WithTimeout(c.poolCtx, 10*time.Second)
+			conn, err := c.openStream(ctx, flagPooledTCP, TargetAddr{None: true})
+			cancel()
+			if err != nil {
+				c.poolMu.Lock()
+				if c.poolBackoff == 0 {
+					c.poolBackoff = time.Second
+				} else {
+					c.poolBackoff *= 2
+					if c.poolBackoff > 30*time.Second {
+						c.poolBackoff = 30 * time.Second
+					}
+				}
+				c.poolNext = time.Now().Add(c.poolBackoff)
+				c.poolMu.Unlock()
+				return
+			}
+			c.poolMu.Lock()
+			c.poolBackoff = 0
+			c.poolNext = time.Time{}
+			if c.poolCtx.Err() != nil || len(c.poolIdle) >= c.cfg.Pool.MinIdle {
+				c.poolMu.Unlock()
+				_ = conn.Close()
+				return
+			}
+			c.poolIdle = append(c.poolIdle, idleSession{conn: conn, createdAt: time.Now()})
+			needed--
+			c.poolMu.Unlock()
+		}
+	}()
 }
 
 func (c *Client) openStream(ctx context.Context, flags byte, target TargetAddr) (*Conn, error) {
@@ -52,7 +180,7 @@ func (c *Client) openStream(ctx context.Context, flags byte, target TargetAddr) 
 	if tc, ok := raw.(*net.TCPConn); ok {
 		_ = tc.SetNoDelay(true)
 	}
-	wire, state, err := buildClientInit(c.cfg.PSK, flags, target, c.cfg.Camouflage, c.cfg.TLSSNI)
+	wire, state, err := buildClientInit(c.cfg.PSK, flags, target, c.cfg.Camouflage, c.cfg.TLSSNI, c.cfg.Cipher)
 	if err != nil {
 		_ = raw.Close()
 		return nil, err
@@ -65,18 +193,55 @@ func (c *Client) openStream(ctx context.Context, flags byte, target TargetAddr) 
 		_ = raw.Close()
 		return nil, err
 	}
-	keys, err := readServerInit(raw, state, c.cfg.PSK, c.cfg.Camouflage)
+	keys, suite, err := readServerInit(raw, state, c.cfg.PSK, c.cfg.Camouflage)
 	if err != nil {
 		_ = raw.Close()
 		return nil, err
 	}
-	return newMirageConn(raw, keys, c.cfg.Camouflage, c.cfg.Shaping)
+	return newMirageConn(raw, keys, suite, c.cfg.Camouflage, c.cfg.Shaping)
 }
 
 func (c *Client) DialTCP(ctx context.Context, targetAddr string) (*Conn, error) {
 	target, err := ParseTargetAddr(targetAddr)
 	if err != nil {
 		return nil, err
+	}
+	if c.cfg.Pool.MinIdle > 0 {
+		ttl := c.cfg.Pool.IdleTTL
+		for {
+			c.poolMu.Lock()
+			var picked *Conn
+			now := time.Now()
+			for len(c.poolIdle) > 0 {
+				last := len(c.poolIdle) - 1
+				sess := c.poolIdle[last]
+				c.poolIdle[last] = idleSession{}
+				c.poolIdle = c.poolIdle[:last]
+				if now.Sub(sess.createdAt) < ttl {
+					picked = sess.conn
+					break
+				}
+				_ = sess.conn.Close()
+			}
+			c.poolMu.Unlock()
+			if picked == nil {
+				break
+			}
+			if !isIdleConnAlive(picked.raw) {
+				_ = picked.Close()
+				continue
+			}
+			if dl, ok := ctx.Deadline(); ok {
+				_ = picked.SetWriteDeadline(dl)
+			}
+			if err := picked.writeConnect(target); err == nil {
+				_ = picked.SetWriteDeadline(time.Time{})
+				c.schedulePoolRefill()
+				return picked, nil
+			}
+			_ = picked.Close()
+		}
+		c.schedulePoolRefill()
 	}
 	return c.openStream(ctx, flagTCPStream, target)
 }
@@ -86,7 +251,7 @@ type udpReply struct {
 	src     net.Addr
 }
 
-// PacketConn implements net.PacketConn over Mirage v1 native UDP and/or UDP-over-TCP.
+// PacketConn implements net.PacketConn over Mirage v2 native UDP and/or UDP-over-TCP.
 type PacketConn struct {
 	client    *Client
 	sessionID uint64
@@ -142,14 +307,14 @@ func (c *Client) DialUDP(ctx context.Context) (*PacketConn, error) {
 	if serverUDP.IP.To4() != nil {
 		network = "udp4"
 	}
-	nativeConn, err := net.ListenUDP(network, nil)
+	nativeConn, err := net.DialUDP(network, nil, serverUDP)
 	if err != nil {
 		return nil, err
 	}
 	pc.nativeConn = nativeConn
 	pc.serverUDP = serverUDP
 	pc.nextNativeProbe = time.Now().Add(120 * time.Second)
-	go pc.nativeRecvLoop()
+	go pc.nativeRecvLoop(nativeConn)
 	return pc, nil
 }
 
@@ -193,14 +358,18 @@ func (p *PacketConn) ensureUoT(ctx context.Context) error {
 	return nil
 }
 
-func (p *PacketConn) nativeRecvLoop() {
-	buf := make([]byte, 8192)
+func (p *PacketConn) nativeRecvLoop(conn *net.UDPConn) {
+	buf := make([]byte, 65535)
 	for {
-		n, _, err := p.nativeConn.ReadFromUDP(buf)
+		n, err := conn.Read(buf)
 		if err != nil {
+			// Treat ICMP Port Unreachable as silent drop so spoofed ICMP cannot kill the loop.
+			if errors.Is(err, syscall.ECONNREFUSED) {
+				continue
+			}
 			return
 		}
-		pkt, err := decodeUDPDatagram(p.client.cfg.PSK, buf[:n], uint64(time.Now().Unix()), p.client.cfg.MaxClockSkewSecs)
+		pkt, err := decodeUDPDatagramCached(p.client.udpCache, buf[:n], uint64(time.Now().Unix()), p.client.cfg.MaxClockSkewSecs)
 		if err != nil || pkt.direction != udpDirS2C || pkt.sessionID != p.sessionID || pkt.addr.IP == nil {
 			continue
 		}
@@ -275,6 +444,7 @@ func (p *PacketConn) WriteToTarget(payload []byte, target TargetAddr) (int, erro
 	mode := p.client.cfg.UDPMode
 	sendNative := false
 	sendTCP := false
+	rotateNative := false
 	now := time.Now()
 	switch mode {
 	case UDPNative:
@@ -299,14 +469,40 @@ func (p *PacketConn) WriteToTarget(payload []byte, target TargetAddr) (int, erro
 			if !now.Before(p.nextNativeProbe) {
 				p.nextNativeProbe = now.Add(120 * time.Second)
 				sendNative = true
+				rotateNative = true
 			}
 		}
 	}
+	nativeConn := p.nativeConn
+	serverUDP := p.serverUDP
 	p.mu.Unlock()
 
-	if sendNative && p.nativeConn != nil {
-		wire, err := encodeUDPDatagram(
-			p.client.cfg.PSK,
+	if rotateNative && serverUDP != nil {
+		network := "udp6"
+		if serverUDP.IP.To4() != nil {
+			network = "udp4"
+		}
+		if newConn, err := net.DialUDP(network, nil, serverUDP); err == nil {
+			p.mu.Lock()
+			if p.closed {
+				p.mu.Unlock()
+				_ = newConn.Close()
+				return 0, net.ErrClosed
+			}
+			oldConn := p.nativeConn
+			p.nativeConn = newConn
+			nativeConn = newConn
+			p.mu.Unlock()
+			if oldConn != nil {
+				_ = oldConn.Close()
+			}
+			go p.nativeRecvLoop(newConn)
+		}
+	}
+
+	if sendNative && nativeConn != nil {
+		wire, err := encodeUDPDatagramCached(
+			p.client.udpCache,
 			udpPacket{
 				direction: udpDirC2S,
 				sessionID: p.sessionID,
@@ -323,8 +519,15 @@ func (p *PacketConn) WriteToTarget(payload []byte, target TargetAddr) (int, erro
 			if !sendTCP {
 				return 0, err
 			}
-		} else if _, err := p.nativeConn.WriteToUDP(wire, p.serverUDP); err != nil && !sendTCP {
-			return 0, err
+		} else if _, err := nativeConn.Write(wire); err != nil {
+			if errors.Is(err, syscall.ECONNREFUSED) {
+				// Retry once to clear a queued ICMP Port Unreachable error; treat repeated ECONNREFUSED as silent drop.
+				if _, err2 := nativeConn.Write(wire); err2 != nil && !errors.Is(err2, syscall.ECONNREFUSED) && !sendTCP {
+					return 0, err2
+				}
+			} else if !sendTCP {
+				return 0, err
+			}
 		}
 	}
 	if sendTCP {
@@ -421,8 +624,11 @@ func (p *PacketConn) Close() error {
 }
 
 func (p *PacketConn) LocalAddr() net.Addr {
-	if p.nativeConn != nil {
-		return p.nativeConn.LocalAddr()
+	p.mu.Lock()
+	nc := p.nativeConn
+	p.mu.Unlock()
+	if nc != nil {
+		return nc.LocalAddr()
 	}
 	return &net.UDPAddr{IP: net.IPv4zero, Port: 0}
 }

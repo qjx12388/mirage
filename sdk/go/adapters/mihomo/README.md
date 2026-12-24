@@ -1,4 +1,4 @@
-# Native `Mihomo` (Clash.Meta) Mirage v1 Outbound Adapter
+# Native `Mihomo` (Clash.Meta) Mirage v2 Outbound Adapter
 
 Implements a native `type: mirage` proxy adapter wrapping `github.com/mirage-protocol/mirage-go/mirage` directly (no SOCKS5 or HTTP proxy layer).
 

@@ -22,7 +22,7 @@ type Options struct {
 	UDPMode    string `json:"udp_mode,omitempty"`
 }
 
-// Outbound is a native Mirage v1 outbound implementation for sing-box (no SOCKS5).
+// Outbound is a native Mirage v2 outbound implementation for sing-box (no SOCKS5).
 type Outbound struct {
 	tag    string
 	client *mirage.Client

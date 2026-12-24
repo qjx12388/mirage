@@ -1,6 +1,7 @@
 package mirage
 
 import (
+	"crypto/cipher"
 	"crypto/ecdh"
 	"encoding/binary"
 	"errors"
@@ -13,9 +14,10 @@ import (
 )
 
 const (
-	protocolVersion    = 0x01
+	protocolVersion    = 0x02
 	flagTCPStream      = 0x01
 	flagUDPOverTCP     = 0x02
+	flagPooledTCP      = 0x03
 	clientHdrPTLen     = 32
 	clientFixedInner   = salt16Len + clientHdrPTLen + aeadTagLen
 	serverHdrPTLen     = 40
@@ -26,7 +28,9 @@ const (
 	maxBodyLen         = 1024
 	maxFramePayload    = 16384
 	maxFramePad        = 1024
+	maxTLSFrameWire    = frameLenPTLen + maxFramePayload + maxFramePad + aeadTagLen
 	maxFrameWire       = frameLenCTLen + maxFramePayload + maxFramePad + aeadTagLen
+	bulkBatchBytes     = 64 * 1024
 	rekeyInterval      = uint64(1 << 20)
 	udpEpochSecs       = uint64(3600)
 	udpDirC2S          = byte(0x01)
@@ -41,6 +45,7 @@ const (
 	frameUDPOverTCP byte = 0x02
 	frameChaff      byte = 0x03
 	frameClose      byte = 0x04
+	frameConnect    byte = 0x05
 )
 
 type TargetAddr struct {
@@ -151,9 +156,10 @@ type handshakeState struct {
 	clientSalt   [16]byte
 	clientPriv   *ecdh.PrivateKey
 	clientEphPub [32]byte
+	cipherOffer  byte
 }
 
-func buildClientInit(psk [32]byte, flags byte, target TargetAddr, mode CamouflageMode, sni string) ([]byte, handshakeState, error) {
+func buildClientInit(psk [32]byte, flags byte, target TargetAddr, mode CamouflageMode, sni string, cipherPref CipherPreference) ([]byte, handshakeState, error) {
 	var salt [16]byte
 	if err := fillRandom(salt[:]); err != nil {
 		return nil, handshakeState{}, err
@@ -170,12 +176,11 @@ func buildClientInit(psk [32]byte, flags byte, target TargetAddr, mode Camouflag
 	if err != nil {
 		return nil, handshakeState{}, err
 	}
+	offer, prefer := clientCipherOffer(cipherPref)
+	// Zero-filled padding is indistinguishable from random once AEAD-encrypted.
 	body := make([]byte, 32+len(addrBytes)+padLen)
 	copy(body[:32], pub[:])
 	copy(body[32:], addrBytes)
-	if err := fillRandom(body[32+len(addrBytes):]); err != nil {
-		return nil, handshakeState{}, err
-	}
 	if len(body) > maxBodyLen {
 		return nil, handshakeState{}, errors.New("mirage: ClientInit body exceeds max")
 	}
@@ -186,7 +191,9 @@ func buildClientInit(psk [32]byte, flags byte, target TargetAddr, mode Camouflag
 	binary.BigEndian.PutUint64(hdr[2:10], uint64(time.Now().Unix()))
 	binary.BigEndian.PutUint16(hdr[10:12], uint16(len(body)))
 	binary.BigEndian.PutUint16(hdr[12:14], uint16(padLen))
-	if err := fillRandom(hdr[14:]); err != nil {
+	hdr[14] = offer
+	hdr[15] = prefer
+	if err := fillRandom(hdr[16:]); err != nil {
 		return nil, handshakeState{}, err
 	}
 
@@ -217,10 +224,10 @@ func buildClientInit(psk [32]byte, flags byte, target TargetAddr, mode Camouflag
 	if err != nil {
 		return nil, handshakeState{}, err
 	}
-	return wire, handshakeState{clientSalt: salt, clientPriv: priv, clientEphPub: pub}, nil
+	return wire, handshakeState{clientSalt: salt, clientPriv: priv, clientEphPub: pub, cipherOffer: offer}, nil
 }
 
-func readServerInit(r io.Reader, state handshakeState, psk [32]byte, mode CamouflageMode) (sessionKeys, error) {
+func readServerInit(r io.Reader, state handshakeState, psk [32]byte, mode CamouflageMode) (sessionKeys, byte, error) {
 	var serverSalt [16]byte
 	var encHdr []byte
 	var hdr []byte
@@ -229,10 +236,10 @@ func readServerInit(r io.Reader, state handshakeState, psk [32]byte, mode Camouf
 	if mode == ModeTLS {
 		inner, err := readServerInitTLS(r)
 		if err != nil {
-			return sessionKeys{}, err
+			return sessionKeys{}, 0, err
 		}
 		if len(inner) < serverFixedInner+aeadTagLen {
-			return sessionKeys{}, errors.New("mirage: ServerInit too short")
+			return sessionKeys{}, 0, errors.New("mirage: ServerInit too short")
 		}
 		copy(serverSalt[:], inner[:16])
 		encHdr = inner[16:serverFixedInner]
@@ -242,17 +249,17 @@ func readServerInit(r io.Reader, state handshakeState, psk [32]byte, mode Camouf
 		copy(hdrAAD[16:], serverSalt[:])
 		hdr, err = aeadDecrypt(srvKey, seqToNonce(0), hdrAAD[:], encHdr)
 		if err != nil {
-			return sessionKeys{}, err
+			return sessionKeys{}, 0, err
 		}
 		padLen := int(binary.BigEndian.Uint16(hdr[32:34]))
 		if padLen > maxHandshakePad || len(inner) != serverFixedInner+padLen+aeadTagLen {
-			return sessionKeys{}, errors.New("mirage: ServerInit pad mismatch")
+			return sessionKeys{}, 0, errors.New("mirage: ServerInit pad mismatch")
 		}
 		encPad = inner[serverFixedInner:]
 	} else {
 		var fixed [serverFixedInner]byte
 		if _, err := io.ReadFull(r, fixed[:]); err != nil {
-			return sessionKeys{}, err
+			return sessionKeys{}, 0, err
 		}
 		copy(serverSalt[:], fixed[:16])
 		encHdr = fixed[16:serverFixedInner]
@@ -263,122 +270,210 @@ func readServerInit(r io.Reader, state handshakeState, psk [32]byte, mode Camouf
 		var err error
 		hdr, err = aeadDecrypt(srvKey, seqToNonce(0), hdrAAD[:], encHdr)
 		if err != nil {
-			return sessionKeys{}, err
+			return sessionKeys{}, 0, err
 		}
 		padLen := int(binary.BigEndian.Uint16(hdr[32:34]))
 		if padLen > maxHandshakePad {
-			return sessionKeys{}, errors.New("mirage: ServerInit pad exceeds max")
+			return sessionKeys{}, 0, errors.New("mirage: ServerInit pad exceeds max")
 		}
 		encPad = make([]byte, padLen+aeadTagLen)
 		if _, err := io.ReadFull(r, encPad); err != nil {
-			return sessionKeys{}, err
+			return sessionKeys{}, 0, err
 		}
 	}
 
 	var serverEphPub [32]byte
 	copy(serverEphPub[:], hdr[:32])
 	if hdr[34] != 0x00 {
-		return sessionKeys{}, errors.New("mirage: server rejected handshake")
+		return sessionKeys{}, 0, errors.New("mirage: server rejected handshake")
+	}
+	chosen := hdr[35]
+	bit := cipherBit(chosen)
+	if bit == 0 || (state.cipherOffer&bit) == 0 {
+		return sessionKeys{}, 0, errors.New("mirage: server selected unoffered cipher")
 	}
 	srvKey := deriveTCPServerKey(psk, state.clientSalt, serverSalt)
 	if _, err := aeadDecrypt(srvKey, seqToNonce(1), encHdr, encPad); err != nil {
-		return sessionKeys{}, err
+		return sessionKeys{}, 0, err
 	}
 	shared, err := x25519DH(state.clientPriv, serverEphPub)
 	if err != nil {
-		return sessionKeys{}, err
+		return sessionKeys{}, 0, err
 	}
-	return deriveSessionKeys(psk, shared, state.clientEphPub, serverEphPub, state.clientSalt, serverSalt), nil
+	return deriveSessionKeys(psk, shared, state.clientEphPub, serverEphPub, state.clientSalt, serverSalt, protocolVersion, chosen), chosen, nil
 }
 
-// Conn is an encrypted Mirage v1 stream implementing net.Conn and CloseWrite.
+// Conn is an encrypted Mirage v2 stream implementing net.Conn and CloseWrite.
 type Conn struct {
-	raw     net.Conn
-	mode    CamouflageMode
-	writeMu sync.Mutex
-	wData   [32]byte
-	wLen    [32]byte
-	wSeq    uint64
-	shaper  sessionMorphProfile
+	raw         net.Conn
+	mode        CamouflageMode
+	cipherSuite byte
+	writeMu     sync.Mutex
+	wData       [32]byte
+	wLen        [32]byte
+	wDataAE     cipher.AEAD
+	wLenAE      cipher.AEAD
+	wSeq        uint64
+	wWire       []byte
+	shaper      sessionMorphProfile
 
 	readMu  sync.Mutex
 	rData   [32]byte
 	rLen    [32]byte
+	rDataAE cipher.AEAD
+	rLenAE  cipher.AEAD
 	rSeq    uint64
+	rWire   []byte
+	rLenBuf [frameLenPTLen]byte
+	rBody   []byte
 	readBuf []byte
 	eof     bool
 }
 
-func newMirageConn(raw net.Conn, keys sessionKeys, mode CamouflageMode, shaping ShapingConfig) (*Conn, error) {
+func newMirageConn(raw net.Conn, keys sessionKeys, suite byte, mode CamouflageMode, shaping ShapingConfig) (*Conn, error) {
 	shaper, err := sampleMorphProfile(shaping)
 	if err != nil {
 		return nil, err
 	}
+	wDataAE, err := newDataAEAD(suite, keys.c2sData)
+	if err != nil {
+		return nil, err
+	}
+	rDataAE, err := newDataAEAD(suite, keys.s2cData)
+	if err != nil {
+		return nil, err
+	}
+	var wLenAE, rLenAE cipher.AEAD
+	if mode != ModeTLS {
+		wLenAE, err = newDataAEAD(suite, keys.c2sLen)
+		if err != nil {
+			return nil, err
+		}
+		rLenAE, err = newDataAEAD(suite, keys.s2cLen)
+		if err != nil {
+			return nil, err
+		}
+	}
 	return &Conn{
-		raw:    raw,
-		mode:   mode,
-		wData:  keys.c2sData,
-		wLen:   keys.c2sLen,
-		rData:  keys.s2cData,
-		rLen:   keys.s2cLen,
-		shaper: shaper,
+		raw:         raw,
+		mode:        mode,
+		cipherSuite: suite,
+		wData:       keys.c2sData,
+		wLen:        keys.c2sLen,
+		wDataAE:     wDataAE,
+		wLenAE:      wLenAE,
+		rData:       keys.s2cData,
+		rLen:        keys.s2cLen,
+		rDataAE:     rDataAE,
+		rLenAE:      rLenAE,
+		shaper:      shaper,
 	}, nil
 }
 
-func (c *Conn) writeFrameLocked(ftype byte, payload []byte) error {
+func (c *Conn) reserveWire(extra int) int {
+	start := len(c.wWire)
+	need := start + extra
+	if cap(c.wWire) < need {
+		newCap := cap(c.wWire) * 2
+		if newCap < need {
+			newCap = need
+		}
+		next := make([]byte, need, newCap)
+		copy(next, c.wWire)
+		c.wWire = next
+	} else {
+		c.wWire = c.wWire[:need]
+	}
+	return start
+}
+
+func (c *Conn) encodeFrameLocked(ftype byte, payload []byte) error {
 	if len(payload) > maxFramePayload {
 		return errors.New("mirage: frame payload exceeds max")
 	}
 	var padLen int
-	var err error
 	if ftype == frameClose {
-		padLen, err = randomRangeInt(0, 64)
+		padLen = c.shaper.nextClosePadLen()
 	} else {
-		padLen, err = c.shaper.nextPadLen(len(payload))
+		padLen = c.shaper.nextPadLen(len(payload))
 	}
-	if err != nil {
-		return err
-	}
-	body := make([]byte, len(payload)+padLen)
-	copy(body, payload)
-	if padLen > 0 {
-		if err := fillRandom(body[len(payload):]); err != nil {
-			return err
-		}
-	}
-	var lenPT [frameLenPTLen]byte
-	lenPT[0] = ftype
-	binary.BigEndian.PutUint16(lenPT[1:3], uint16(len(payload)))
-	binary.BigEndian.PutUint16(lenPT[3:5], uint16(padLen))
-
 	nonce := seqToNonce(c.wSeq)
-	encLen, err := aeadEncrypt(c.wLen, nonce, nil, lenPT[:])
-	if err != nil {
-		return err
-	}
-	encBody, err := aeadEncrypt(c.wData, nonce, encLen, body)
-	if err != nil {
-		return err
-	}
-	frame := make([]byte, len(encLen)+len(encBody))
-	copy(frame, encLen)
-	copy(frame[len(encLen):], encBody)
 
 	if c.mode == ModeTLS {
-		err = writeTLSAppRecord(c.raw, frame)
+		ptLen := frameLenPTLen + len(payload) + padLen
+		recLen := ptLen + aeadTagLen
+		if recLen > 0xffff {
+			return errors.New("mirage: TLS AppData record too large")
+		}
+		start := c.reserveWire(tlsRecordHeaderLen + recLen)
+		hdr := c.wWire[start : start+tlsRecordHeaderLen]
+		hdr[0], hdr[1], hdr[2], hdr[3], hdr[4] = 0x17, 0x03, 0x03, byte(recLen>>8), byte(recLen)
+		pt := c.wWire[start+tlsRecordHeaderLen : start+tlsRecordHeaderLen+ptLen]
+		pt[0] = ftype
+		binary.BigEndian.PutUint16(pt[1:3], uint16(len(payload)))
+		binary.BigEndian.PutUint16(pt[3:5], uint16(padLen))
+		copy(pt[frameLenPTLen:], payload)
+		if padLen > 0 {
+			clear(pt[frameLenPTLen+len(payload):])
+		}
+		c.wDataAE.Seal(pt[:0], nonce[:], pt, hdr)
 	} else {
-		_, err = c.raw.Write(frame)
+		bodyLen := len(payload) + padLen
+		start := c.reserveWire(frameLenCTLen + bodyLen + aeadTagLen)
+		var lenPT [frameLenPTLen]byte
+		lenPT[0] = ftype
+		binary.BigEndian.PutUint16(lenPT[1:3], uint16(len(payload)))
+		binary.BigEndian.PutUint16(lenPT[3:5], uint16(padLen))
+		encLen := c.wLenAE.Seal(c.wWire[start:start], nonce[:], lenPT[:], nil)
+		body := c.wWire[start+frameLenCTLen : start+frameLenCTLen+bodyLen]
+		copy(body, payload)
+		if padLen > 0 {
+			clear(body[len(payload):])
+		}
+		c.wDataAE.Seal(body[:0], nonce[:], body, encLen)
 	}
-	if err != nil {
-		return err
-	}
+
 	c.wSeq++
 	if c.wSeq == rekeyInterval {
 		rekeyDirection(&c.wData, &c.wLen)
+		nd, err := newDataAEAD(c.cipherSuite, c.wData)
+		if err != nil {
+			return err
+		}
+		c.wDataAE = nd
+		if c.mode != ModeTLS {
+			nl, err := newDataAEAD(c.cipherSuite, c.wLen)
+			if err != nil {
+				return err
+			}
+			c.wLenAE = nl
+		}
 		c.wSeq = 0
 	}
-	c.shaper.framesSent++
+	if ftype != frameConnect {
+		c.shaper.framesSent++
+	}
+	if ftype == frameData {
+		c.shaper.dataFramesSent++
+	}
 	return nil
+}
+
+func (c *Conn) writeFrameLocked(ftype byte, payload []byte) error {
+	c.wWire = c.wWire[:0]
+	if err := c.encodeFrameLocked(ftype, payload); err != nil {
+		return err
+	}
+	_, err := c.raw.Write(c.wWire)
+	return err
+}
+
+func (c *Conn) writeConnect(target TargetAddr) error {
+	ab, err := target.encode()
+	if err != nil {
+		return err
+	}
+	return c.writeFrame(frameConnect, ab)
 }
 
 func (c *Conn) writeFrame(ftype byte, payload []byte) error {
@@ -392,26 +487,33 @@ func (c *Conn) Write(p []byte) (int, error) {
 	defer c.writeMu.Unlock()
 	offset := 0
 	for offset < len(p) {
-		if c.shaper.shouldEmitChaff() {
-			chaffLen, err := randomRangeInt(16, 160)
-			if err == nil {
-				chaff := make([]byte, chaffLen)
-				if fillRandom(chaff) == nil {
-					if err := c.writeFrameLocked(frameChaff, chaff); err != nil {
-						return offset, err
-					}
+		if c.shaper.isEarly() {
+			if c.shaper.shouldEmitChaff() {
+				chaff := make([]byte, c.shaper.nextChaffLen())
+				if err := c.writeFrameLocked(frameChaff, chaff); err != nil {
+					return offset, err
 				}
 			}
+			chunkLen := c.shaper.nextChunkLen(len(p) - offset)
+			c.shaper.maybeJitter()
+			if err := c.writeFrameLocked(frameData, p[offset:offset+chunkLen]); err != nil {
+				return offset, err
+			}
+			offset += chunkLen
+		} else {
+			c.wWire = c.wWire[:0]
+			batchStart := offset
+			for offset < len(p) && !c.shaper.isEarly() && len(c.wWire) < bulkBatchBytes {
+				chunkLen := c.shaper.nextChunkLen(len(p) - offset)
+				if err := c.encodeFrameLocked(frameData, p[offset:offset+chunkLen]); err != nil {
+					return batchStart, err
+				}
+				offset += chunkLen
+			}
+			if _, err := c.raw.Write(c.wWire); err != nil {
+				return batchStart, err
+			}
 		}
-		chunkLen, err := c.shaper.nextChunkLen(len(p) - offset)
-		if err != nil {
-			return offset, err
-		}
-		c.shaper.maybeJitter()
-		if err := c.writeFrameLocked(frameData, p[offset:offset+chunkLen]); err != nil {
-			return offset, err
-		}
-		offset += chunkLen
 	}
 	return len(p), nil
 }
@@ -425,64 +527,98 @@ func (c *Conn) readFrame() (byte, []byte, bool, error) {
 func (c *Conn) readFrameLocked() (byte, []byte, bool, error) {
 	for {
 		nonce := seqToNonce(c.rSeq)
-		var encLen, lenPT, encBody []byte
+		var ftype byte
+		var pLen int
+		var payload []byte
 		if c.mode == ModeTLS {
-			rec, err := readTLSAppRecordOpt(c.raw, maxFrameWire)
-			if err != nil {
-				return 0, nil, false, err
-			}
-			if rec == nil {
-				return 0, nil, true, nil
-			}
-			if len(rec) < frameLenCTLen+aeadTagLen {
-				return 0, nil, false, errors.New("mirage: TLS Mirage frame too short")
-			}
-			encLen = rec[:frameLenCTLen]
-			lenPT, err = aeadDecrypt(c.rLen, nonce, nil, encLen)
-			if err != nil {
-				return 0, nil, false, err
-			}
-			encBody = rec[frameLenCTLen:]
-		} else {
-			encLen = make([]byte, frameLenCTLen)
-			if _, err := io.ReadFull(c.raw, encLen); err != nil {
+			var hdr [tlsRecordHeaderLen]byte
+			if _, err := io.ReadFull(c.raw, hdr[:]); err != nil {
 				if errors.Is(err, io.EOF) {
 					return 0, nil, true, nil
 				}
 				return 0, nil, false, err
 			}
-			var err error
-			lenPT, err = aeadDecrypt(c.rLen, nonce, nil, encLen)
+			if hdr[0] != 0x17 || hdr[1] != 0x03 || hdr[2] != 0x03 {
+				return 0, nil, false, errors.New("mirage: expected TLS ApplicationData record")
+			}
+			recLen := int(binary.BigEndian.Uint16(hdr[3:5]))
+			if recLen > maxTLSFrameWire {
+				return 0, nil, false, errors.New("mirage: TLS ApplicationData exceeds max")
+			}
+			if recLen < frameLenPTLen+aeadTagLen {
+				return 0, nil, false, errors.New("mirage: TLS Mirage frame too short")
+			}
+			if cap(c.rWire) < recLen {
+				c.rWire = make([]byte, recLen)
+			} else {
+				c.rWire = c.rWire[:recLen]
+			}
+			if _, err := io.ReadFull(c.raw, c.rWire); err != nil {
+				return 0, nil, false, err
+			}
+			pt, err := c.rDataAE.Open(c.rBody[:0], nonce[:], c.rWire, hdr[:])
 			if err != nil {
 				return 0, nil, false, err
 			}
-			pLen := int(binary.BigEndian.Uint16(lenPT[1:3]))
+			c.rBody = pt
+			ftype = pt[0]
+			pLen = int(binary.BigEndian.Uint16(pt[1:3]))
+			padLen := int(binary.BigEndian.Uint16(pt[3:5]))
+			if pLen > maxFramePayload || padLen > maxFramePad || frameLenPTLen+pLen+padLen != len(pt) {
+				return 0, nil, false, errors.New("mirage: frame length out of bounds")
+			}
+			payload = pt[frameLenPTLen : frameLenPTLen+pLen]
+		} else {
+			var encLenArr [frameLenCTLen]byte
+			if _, err := io.ReadFull(c.raw, encLenArr[:]); err != nil {
+				if errors.Is(err, io.EOF) {
+					return 0, nil, true, nil
+				}
+				return 0, nil, false, err
+			}
+			encLen := encLenArr[:]
+			lenPT, err := c.rLenAE.Open(c.rLenBuf[:0], nonce[:], encLen, nil)
+			if err != nil {
+				return 0, nil, false, err
+			}
+			ftype = lenPT[0]
+			pLen = int(binary.BigEndian.Uint16(lenPT[1:3]))
 			padLen := int(binary.BigEndian.Uint16(lenPT[3:5]))
 			if pLen > maxFramePayload || padLen > maxFramePad {
 				return 0, nil, false, errors.New("mirage: frame length out of bounds")
 			}
-			encBody = make([]byte, pLen+padLen+aeadTagLen)
-			if _, err := io.ReadFull(c.raw, encBody); err != nil {
+			need := pLen + padLen + aeadTagLen
+			if cap(c.rWire) < need {
+				c.rWire = make([]byte, need)
+			} else {
+				c.rWire = c.rWire[:need]
+			}
+			if _, err := io.ReadFull(c.raw, c.rWire); err != nil {
 				return 0, nil, false, err
 			}
+			body, err := c.rDataAE.Open(c.rBody[:0], nonce[:], c.rWire, encLen)
+			if err != nil {
+				return 0, nil, false, err
+			}
+			c.rBody = body
+			payload = body[:pLen]
 		}
 
-		ftype := lenPT[0]
-		pLen := int(binary.BigEndian.Uint16(lenPT[1:3]))
-		padLen := int(binary.BigEndian.Uint16(lenPT[3:5]))
-		if pLen > maxFramePayload || padLen > maxFramePad {
-			return 0, nil, false, errors.New("mirage: frame length out of bounds")
-		}
-		if len(encBody) != pLen+padLen+aeadTagLen {
-			return 0, nil, false, errors.New("mirage: frame body size mismatch")
-		}
-		body, err := aeadDecrypt(c.rData, nonce, encLen, encBody)
-		if err != nil {
-			return 0, nil, false, err
-		}
 		c.rSeq++
 		if c.rSeq == rekeyInterval {
 			rekeyDirection(&c.rData, &c.rLen)
+			nd, err := newDataAEAD(c.cipherSuite, c.rData)
+			if err != nil {
+				return 0, nil, false, err
+			}
+			c.rDataAE = nd
+			if c.mode != ModeTLS {
+				nl, err := newDataAEAD(c.cipherSuite, c.rLen)
+				if err != nil {
+					return 0, nil, false, err
+				}
+				c.rLenAE = nl
+			}
 			c.rSeq = 0
 		}
 		switch ftype {
@@ -490,8 +626,8 @@ func (c *Conn) readFrameLocked() (byte, []byte, bool, error) {
 			continue
 		case frameClose:
 			return 0, nil, true, nil
-		case frameData, frameUDPOverTCP:
-			return ftype, body[:pLen], false, nil
+		case frameData, frameUDPOverTCP, frameConnect:
+			return ftype, payload, false, nil
 		default:
 			return 0, nil, false, fmt.Errorf("mirage: unknown frame type 0x%02x", ftype)
 		}
@@ -586,12 +722,17 @@ type udpPacket struct {
 	payload   []byte
 }
 
-func encodeUDPDatagram(psk [32]byte, pkt udpPacket, now uint64, maxWire, maxPad int) ([]byte, error) {
-	key := deriveUDPEpochKey(psk, now/udpEpochSecs)
-	var nonce [nonce24Len]byte
-	if err := fillRandom(nonce[:]); err != nil {
+func encodeUDPDatagramCached(cache *udpEpochCache, pkt udpPacket, now uint64, maxWire, maxPad int) ([]byte, error) {
+	xa, err := cache.getOrInit(now / udpEpochSecs)
+	if err != nil {
 		return nil, err
 	}
+	var rnd [nonce24Len + 2]byte
+	if err := fillRandom(rnd[:]); err != nil {
+		return nil, err
+	}
+	nonce := rnd[:nonce24Len]
+	padSeed := binary.LittleEndian.Uint16(rnd[nonce24Len:])
 	ab, err := pkt.addr.encode()
 	if err != nil {
 		return nil, err
@@ -610,11 +751,9 @@ func encodeUDPDatagram(psk [32]byte, pkt udpPacket, now uint64, maxWire, maxPad 
 	}
 	padLen := 0
 	if padCap > 0 {
-		padLen, err = randomRangeInt(0, padCap)
-		if err != nil {
-			return nil, err
-		}
+		padLen = int((uint32(padSeed) * uint32(padCap+1)) >> 16)
 	}
+	// Zero-filled padding is indistinguishable from random once encrypted.
 	pt := make([]byte, ptLen+padLen)
 	pt[0] = pkt.direction
 	binary.BigEndian.PutUint64(pt[1:9], pkt.sessionID)
@@ -624,27 +763,17 @@ func encodeUDPDatagram(psk [32]byte, pkt udpPacket, now uint64, maxWire, maxPad 
 	lenOff := 25 + len(ab)
 	binary.BigEndian.PutUint16(pt[lenOff:lenOff+2], uint16(len(pkt.payload)))
 	copy(pt[lenOff+2:], pkt.payload)
-	if padLen > 0 {
-		if err := fillRandom(pt[lenOff+2+len(pkt.payload):]); err != nil {
-			return nil, err
-		}
-	}
-	ct, err := xaeadEncrypt(key, nonce, nil, pt)
-	if err != nil {
-		return nil, err
-	}
-	wire := make([]byte, nonce24Len+len(ct))
-	copy(wire[:nonce24Len], nonce[:])
-	copy(wire[nonce24Len:], ct)
-	return wire, nil
+
+	wire := make([]byte, nonce24Len, nonce24Len+len(pt)+aeadTagLen)
+	copy(wire, nonce)
+	return xa.Seal(wire, nonce, pt, nil)
 }
 
-func decodeUDPDatagram(psk [32]byte, wire []byte, now, maxSkew uint64) (udpPacket, error) {
+func decodeUDPDatagramCached(cache *udpEpochCache, wire []byte, now, maxSkew uint64) (udpPacket, error) {
 	if len(wire) < nonce24Len+28+aeadTagLen {
 		return udpPacket{}, errors.New("mirage: UDP datagram too short")
 	}
-	var nonce [nonce24Len]byte
-	copy(nonce[:], wire[:nonce24Len])
+	nonce := wire[:nonce24Len]
 	ct := wire[nonce24Len:]
 	epoch := now / udpEpochSecs
 	rem := now % udpEpochSecs
@@ -656,8 +785,11 @@ func decodeUDPDatagram(psk [32]byte, wire []byte, now, maxSkew uint64) (udpPacke
 	}
 	var pt []byte
 	for _, ep := range epochs {
-		key := deriveUDPEpochKey(psk, ep)
-		if dec, err := xaeadDecrypt(key, nonce, nil, ct); err == nil {
+		xa, err := cache.getOrInit(ep)
+		if err != nil {
+			continue
+		}
+		if dec, err := xa.Open(nil, nonce, ct, nil); err == nil {
 			pt = dec
 			break
 		}
@@ -693,6 +825,14 @@ func decodeUDPDatagram(psk [32]byte, wire []byte, now, maxSkew uint64) (udpPacke
 	}
 	payload := append([]byte(nil), pt[lenOff+2:lenOff+2+pLen]...)
 	return udpPacket{direction: dir, sessionID: sid, seq: seq, timestamp: ts, addr: addr, payload: payload}, nil
+}
+
+func encodeUDPDatagram(psk [32]byte, pkt udpPacket, now uint64, maxWire, maxPad int) ([]byte, error) {
+	return encodeUDPDatagramCached(newUDPEpochCache(psk), pkt, now, maxWire, maxPad)
+}
+
+func decodeUDPDatagram(psk [32]byte, wire []byte, now, maxSkew uint64) (udpPacket, error) {
+	return decodeUDPDatagramCached(newUDPEpochCache(psk), wire, now, maxSkew)
 }
 
 type slidingWindow struct {

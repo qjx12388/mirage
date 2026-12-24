@@ -1,4 +1,4 @@
-# Native `sing-box` Mirage v1 Outbound Adapter
+# Native `sing-box` Mirage v2 Outbound Adapter
 
 Implements a native `type: "mirage"` outbound wrapping `github.com/mirage-protocol/mirage-go/mirage` directly (no SOCKS5 or HTTP proxy layer).
 

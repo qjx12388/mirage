@@ -23,7 +23,7 @@ type Option struct {
 	UDP        bool   `proxy:"udp,omitempty"`
 }
 
-// Adapter is a native Mirage v1 proxy adapter for Mihomo (Clash.Meta), with zero SOCKS5.
+// Adapter is a native Mirage v2 proxy adapter for Mihomo (Clash.Meta), with zero SOCKS5.
 type Adapter struct {
 	name   string
 	addr   string

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -11,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -49,11 +51,26 @@ func reserveUDPPort(t *testing.T) uint16 {
 }
 
 func startRustServer(t *testing.T, mode CamouflageMode, psk string) (tcpPort, udpPort uint16) {
+	return startRustServerWithCipher(t, mode, psk, "")
+}
+
+func startRustServerWithCipher(t *testing.T, mode CamouflageMode, psk string, cipherPref string) (tcpPort, udpPort uint16) {
+	return startRustServerWithOptions(t, mode, psk, cipherPref, 0)
+}
+
+func startRustServerWithOptions(t *testing.T, mode CamouflageMode, psk string, cipherPref string, poolIdleTimeoutSecs int) (tcpPort, udpPort uint16) {
 	t.Helper()
 	bin := findRustBinary(t)
 	tcpPort = reserveTCPPort(t)
 	udpPort = reserveUDPPort(t)
 	cfgPath := filepath.Join(t.TempDir(), "server.toml")
+	extra := ""
+	if cipherPref != "" {
+		extra += fmt.Sprintf("cipher = %q\n", cipherPref)
+	}
+	if poolIdleTimeoutSecs > 0 {
+		extra += fmt.Sprintf("pool_idle_timeout_secs = %d\n", poolIdleTimeoutSecs)
+	}
 	cfg := fmt.Sprintf(`
 tcp_listen = "127.0.0.1:%d"
 udp_listen = "127.0.0.1:%d"
@@ -61,11 +78,11 @@ psk = "%s"
 camouflage = "%s"
 tls_sni = "www.example.com"
 allow_private_targets = true
-
+%s
 [shaping]
 jitter_max_ms = 0
 chaff_prob = 0.1
-`, tcpPort, udpPort, psk, mode)
+`, tcpPort, udpPort, psk, mode, extra)
 	if err := os.WriteFile(cfgPath, []byte(cfg), 0o600); err != nil {
 		t.Fatalf("write server.toml: %v", err)
 	}
@@ -458,6 +475,412 @@ func TestRustInteropUDPAutoFailover(t *testing.T) {
 	pc.mu.Unlock()
 
 	msg := []byte("auto-failover-payload")
+	if _, err := pc.WriteTo(msg, udpDst); err != nil {
+		t.Fatalf("WriteTo failover: %v", err)
+	}
+	_ = pc.SetReadDeadline(time.Now().Add(3 * time.Second))
+	buf := make([]byte, 2048)
+	n, _, err := pc.ReadFrom(buf)
+	if err != nil {
+		t.Fatalf("ReadFrom after failover: %v", err)
+	}
+	if !bytes.Equal(buf[:n], msg) {
+		t.Fatalf("failover mismatch: got %q want %q", buf[:n], msg)
+	}
+	pc.mu.Lock()
+	switched := pc.useOverTCP
+	pc.mu.Unlock()
+	if !switched {
+		t.Fatalf("expected PacketConn to switch to UDP-over-TCP")
+	}
+}
+
+func TestRustInteropPooledTCPAndUDPPortRotation(t *testing.T) {
+	echoTCP := startTCPEcho(t)
+	echoUDP := startUDPEcho(t)
+	udpDst, err := net.ResolveUDPAddr("udp", echoUDP)
+	if err != nil {
+		t.Fatalf("ResolveUDPAddr: %v", err)
+	}
+	bin := findRustBinary(t)
+	keyOut, err := exec.Command(bin, "keygen").Output()
+	if err != nil {
+		t.Fatalf("keygen failed: %v", err)
+	}
+	pskStr := strings.TrimSpace(string(keyOut))
+	psk, err := DecodePSK(pskStr)
+	if err != nil {
+		t.Fatalf("DecodePSK: %v", err)
+	}
+	tcpPort, udpPort := startRustServer(t, ModeTLS, pskStr)
+
+	// 1. Go Client with warm FLAG_POOLED_TCP pool against live Rust server.
+	shaping := DefaultShapingConfig()
+	shaping.JitterMaxMS = 0
+	client, err := NewClient(&Config{
+		ServerHost: "127.0.0.1",
+		TCPPort:    tcpPort,
+		UDPPort:    udpPort,
+		PSK:        psk,
+		PSKBase64:  pskStr,
+		Camouflage: ModeTLS,
+		TLSSNI:     "www.example.com",
+		UDPMode:    UDPAuto,
+		Shaping:    shaping,
+		Pool: PoolConfig{
+			MinIdle: 2,
+			IdleTTL: 30 * time.Second,
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewClient pooled: %v", err)
+	}
+	defer client.Close()
+
+	for i := 0; i < 4; i++ {
+		msg := []byte(fmt.Sprintf("go-pooled-payload-%d", i))
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		conn, err := client.DialTCP(ctx, echoTCP)
+		cancel()
+		if err != nil {
+			t.Fatalf("DialTCP pooled %d: %v", i, err)
+		}
+		if _, err := conn.Write(msg); err != nil {
+			conn.Close()
+			t.Fatalf("Write pooled %d: %v", i, err)
+		}
+		_ = conn.CloseWrite()
+		got, err := io.ReadAll(conn)
+		_ = conn.Close()
+		if err != nil {
+			t.Fatalf("ReadAll pooled %d: %v", i, err)
+		}
+		if !bytes.Equal(got, msg) {
+			t.Fatalf("pooled mismatch %d: got %q want %q", i, got, msg)
+		}
+		if i == 0 {
+			deadline := time.Now().Add(2 * time.Second)
+			for client.poolIdleLen() < 2 && time.Now().Before(deadline) {
+				time.Sleep(25 * time.Millisecond)
+			}
+			if client.poolIdleLen() < 1 {
+				t.Fatalf("expected pool to pre-warm after first flow")
+			}
+		}
+	}
+
+	// 2. UDP recovery rotates ephemeral local source port.
+	pc, err := client.DialUDP(context.Background())
+	if err != nil {
+		t.Fatalf("DialUDP: %v", err)
+	}
+	defer pc.Close()
+	initPort := pc.LocalAddr().(*net.UDPAddr).Port
+
+	pc.mu.Lock()
+	pc.useOverTCP = true
+	pc.nextNativeProbe = time.Now().Add(-1 * time.Second)
+	pc.mu.Unlock()
+
+	msg := []byte("go-port-rotation-probe")
+	if _, err := pc.WriteTo(msg, udpDst); err != nil {
+		t.Fatalf("WriteTo rotate probe: %v", err)
+	}
+	_ = pc.SetReadDeadline(time.Now().Add(3 * time.Second))
+	buf := make([]byte, 2048)
+	n, _, err := pc.ReadFrom(buf)
+	if err != nil {
+		t.Fatalf("ReadFrom rotate probe: %v", err)
+	}
+	if !bytes.Equal(buf[:n], msg) {
+		t.Fatalf("rotate probe mismatch: got %q want %q", buf[:n], msg)
+	}
+	rotatedPort := pc.LocalAddr().(*net.UDPAddr).Port
+	if rotatedPort == initPort {
+		t.Fatalf("expected UDP source port rotation (still %d)", initPort)
+	}
+}
+
+func TestXAES256GCMVectors(t *testing.T) {
+	nonce := []byte("ABCDEFGHIJKLMNOPQRSTUVWX")
+	pt := []byte("XAES-256-GCM")
+
+	cases := []struct {
+		name     string
+		keyByte  byte
+		aad      []byte
+		expected string
+	}{
+		{
+			name:     "empty_aad",
+			keyByte:  0x01,
+			aad:      nil,
+			expected: "ce546ef63c9cc60765923609b33a9a1974e96e52daf2fcf7075e2271",
+		},
+		{
+			name:     "with_aad",
+			keyByte:  0x03,
+			aad:      []byte("c2sp.org/XAES-256-GCM"),
+			expected: "986ec1832593df5443a179437fd083bf3fdb41abd740a21f71eb769d",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var key [32]byte
+			for i := range key {
+				key[i] = tc.keyByte
+			}
+			xa, err := newXAES256GCM(key)
+			if err != nil {
+				t.Fatalf("newXAES256GCM: %v", err)
+			}
+			ct, err := xa.Seal(nil, nonce, pt, tc.aad)
+			if err != nil {
+				t.Fatalf("Seal: %v", err)
+			}
+			want, err := hex.DecodeString(tc.expected)
+			if err != nil {
+				t.Fatalf("DecodeString: %v", err)
+			}
+			if !bytes.Equal(ct, want) {
+				t.Fatalf("ciphertext mismatch:\ngot:  %x\nwant: %x", ct, want)
+			}
+			got, err := xa.Open(nil, nonce, ct, tc.aad)
+			if err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			if !bytes.Equal(got, pt) {
+				t.Fatalf("plaintext mismatch: got %q want %q", got, pt)
+			}
+			if _, err := xa.Open(nil, nonce, ct, []byte("bad-aad")); err == nil {
+				t.Fatalf("expected error on tampered AAD")
+			}
+		})
+	}
+}
+
+func TestRustInteropCipherNegotiation(t *testing.T) {
+	echoTCP := startTCPEcho(t)
+	bin := findRustBinary(t)
+	keyOut, err := exec.Command(bin, "keygen").Output()
+	if err != nil {
+		t.Fatalf("keygen failed: %v", err)
+	}
+	pskStr := strings.TrimSpace(string(keyOut))
+	psk, err := DecodePSK(pskStr)
+	if err != nil {
+		t.Fatalf("DecodePSK: %v", err)
+	}
+
+	if (runtime.GOOS == "darwin" || runtime.GOOS == "ios") && runtime.GOARCH == "arm64" && !hasHardwareAES() {
+		t.Fatalf("expected hasHardwareAES()==true on %s/%s", runtime.GOOS, runtime.GOARCH)
+	}
+	expectedAuto := cipherChaCha20Poly1305
+	if hasHardwareAES() {
+		expectedAuto = cipherAES256GCM
+	}
+
+	cases := []struct {
+		name         string
+		serverCipher string
+		clientCipher CipherPreference
+		wantSuite    byte
+	}{
+		{name: "auto_auto", serverCipher: "auto", clientCipher: CipherAuto, wantSuite: expectedAuto},
+		{name: "auto_chacha", serverCipher: "auto", clientCipher: CipherChaCha20Poly1305, wantSuite: cipherChaCha20Poly1305},
+		{name: "chacha_auto", serverCipher: "chacha20poly1305", clientCipher: CipherAuto, wantSuite: cipherChaCha20Poly1305},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tcpPort, udpPort := startRustServerWithCipher(t, ModeTLS, pskStr, tc.serverCipher)
+			shaping := DefaultShapingConfig()
+			shaping.JitterMaxMS = 0
+			client, err := NewClient(&Config{
+				ServerHost: "127.0.0.1",
+				TCPPort:    tcpPort,
+				UDPPort:    udpPort,
+				PSK:        psk,
+				PSKBase64:  pskStr,
+				Camouflage: ModeTLS,
+				TLSSNI:     "www.example.com",
+				UDPMode:    UDPAuto,
+				Cipher:     tc.clientCipher,
+				Shaping:    shaping,
+			})
+			if err != nil {
+				t.Fatalf("NewClient: %v", err)
+			}
+			defer client.Close()
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			conn, err := client.DialTCP(ctx, echoTCP)
+			if err != nil {
+				t.Fatalf("DialTCP: %v", err)
+			}
+			defer conn.Close()
+			if conn.cipherSuite != tc.wantSuite {
+				t.Fatalf("negotiated cipher mismatch: got 0x%02x want 0x%02x", conn.cipherSuite, tc.wantSuite)
+			}
+			msg := []byte("cipher-negotiation-" + tc.name)
+			if _, err := conn.Write(msg); err != nil {
+				t.Fatalf("Write: %v", err)
+			}
+			_ = conn.CloseWrite()
+			got, err := io.ReadAll(conn)
+			if err != nil {
+				t.Fatalf("ReadAll: %v", err)
+			}
+			if !bytes.Equal(got, msg) {
+				t.Fatalf("echo mismatch: got %q want %q", got, msg)
+			}
+		})
+	}
+}
+
+func TestGoPooledTCPDiscardsStaleServerClosedSession(t *testing.T) {
+	echoTCP := startTCPEcho(t)
+	bin := findRustBinary(t)
+	keyOut, err := exec.Command(bin, "keygen").Output()
+	if err != nil {
+		t.Fatalf("keygen failed: %v", err)
+	}
+	pskStr := strings.TrimSpace(string(keyOut))
+	psk, err := DecodePSK(pskStr)
+	if err != nil {
+		t.Fatalf("DecodePSK: %v", err)
+	}
+	tcpPort, udpPort := startRustServerWithOptions(t, ModeTLS, pskStr, "", 5)
+
+	shaping := DefaultShapingConfig()
+	shaping.JitterMaxMS = 0
+	client, err := NewClient(&Config{
+		ServerHost: "127.0.0.1",
+		TCPPort:    tcpPort,
+		UDPPort:    udpPort,
+		PSK:        psk,
+		PSKBase64:  pskStr,
+		Camouflage: ModeTLS,
+		TLSSNI:     "www.example.com",
+		UDPMode:    UDPAuto,
+		Shaping:    shaping,
+		Pool: PoolConfig{
+			MinIdle: 1,
+			IdleTTL: 30 * time.Second,
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer client.Close()
+
+	// Flow 1 triggers lazy pre-warm of 1 idle pooled session.
+	ctx1, cancel1 := context.WithTimeout(context.Background(), 5*time.Second)
+	c1, err := client.DialTCP(ctx1, echoTCP)
+	cancel1()
+	if err != nil {
+		t.Fatalf("flow 1 DialTCP: %v", err)
+	}
+	_, _ = c1.Write([]byte("warmup"))
+	_ = c1.CloseWrite()
+	got1, err := io.ReadAll(c1)
+	_ = c1.Close()
+	if err != nil || string(got1) != "warmup" {
+		t.Fatalf("flow 1 mismatch: got=%q err=%v", got1, err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for client.poolIdleLen() < 1 && time.Now().Before(deadline) {
+		time.Sleep(25 * time.Millisecond)
+	}
+	if client.poolIdleLen() < 1 {
+		t.Fatalf("expected warm pooled session")
+	}
+
+	// Wait past the server's 5s pool_idle_timeout_secs while client's 30s IdleTTL still holds it.
+	time.Sleep(6 * time.Second)
+
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 5*time.Second)
+	c2, err := client.DialTCP(ctx2, echoTCP)
+	cancel2()
+	if err != nil {
+		t.Fatalf("flow 2 DialTCP: %v", err)
+	}
+	defer c2.Close()
+	if _, err := c2.Write([]byte("after-stale-discard")); err != nil {
+		t.Fatalf("flow 2 Write: %v", err)
+	}
+	_ = c2.CloseWrite()
+	got2, err := io.ReadAll(c2)
+	if err != nil {
+		t.Fatalf("flow 2 ReadAll: %v", err)
+	}
+	if string(got2) != "after-stale-discard" {
+		t.Fatalf("flow 2 mismatch: got %q", got2)
+	}
+}
+
+func TestGoUDPAutoClosedPortECONNREFUSED(t *testing.T) {
+	echoAddr := startUDPEcho(t)
+	udpDst, err := net.ResolveUDPAddr("udp", echoAddr)
+	if err != nil {
+		t.Fatalf("ResolveUDPAddr: %v", err)
+	}
+	bin := findRustBinary(t)
+	keyOut, err := exec.Command(bin, "keygen").Output()
+	if err != nil {
+		t.Fatalf("keygen failed: %v", err)
+	}
+	pskStr := strings.TrimSpace(string(keyOut))
+	psk, err := DecodePSK(pskStr)
+	if err != nil {
+		t.Fatalf("DecodePSK: %v", err)
+	}
+	tcpPort, _ := startRustServer(t, ModeTLS, pskStr)
+
+	// Bind and immediately close a UDP port so loopback returns ICMP Port Unreachable (ECONNREFUSED).
+	closed, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen closed port: %v", err)
+	}
+	closedPort := uint16(closed.LocalAddr().(*net.UDPAddr).Port)
+	_ = closed.Close()
+
+	shaping := DefaultShapingConfig()
+	shaping.JitterMaxMS = 0
+	client, err := NewClient(&Config{
+		ServerHost: "127.0.0.1",
+		TCPPort:    tcpPort,
+		UDPPort:    closedPort,
+		PSK:        psk,
+		PSKBase64:  pskStr,
+		Camouflage: ModeTLS,
+		TLSSNI:     "www.example.com",
+		UDPMode:    UDPAuto,
+		Shaping:    shaping,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer client.Close()
+	pc, err := client.DialUDP(context.Background())
+	if err != nil {
+		t.Fatalf("DialUDP: %v", err)
+	}
+	defer pc.Close()
+
+	for i := 0; i < 4; i++ {
+		if _, err := pc.WriteTo([]byte("closed-probe"), udpDst); err != nil {
+			t.Fatalf("WriteTo probe %d failed (should ignore ECONNREFUSED): %v", i, err)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	pc.mu.Lock()
+	pc.unansweredSince = time.Now().Add(-6 * time.Second)
+	pc.mu.Unlock()
+
+	msg := []byte("closed-port-failover-ok")
 	if _, err := pc.WriteTo(msg, udpDst); err != nil {
 		t.Fatalf("WriteTo failover: %v", err)
 	}

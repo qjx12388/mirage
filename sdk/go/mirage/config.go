@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 )
 
 type CamouflageMode string
@@ -25,6 +26,14 @@ const (
 	UDPAuto    UDPMode = "auto"
 	UDPNative  UDPMode = "native"
 	UDPOverTCP UDPMode = "over_tcp"
+)
+
+type CipherPreference string
+
+const (
+	CipherAuto             CipherPreference = "auto"
+	CipherAES256GCM        CipherPreference = "aes256gcm"
+	CipherChaCha20Poly1305 CipherPreference = "chacha20poly1305"
 )
 
 type ShapingConfig struct {
@@ -61,6 +70,11 @@ func DefaultShapingConfig() ShapingConfig {
 	}
 }
 
+type PoolConfig struct {
+	MinIdle int
+	IdleTTL time.Duration
+}
+
 type Config struct {
 	ServerHost       string
 	TCPPort          uint16
@@ -70,8 +84,10 @@ type Config struct {
 	Camouflage       CamouflageMode
 	TLSSNI           string
 	UDPMode          UDPMode
+	Cipher           CipherPreference
 	MaxClockSkewSecs uint64
 	Shaping          ShapingConfig
+	Pool             PoolConfig
 	Tag              string
 }
 
@@ -258,6 +274,11 @@ func (c *Config) Validate() error {
 	default:
 		return fmt.Errorf("mirage: invalid udp mode %q", c.UDPMode)
 	}
+	switch c.Cipher {
+	case "", CipherAuto, CipherAES256GCM, CipherChaCha20Poly1305:
+	default:
+		return fmt.Errorf("mirage: invalid cipher preference %q", c.Cipher)
+	}
 	if err := validateSNI(c.TLSSNI); err != nil {
 		return err
 	}
@@ -268,6 +289,12 @@ func (c *Config) Validate() error {
 		if err := c.Shaping.Validate(); err != nil {
 			return err
 		}
+	}
+	if c.Pool.MinIdle < 0 || c.Pool.MinIdle > 8 {
+		return errors.New("mirage: pool.min_idle must be in [0, 8]")
+	}
+	if c.Pool.IdleTTL < 0 || (c.Pool.IdleTTL > 0 && (c.Pool.IdleTTL < 5*time.Second || c.Pool.IdleTTL > 5*time.Minute)) {
+		return errors.New("mirage: pool.idle_ttl must be in [5s, 5m]")
 	}
 	return nil
 }

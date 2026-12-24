@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"math/rand/v2"
 	"time"
 )
 
@@ -277,74 +278,94 @@ func readTLSAppRecordOpt(r io.Reader, maxLen int) ([]byte, error) {
 }
 
 type sessionMorphProfile struct {
-	cfg           ShapingConfig
-	earlyCutoff   uint64
-	earlyChunkCap int
-	earlyPadExtra int
-	jitterCapMS   int
-	chaffProb     float64
-	framesSent    uint64
+	cfg            ShapingConfig
+	rng            *rand.Rand
+	earlyCutoff    uint64
+	earlyChunkCap  int
+	earlyPadExtra  int
+	jitterCapMS    int
+	chaffProb      float64
+	framesSent     uint64
+	dataFramesSent uint64
+}
+
+func (p *sessionMorphProfile) rangeInt(minVal, maxVal int) int {
+	if minVal >= maxVal {
+		return minVal
+	}
+	return minVal + int(p.rng.Uint64N(uint64(maxVal-minVal+1)))
+}
+
+func (p *sessionMorphProfile) prob(prob float64) bool {
+	if prob <= 0 {
+		return false
+	}
+	if prob >= 1 {
+		return true
+	}
+	return p.rng.Float64() < prob
 }
 
 func sampleMorphProfile(cfg ShapingConfig) (sessionMorphProfile, error) {
-	cutoff, err := randomRangeInt(cfg.EarlyFramesMin, cfg.EarlyFramesMax)
-	if err != nil {
+	var seed [32]byte
+	if err := fillRandom(seed[:]); err != nil {
 		return sessionMorphProfile{}, err
 	}
-	chunkCap, err := randomRangeInt(cfg.EarlyChunkMin, cfg.EarlyChunkMax)
-	if err != nil {
-		return sessionMorphProfile{}, err
+	p := sessionMorphProfile{
+		cfg: cfg,
+		rng: rand.New(rand.NewChaCha8(seed)),
 	}
+	clear(seed[:])
+	p.earlyCutoff = uint64(p.rangeInt(cfg.EarlyFramesMin, cfg.EarlyFramesMax))
+	p.earlyChunkCap = p.rangeInt(cfg.EarlyChunkMin, cfg.EarlyChunkMax)
 	halfSpan := 0
 	if cfg.EarlyPadMax > cfg.EarlyPadMin {
 		halfSpan = (cfg.EarlyPadMax - cfg.EarlyPadMin) / 2
 	}
-	padExtra, err := randomRangeInt(0, halfSpan)
-	if err != nil {
-		return sessionMorphProfile{}, err
-	}
-	jitterCap := 0
+	p.earlyPadExtra = p.rangeInt(0, halfSpan)
 	if cfg.JitterMaxMS > 0 {
-		jitterCap, err = randomRangeInt(1, cfg.JitterMaxMS)
-		if err != nil {
-			return sessionMorphProfile{}, err
-		}
+		p.jitterCapMS = p.rangeInt(1, cfg.JitterMaxMS)
 	}
-	factorInt, err := randomRangeInt(60, 140)
-	if err != nil {
-		return sessionMorphProfile{}, err
-	}
+	factorInt := p.rangeInt(60, 140)
 	chaffProb := cfg.ChaffProb * (float64(factorInt) / 100.0)
 	if chaffProb > 0.5 {
 		chaffProb = 0.5
 	}
-	return sessionMorphProfile{
-		cfg:           cfg,
-		earlyCutoff:   uint64(cutoff),
-		earlyChunkCap: chunkCap,
-		earlyPadExtra: padExtra,
-		jitterCapMS:   jitterCap,
-		chaffProb:     chaffProb,
-	}, nil
+	p.chaffProb = chaffProb
+	return p, nil
 }
 
 func (p *sessionMorphProfile) isEarly() bool {
 	return p.framesSent < p.earlyCutoff
 }
 
-func (p *sessionMorphProfile) nextChunkLen(remaining int) (int, error) {
+func (p *sessionMorphProfile) nextChunkLen(remaining int) int {
 	if remaining == 0 {
-		return 0, nil
+		return 0
+	}
+	// Guarantee inner TLS ClientHello (~517 B) splits across >= 2 outer frames (USENIX '24).
+	if p.dataFramesSent == 0 && remaining >= 256 && p.earlyCutoff > 1 {
+		lo := p.cfg.EarlyChunkMin
+		if half := remaining / 2; half < lo {
+			lo = half
+		}
+		if lo < 1 {
+			lo = 1
+		}
+		hi := remaining - 64
+		if hi > 384 {
+			hi = 384
+		}
+		if hi < lo {
+			hi = lo
+		}
+		return p.rangeInt(lo, hi)
 	}
 	var target int
-	var err error
 	if p.isEarly() {
-		target, err = randomRangeInt(p.cfg.EarlyChunkMin, p.earlyChunkCap)
+		target = p.rangeInt(p.cfg.EarlyChunkMin, p.earlyChunkCap)
 	} else {
-		target, err = randomRangeInt(p.cfg.BulkChunkMin, p.cfg.BulkChunkMax)
-	}
-	if err != nil {
-		return 0, err
+		target = p.rangeInt(p.cfg.BulkChunkMin, p.cfg.BulkChunkMax)
 	}
 	if target > remaining {
 		target = remaining
@@ -352,10 +373,10 @@ func (p *sessionMorphProfile) nextChunkLen(remaining int) (int, error) {
 	if target > maxFramePayload {
 		target = maxFramePayload
 	}
-	return target, nil
+	return target
 }
 
-func (p *sessionMorphProfile) nextPadLen(payloadLen int) (int, error) {
+func (p *sessionMorphProfile) nextPadLen(payloadLen int) int {
 	if p.isEarly() || payloadLen < 256 {
 		minP := p.cfg.EarlyPadMin
 		if minP > maxFramePad {
@@ -368,24 +389,32 @@ func (p *sessionMorphProfile) nextPadLen(payloadLen int) (int, error) {
 		if maxP > maxFramePad {
 			maxP = maxFramePad
 		}
-		return randomRangeInt(minP, maxP)
+		return p.rangeInt(minP, maxP)
 	}
 	maxP := p.cfg.BulkPadMax
 	if maxP > maxFramePad {
 		maxP = maxFramePad
 	}
-	return randomRangeInt(0, maxP)
+	return p.rangeInt(0, maxP)
+}
+
+func (p *sessionMorphProfile) nextClosePadLen() int {
+	return p.rangeInt(0, 64)
+}
+
+func (p *sessionMorphProfile) nextChaffLen() int {
+	return p.rangeInt(16, 160)
 }
 
 func (p *sessionMorphProfile) maybeJitter() {
 	if !p.isEarly() || p.jitterCapMS <= 0 {
 		return
 	}
-	if ms, err := randomRangeInt(0, p.jitterCapMS); err == nil && ms > 0 {
+	if ms := p.rangeInt(0, p.jitterCapMS); ms > 0 {
 		time.Sleep(time.Duration(ms) * time.Millisecond)
 	}
 }
 
 func (p *sessionMorphProfile) shouldEmitChaff() bool {
-	return p.isEarly() && randomBool(p.chaffProb)
+	return p.isEarly() && p.prob(p.chaffProb)
 }
