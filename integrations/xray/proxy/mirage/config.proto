@@ -1,0 +1,18 @@
+syntax = "proto3";
+
+package xray.proxy.mirage;
+option csharp_namespace = "Xray.Proxy.Mirage";
+option go_package = "github.com/xtls/xray-core/proxy/mirage";
+option java_package = "com.xray.proxy.mirage";
+option java_multiple_files = true;
+
+message ClientConfig {
+  string address = 1;
+  uint32 port = 2;
+  uint32 udp_port = 3;
+  string psk = 4;
+  string camouflage = 5;
+  string sni = 6;
+  string udp_mode = 7;
+  string cipher = 8;
+}
