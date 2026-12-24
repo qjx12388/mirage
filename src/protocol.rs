@@ -1467,10 +1467,15 @@ impl MuxStream {
             return Ok(0);
         }
         loop {
-            let (result, win_update, notified) = {
+            let notified = self.inner.read_notify.notified();
+            tokio::pin!(notified);
+            let (result, win_update) = {
                 let mut st = self.inner.state.lock().expect("mux stream poisoned");
                 if st.reset {
-                    (Some(Err(MirageError::Protocol("mux stream reset".into()))), None, None)
+                    (
+                        Some(Err(MirageError::Protocol("mux stream reset".into()))),
+                        None,
+                    )
                 } else if !st.recv_buf.is_empty() {
                     let n = out.len().min(st.recv_buf.len());
                     let (a, b) = st.recv_buf.as_slices();
@@ -1493,11 +1498,13 @@ impl MuxStream {
                     } else {
                         None
                     };
-                    (Some(Ok(n)), update, None)
+                    (Some(Ok(n)), update)
                 } else if st.remote_fin || st.conn_closed {
-                    (Some(Ok(0)), None, None)
+                    (Some(Ok(0)), None)
                 } else {
-                    (None, None, Some(self.inner.read_notify.notified()))
+                    // Register waiter while holding the state lock so notify_waiters() cannot be lost.
+                    notified.as_mut().enable();
+                    (None, None)
                 }
             };
 
@@ -1514,8 +1521,6 @@ impl MuxStream {
                 }
                 return res;
             }
-            let notified = notified.expect("notify registered");
-            tokio::pin!(notified);
             notified.await;
         }
     }
@@ -1523,7 +1528,9 @@ impl MuxStream {
     pub async fn write_all(&self, data: &[u8]) -> Result<()> {
         let mut offset = 0usize;
         while offset < data.len() {
-            let (chunk_opt, notified) = {
+            let notified = self.inner.write_notify.notified();
+            tokio::pin!(notified);
+            let chunk_opt = {
                 let mut st = self.inner.state.lock().expect("mux stream poisoned");
                 if st.reset {
                     return Err(MirageError::Protocol("mux stream reset".into()));
@@ -1538,9 +1545,11 @@ impl MuxStream {
                     st.send_window -= n as u32;
                     let payload = encode_mux_data(self.inner.id, &data[offset..offset + n])?;
                     offset += n;
-                    (Some(payload), None)
+                    Some(payload)
                 } else {
-                    (None, Some(self.inner.write_notify.notified()))
+                    // Register waiter while holding the state lock so notify_waiters() cannot be lost.
+                    notified.as_mut().enable();
+                    None
                 }
             };
 
@@ -1557,8 +1566,6 @@ impl MuxStream {
                 }
                 self.inner.registry.touch_stream_activity();
             } else {
-                let notified = notified.expect("notify registered");
-                tokio::pin!(notified);
                 tokio::select! {
                     _ = self.inner.cancel.cancelled() => {
                         return Err(MirageError::Protocol("mux stream reset".into()));
