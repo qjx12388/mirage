@@ -4,7 +4,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use tracing_subscriber::EnvFilter;
 
 use mirage::config::{ClientConfig, ServerConfig, generate_psk};
-use mirage::export::{export_mihomo, export_sing_box, export_uri};
+use mirage::export::{export_mihomo, export_sing_box, export_uri, export_xray};
 use mirage::uri::MirageUri;
 use mirage::{client, server};
 
@@ -56,6 +56,7 @@ enum ExportFormat {
     Uri,
     SingBox,
     Mihomo,
+    Xray,
     All,
 }
 
@@ -86,6 +87,7 @@ async fn main() {
                 ExportFormat::Uri => println!("{}", export_uri(&cfg)?),
                 ExportFormat::SingBox => println!("{}", export_sing_box(&cfg)?),
                 ExportFormat::Mihomo => println!("{}", export_mihomo(&cfg)?),
+                ExportFormat::Xray => println!("{}", export_xray(&cfg)?),
                 ExportFormat::All => {
                     println!("=== uri ===");
                     println!("{}", export_uri(&cfg)?);
@@ -93,6 +95,8 @@ async fn main() {
                     println!("{}", export_sing_box(&cfg)?);
                     println!("\n=== mihomo (native) ===");
                     println!("{}", export_mihomo(&cfg)?);
+                    println!("\n=== xray (native) ===");
+                    println!("{}", export_xray(&cfg)?);
                 }
             }
             Ok(())

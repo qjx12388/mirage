@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -898,5 +899,160 @@ func TestGoUDPAutoClosedPortECONNREFUSED(t *testing.T) {
 	pc.mu.Unlock()
 	if !switched {
 		t.Fatalf("expected PacketConn to switch to UDP-over-TCP")
+	}
+}
+
+func TestCustomDialContextTCPAndNativeUDP(t *testing.T) {
+	echoTCP := startTCPEcho(t)
+	echoUDP := startUDPEcho(t)
+	udpDst, err := net.ResolveUDPAddr("udp", echoUDP)
+	if err != nil {
+		t.Fatalf("ResolveUDPAddr: %v", err)
+	}
+	bin := findRustBinary(t)
+	keyOut, err := exec.Command(bin, "keygen").Output()
+	if err != nil {
+		t.Fatalf("keygen failed: %v", err)
+	}
+	pskStr := strings.TrimSpace(string(keyOut))
+	psk, err := DecodePSK(pskStr)
+	if err != nil {
+		t.Fatalf("DecodePSK: %v", err)
+	}
+	tcpPort, udpPort := startRustServer(t, ModeTLS, pskStr)
+
+	// Use an unresolvable host to prove DialUDP and rotateNative bypass net.ResolveUDPAddr.
+	const fakeHost = "custom-dialer.invalid"
+	wantTCP := net.JoinHostPort(fakeHost, fmt.Sprintf("%d", tcpPort))
+	wantUDP := net.JoinHostPort(fakeHost, fmt.Sprintf("%d", udpPort))
+	realTCP := fmt.Sprintf("127.0.0.1:%d", tcpPort)
+	realUDP := fmt.Sprintf("127.0.0.1:%d", udpPort)
+
+	type dialCall struct {
+		network string
+		addr    string
+	}
+	var mu sync.Mutex
+	var calls []dialCall
+	baseDialer := &net.Dialer{}
+	customDial := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		mu.Lock()
+		calls = append(calls, dialCall{network: network, addr: addr})
+		mu.Unlock()
+		switch network {
+		case "tcp":
+			if addr != wantTCP {
+				return nil, fmt.Errorf("unexpected tcp dial addr %q", addr)
+			}
+			return baseDialer.DialContext(ctx, "tcp", realTCP)
+		case "udp":
+			if addr != wantUDP {
+				return nil, fmt.Errorf("unexpected udp dial addr %q", addr)
+			}
+			return baseDialer.DialContext(ctx, "udp", realUDP)
+		default:
+			return nil, fmt.Errorf("unexpected network %q", network)
+		}
+	}
+
+	shaping := DefaultShapingConfig()
+	shaping.JitterMaxMS = 0
+	client, err := NewClient(&Config{
+		ServerHost:  fakeHost,
+		TCPPort:     tcpPort,
+		UDPPort:     udpPort,
+		PSK:         psk,
+		PSKBase64:   pskStr,
+		Camouflage:  ModeTLS,
+		TLSSNI:      "www.example.com",
+		UDPMode:     UDPAuto,
+		Shaping:     shaping,
+		DialContext: customDial,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer client.Close()
+
+	// 1. TCP through custom DialContext.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	conn, err := client.DialTCP(ctx, echoTCP)
+	if err != nil {
+		t.Fatalf("DialTCP: %v", err)
+	}
+	tcpMsg := []byte("custom-dialer-tcp-echo")
+	if _, err := conn.Write(tcpMsg); err != nil {
+		conn.Close()
+		t.Fatalf("TCP Write: %v", err)
+	}
+	_ = conn.CloseWrite()
+	gotTCP, err := io.ReadAll(conn)
+	_ = conn.Close()
+	if err != nil {
+		t.Fatalf("TCP ReadAll: %v", err)
+	}
+	if !bytes.Equal(gotTCP, tcpMsg) {
+		t.Fatalf("TCP mismatch: got %q want %q", gotTCP, tcpMsg)
+	}
+
+	// 2. Native UDP through custom DialContext.
+	pc, err := client.DialUDP(ctx)
+	if err != nil {
+		t.Fatalf("DialUDP: %v", err)
+	}
+	defer pc.Close()
+	initPort := pc.LocalAddr().(*net.UDPAddr).Port
+
+	udpMsg := []byte("custom-dialer-udp-echo")
+	if _, err := pc.WriteTo(udpMsg, udpDst); err != nil {
+		t.Fatalf("UDP WriteTo: %v", err)
+	}
+	_ = pc.SetReadDeadline(time.Now().Add(3 * time.Second))
+	buf := make([]byte, 2048)
+	n, _, err := pc.ReadFrom(buf)
+	if err != nil {
+		t.Fatalf("UDP ReadFrom: %v", err)
+	}
+	if !bytes.Equal(buf[:n], udpMsg) {
+		t.Fatalf("UDP mismatch: got %q want %q", buf[:n], udpMsg)
+	}
+
+	// 3. rotateNative must also invoke custom DialContext without net.ResolveUDPAddr.
+	pc.mu.Lock()
+	pc.useOverTCP = true
+	pc.nextNativeProbe = time.Now().Add(-1 * time.Second)
+	pc.mu.Unlock()
+
+	rotMsg := []byte("custom-dialer-udp-rotate")
+	if _, err := pc.WriteTo(rotMsg, udpDst); err != nil {
+		t.Fatalf("UDP rotate WriteTo: %v", err)
+	}
+	_ = pc.SetReadDeadline(time.Now().Add(3 * time.Second))
+	rn, _, err := pc.ReadFrom(buf)
+	if err != nil {
+		t.Fatalf("UDP rotate ReadFrom: %v", err)
+	}
+	if !bytes.Equal(buf[:rn], rotMsg) {
+		t.Fatalf("UDP rotate mismatch: got %q want %q", buf[:rn], rotMsg)
+	}
+	rotatedPort := pc.LocalAddr().(*net.UDPAddr).Port
+	if rotatedPort == initPort {
+		t.Fatalf("expected UDP source port rotation via custom DialContext (still %d)", initPort)
+	}
+
+	mu.Lock()
+	tcpCalls, udpCalls := 0, 0
+	for _, c := range calls {
+		if c.network == "tcp" && c.addr == wantTCP {
+			tcpCalls++
+		}
+		if c.network == "udp" && c.addr == wantUDP {
+			udpCalls++
+		}
+	}
+	mu.Unlock()
+	if tcpCalls < 1 || udpCalls < 2 {
+		t.Fatalf("expected >=1 tcp and >=2 udp (DialUDP + rotateNative) custom dial calls, got tcp=%d udp=%d (%+v)", tcpCalls, udpCalls, calls)
 	}
 }

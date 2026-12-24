@@ -19,7 +19,8 @@ type Options struct {
 	PSK        string `json:"psk"`
 	Camouflage string `json:"camouflage,omitempty"`
 	TLSSNI     string `json:"tls_sni,omitempty"`
-	UDPMode    string `json:"udp_mode,omitempty"`
+	UDPMode     string                                                              `json:"udp_mode,omitempty"`
+	DialContext func(ctx context.Context, network, addr string) (net.Conn, error) `json:"-"`
 }
 
 // Outbound is a native Mirage v2 outbound implementation for sing-box (no SOCKS5).
@@ -57,8 +58,9 @@ func NewOutbound(tag string, opts Options) (*Outbound, error) {
 		PSKBase64:  opts.PSK,
 		Camouflage: camo,
 		TLSSNI:     sni,
-		UDPMode:    udpMode,
-		Shaping:    mirage.DefaultShapingConfig(),
+		UDPMode:     udpMode,
+		Shaping:     mirage.DefaultShapingConfig(),
+		DialContext: opts.DialContext,
 	})
 	if err != nil {
 		return nil, err
@@ -80,4 +82,11 @@ func (o *Outbound) DialContext(ctx context.Context, network, destination string)
 
 func (o *Outbound) ListenPacket(ctx context.Context) (net.PacketConn, error) {
 	return o.client.DialUDP(ctx)
+}
+
+func (o *Outbound) Close() error {
+	if o.client == nil {
+		return nil
+	}
+	return o.client.Close()
 }

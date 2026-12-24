@@ -19,8 +19,9 @@ type Option struct {
 	PSK        string `proxy:"psk"`
 	Camouflage string `proxy:"camouflage,omitempty"`
 	SNI        string `proxy:"sni,omitempty"`
-	UDPMode    string `proxy:"udp-mode,omitempty"`
-	UDP        bool   `proxy:"udp,omitempty"`
+	UDPMode     string                                                              `proxy:"udp-mode,omitempty"`
+	UDP         bool                                                                `proxy:"udp,omitempty"`
+	DialContext func(ctx context.Context, network, addr string) (net.Conn, error) `proxy:"-" json:"-"`
 }
 
 // Adapter is a native Mirage v2 proxy adapter for Mihomo (Clash.Meta), with zero SOCKS5.
@@ -60,8 +61,9 @@ func NewAdapter(opt Option) (*Adapter, error) {
 		PSKBase64:  opt.PSK,
 		Camouflage: camo,
 		TLSSNI:     sni,
-		UDPMode:    udpMode,
-		Shaping:    mirage.DefaultShapingConfig(),
+		UDPMode:     udpMode,
+		Shaping:     mirage.DefaultShapingConfig(),
+		DialContext: opt.DialContext,
 	}
 	c, err := mirage.NewClient(cfg)
 	if err != nil {
@@ -86,4 +88,11 @@ func (a *Adapter) DialContext(ctx context.Context, targetAddr string) (net.Conn,
 
 func (a *Adapter) ListenPacketContext(ctx context.Context) (net.PacketConn, error) {
 	return a.client.DialUDP(ctx)
+}
+
+func (a *Adapter) Close() error {
+	if a.client == nil {
+		return nil
+	}
+	return a.client.Close()
 }

@@ -55,10 +55,73 @@ pub fn export_mihomo(cfg: &ClientConfig) -> Result<String> {
     ))
 }
 
+pub fn export_xray(cfg: &ClientConfig) -> Result<String> {
+    let u = MirageUri::from_client_config(cfg, None)?;
+    let udp_mode = udp_mode_str(u.udp_mode);
+    let doc = json!({
+        "outbounds": [
+            {
+                "tag": "mirage-out",
+                "protocol": "mirage",
+                "settings": {
+                    "address": u.host,
+                    "port": u.tcp_port,
+                    "udpPort": u.udp_port,
+                    "psk": u.psk,
+                    "camouflage": u.camouflage.as_str(),
+                    "sni": u.tls_sni,
+                    "udpMode": udp_mode
+                }
+            }
+        ]
+    });
+    Ok(serde_json::to_string_pretty(&doc).expect("valid JSON"))
+}
+
 fn udp_mode_str(mode: UdpMode) -> &'static str {
     match mode {
         UdpMode::Auto => "auto",
         UdpMode::Native => "native",
         UdpMode::OverTcp => "over_tcp",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{CamouflageMode, CipherPreference, PoolConfig, ShapingConfig, TunConfig};
+
+    #[test]
+    fn export_xray_valid_json_and_round_trip_fields() {
+        let psk = "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA";
+        let cfg = ClientConfig {
+            server_tcp: "203.0.113.42:30443".into(),
+            server_udp: Some("203.0.113.42:31443".into()),
+            psk: psk.into(),
+            camouflage: CamouflageMode::Printable,
+            tls_sni: "cdn.example.org".into(),
+            udp_mode: UdpMode::OverTcp,
+            max_clock_skew_secs: 60,
+            cipher: CipherPreference::Auto,
+            shaping: ShapingConfig::default(),
+            tun: TunConfig::default(),
+            pool: PoolConfig::default(),
+        };
+
+        let raw = export_xray(&cfg).expect("export_xray should succeed");
+        let parsed: serde_json::Value = serde_json::from_str(&raw).expect("valid JSON");
+        let outbounds = parsed["outbounds"].as_array().expect("outbounds array");
+        assert_eq!(outbounds.len(), 1);
+        let ob = &outbounds[0];
+        assert_eq!(ob["tag"], "mirage-out");
+        assert_eq!(ob["protocol"], "mirage");
+        let s = &ob["settings"];
+        assert_eq!(s["address"], "203.0.113.42");
+        assert_eq!(s["port"], 30443);
+        assert_eq!(s["udpPort"], 31443);
+        assert_eq!(s["psk"], psk);
+        assert_eq!(s["camouflage"], "printable");
+        assert_eq!(s["sni"], "cdn.example.org");
+        assert_eq!(s["udpMode"], "over_tcp");
     }
 }

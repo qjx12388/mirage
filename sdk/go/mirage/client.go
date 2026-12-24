@@ -173,9 +173,18 @@ func (c *Client) schedulePoolRefill() {
 }
 
 func (c *Client) openStream(ctx context.Context, flags byte, target TargetAddr) (*Conn, error) {
-	raw, err := c.dialer.DialContext(ctx, "tcp", c.cfg.TCPAddr())
+	var raw net.Conn
+	var err error
+	if c.cfg.DialContext != nil {
+		raw, err = c.cfg.DialContext(ctx, "tcp", c.cfg.TCPAddr())
+	} else {
+		raw, err = c.dialer.DialContext(ctx, "tcp", c.cfg.TCPAddr())
+	}
 	if err != nil {
 		return nil, err
+	}
+	if raw == nil {
+		return nil, errors.New("mirage: dialer returned nil conn")
 	}
 	if tc, ok := raw.(*net.TCPConn); ok {
 		_ = tc.SetNoDelay(true)
@@ -265,7 +274,7 @@ type PacketConn struct {
 	unansweredSince time.Time
 	nextNativeProbe time.Time
 
-	nativeConn *net.UDPConn
+	nativeConn net.Conn
 	serverUDP  *net.UDPAddr
 	uotConn    *Conn
 	replyCh    chan udpReply
@@ -299,17 +308,31 @@ func (c *Client) DialUDP(ctx context.Context) (*PacketConn, error) {
 		return pc, nil
 	}
 
-	serverUDP, err := net.ResolveUDPAddr("udp", c.cfg.UDPAddr())
-	if err != nil {
-		return nil, err
-	}
-	network := "udp6"
-	if serverUDP.IP.To4() != nil {
-		network = "udp4"
-	}
-	nativeConn, err := net.DialUDP(network, nil, serverUDP)
-	if err != nil {
-		return nil, err
+	var nativeConn net.Conn
+	var serverUDP *net.UDPAddr
+	if c.cfg.DialContext != nil {
+		var err error
+		nativeConn, err = c.cfg.DialContext(ctx, "udp", c.cfg.UDPAddr())
+		if err != nil {
+			return nil, err
+		}
+		if nativeConn == nil {
+			return nil, errors.New("mirage: dialer returned nil udp conn")
+		}
+	} else {
+		var err error
+		serverUDP, err = net.ResolveUDPAddr("udp", c.cfg.UDPAddr())
+		if err != nil {
+			return nil, err
+		}
+		network := "udp6"
+		if serverUDP.IP.To4() != nil {
+			network = "udp4"
+		}
+		nativeConn, err = net.DialUDP(network, nil, serverUDP)
+		if err != nil {
+			return nil, err
+		}
 	}
 	pc.nativeConn = nativeConn
 	pc.serverUDP = serverUDP
@@ -358,7 +381,7 @@ func (p *PacketConn) ensureUoT(ctx context.Context) error {
 	return nil
 }
 
-func (p *PacketConn) nativeRecvLoop(conn *net.UDPConn) {
+func (p *PacketConn) nativeRecvLoop(conn net.Conn) {
 	buf := make([]byte, 65535)
 	for {
 		n, err := conn.Read(buf)
@@ -477,12 +500,23 @@ func (p *PacketConn) WriteToTarget(payload []byte, target TargetAddr) (int, erro
 	serverUDP := p.serverUDP
 	p.mu.Unlock()
 
-	if rotateNative && serverUDP != nil {
-		network := "udp6"
-		if serverUDP.IP.To4() != nil {
-			network = "udp4"
+	if rotateNative {
+		var newConn net.Conn
+		var err error
+		if p.client.cfg.DialContext != nil {
+			dialCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			newConn, err = p.client.cfg.DialContext(dialCtx, "udp", p.client.cfg.UDPAddr())
+			cancel()
+		} else if serverUDP != nil {
+			network := "udp6"
+			if serverUDP.IP.To4() != nil {
+				network = "udp4"
+			}
+			newConn, err = net.DialUDP(network, nil, serverUDP)
+		} else {
+			err = errors.New("mirage: no udp dialer available")
 		}
-		if newConn, err := net.DialUDP(network, nil, serverUDP); err == nil {
+		if err == nil && newConn != nil {
 			p.mu.Lock()
 			if p.closed {
 				p.mu.Unlock()

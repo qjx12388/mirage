@@ -1,6 +1,7 @@
 package mirage
 
 import (
+	"context"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -89,6 +90,10 @@ type Config struct {
 	Shaping          ShapingConfig
 	Pool             PoolConfig
 	Tag              string
+	// Optional custom transport dialer for TCP ("tcp") and native UDP ("udp").
+	// When set, DialUDP and native UDP rotation call DialContext directly
+	// without calling net.ResolveUDPAddr.
+	DialContext func(ctx context.Context, network, addr string) (net.Conn, error)
 }
 
 func (c *Config) TCPAddr() string {
