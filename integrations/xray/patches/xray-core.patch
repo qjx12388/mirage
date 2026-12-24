@@ -1,0 +1,23 @@
+diff --git a/core/creators.go b/core/creators.go
+index 0000000..0000000 100644
+--- a/core/creators.go
++++ b/core/creators.go
+@@ -20,3 +20,4 @@ import (
+ 	"github.com/xtls/xray-core/proxy/loopback"
+ 	"github.com/xtls/xray-core/proxy/masque"
++	"github.com/xtls/xray-core/proxy/mirage"
+ 	"github.com/xtls/xray-core/proxy/shadowsocks"
+@@ -76,3 +77,4 @@ var ProxyOutbounds = map[string]ProxyOutboundCreator{
+ 	serial.GetMessageType((*loopback.Config)(nil)):               outboundCreator(loopback.New),
+ 	serial.GetMessageType((*masque.ClientConfig)(nil)):           outboundCreator(masque.NewClient),
++	serial.GetMessageType((*mirage.ClientConfig)(nil)):           outboundCreator(mirage.NewClient),
+ 	serial.GetMessageType((*shadowsocks.ClientConfig)(nil)):      outboundCreator(shadowsocks.NewClient),
+diff --git a/infra/conf/xray.go b/infra/conf/xray.go
+index 0000000..0000000 100644
+--- a/infra/conf/xray.go
++++ b/infra/conf/xray.go
+@@ -56,3 +56,4 @@ var (
+ 		"hysteria":    func() interface{} { return new(HysteriaClientConfig) },
+ 		"masque":      func() interface{} { return new(MasqueClientConfig) },
++		"mirage":      func() interface{} { return new(MirageClientConfig) },
+ 		"dns":         func() interface{} { return new(DNSOutboundConfig) },
