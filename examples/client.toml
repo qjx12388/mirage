@@ -3,6 +3,12 @@
 
 server_tcp = "203.0.113.10:30443"
 server_udp = "203.0.113.10:30443"
+# Optional TCP + UDP destination port range rotation (pair with server iptables REDIRECT -> 30443)
+# Set multi_port = true to enable rotation across `ports`, or false to stay on server_tcp/server_udp.
+# When omitted, rotation is enabled automatically if `ports` is non-empty.
+# multi_port = false
+# ports = "30000-35000"
+# hop_interval_secs = 30
 psk = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
 
 # Must match server camouflage mode

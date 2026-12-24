@@ -315,19 +315,28 @@ type Conn struct {
 	wLenAE      cipher.AEAD
 	wSeq        uint64
 	wWire       []byte
+	wPending    []byte
+	wClosed     bool
 	shaper      sessionMorphProfile
 
-	readMu  sync.Mutex
-	rData   [32]byte
-	rLen    [32]byte
-	rDataAE cipher.AEAD
-	rLenAE  cipher.AEAD
-	rSeq    uint64
-	rWire   []byte
-	rLenBuf [frameLenPTLen]byte
-	rBody   []byte
-	readBuf []byte
-	eof     bool
+	readMu    sync.Mutex
+	rData     [32]byte
+	rLen      [32]byte
+	rDataAE   cipher.AEAD
+	rLenAE    cipher.AEAD
+	rSeq      uint64
+	rStage    uint8 // 0 = header, 1 = body
+	rHdr      [frameLenCTLen]byte
+	rHdrN     int
+	rWire     []byte
+	rWireN    int
+	rWireNeed int
+	rFType    byte
+	rPLen     int
+	rLenBuf   [frameLenPTLen]byte
+	rBody     []byte
+	readBuf   []byte
+	eof       bool
 }
 
 func newMirageConn(raw net.Conn, keys sessionKeys, suite byte, mode CamouflageMode, shaping ShapingConfig) (*Conn, error) {
@@ -459,13 +468,30 @@ func (c *Conn) encodeFrameLocked(ftype byte, payload []byte) error {
 	return nil
 }
 
+func (c *Conn) flushPendingLocked() error {
+	for len(c.wPending) > 0 {
+		n, err := c.raw.Write(c.wPending)
+		if n > 0 {
+			c.wPending = c.wPending[n:]
+		}
+		if err != nil {
+			return err
+		}
+	}
+	c.wPending = nil
+	return nil
+}
+
 func (c *Conn) writeFrameLocked(ftype byte, payload []byte) error {
+	if err := c.flushPendingLocked(); err != nil {
+		return err
+	}
 	c.wWire = c.wWire[:0]
 	if err := c.encodeFrameLocked(ftype, payload); err != nil {
 		return err
 	}
-	_, err := c.raw.Write(c.wWire)
-	return err
+	c.wPending = c.wWire
+	return c.flushPendingLocked()
 }
 
 func (c *Conn) writeConnect(target TargetAddr) error {
@@ -479,12 +505,21 @@ func (c *Conn) writeConnect(target TargetAddr) error {
 func (c *Conn) writeFrame(ftype byte, payload []byte) error {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
+	if c.wClosed {
+		return net.ErrClosed
+	}
 	return c.writeFrameLocked(ftype, payload)
 }
 
 func (c *Conn) Write(p []byte) (int, error) {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
+	if c.wClosed {
+		return 0, net.ErrClosed
+	}
+	if err := c.flushPendingLocked(); err != nil {
+		return 0, err
+	}
 	offset := 0
 	for offset < len(p) {
 		if c.shaper.isEarly() {
@@ -496,26 +531,59 @@ func (c *Conn) Write(p []byte) (int, error) {
 			}
 			chunkLen := c.shaper.nextChunkLen(len(p) - offset)
 			c.shaper.maybeJitter()
-			if err := c.writeFrameLocked(frameData, p[offset:offset+chunkLen]); err != nil {
+			c.wWire = c.wWire[:0]
+			if err := c.encodeFrameLocked(frameData, p[offset:offset+chunkLen]); err != nil {
 				return offset, err
 			}
+			// Advance offset once encoded into wPending so deadline retries do not duplicate plaintext.
 			offset += chunkLen
+			c.wPending = c.wWire
+			if err := c.flushPendingLocked(); err != nil {
+				return offset, err
+			}
 		} else {
 			c.wWire = c.wWire[:0]
 			batchStart := offset
 			for offset < len(p) && !c.shaper.isEarly() && len(c.wWire) < bulkBatchBytes {
 				chunkLen := c.shaper.nextChunkLen(len(p) - offset)
 				if err := c.encodeFrameLocked(frameData, p[offset:offset+chunkLen]); err != nil {
-					return batchStart, err
+					if len(c.wWire) == 0 {
+						return batchStart, err
+					}
+					c.wPending = c.wWire
+					if ferr := c.flushPendingLocked(); ferr != nil {
+						return offset, ferr
+					}
+					return offset, err
 				}
 				offset += chunkLen
 			}
-			if _, err := c.raw.Write(c.wWire); err != nil {
-				return batchStart, err
+			c.wPending = c.wWire
+			if err := c.flushPendingLocked(); err != nil {
+				return offset, err
 			}
 		}
 	}
 	return len(p), nil
+}
+
+func (c *Conn) readExactResumableLocked(dst []byte, pos *int, atBoundary bool) (bool, error) {
+	for *pos < len(dst) {
+		n, err := c.raw.Read(dst[*pos:])
+		if n > 0 {
+			*pos += n
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				if atBoundary && *pos == 0 {
+					return true, nil
+				}
+				return false, io.ErrUnexpectedEOF
+			}
+			return false, err
+		}
+	}
+	return false, nil
 }
 
 func (c *Conn) readFrame() (byte, []byte, bool, error) {
@@ -526,82 +594,84 @@ func (c *Conn) readFrame() (byte, []byte, bool, error) {
 
 func (c *Conn) readFrameLocked() (byte, []byte, bool, error) {
 	for {
+		if c.rStage == 0 {
+			hdrLen := frameLenCTLen
+			if c.mode == ModeTLS {
+				hdrLen = tlsRecordHeaderLen
+			}
+			eof, err := c.readExactResumableLocked(c.rHdr[:hdrLen], &c.rHdrN, true)
+			if err != nil || eof {
+				return 0, nil, eof, err
+			}
+			if c.mode == ModeTLS {
+				hdr := c.rHdr[:tlsRecordHeaderLen]
+				if hdr[0] != 0x17 || hdr[1] != 0x03 || hdr[2] != 0x03 {
+					return 0, nil, false, errors.New("mirage: expected TLS ApplicationData record")
+				}
+				recLen := int(binary.BigEndian.Uint16(hdr[3:5]))
+				if recLen > maxTLSFrameWire {
+					return 0, nil, false, errors.New("mirage: TLS ApplicationData exceeds max")
+				}
+				if recLen < frameLenPTLen+aeadTagLen {
+					return 0, nil, false, errors.New("mirage: TLS Mirage frame too short")
+				}
+				c.rWireNeed = recLen
+			} else {
+				nonce := seqToNonce(c.rSeq)
+				lenPT, err := c.rLenAE.Open(c.rLenBuf[:0], nonce[:], c.rHdr[:frameLenCTLen], nil)
+				if err != nil {
+					return 0, nil, false, err
+				}
+				c.rFType = lenPT[0]
+				c.rPLen = int(binary.BigEndian.Uint16(lenPT[1:3]))
+				padLen := int(binary.BigEndian.Uint16(lenPT[3:5]))
+				if c.rPLen > maxFramePayload || padLen > maxFramePad {
+					return 0, nil, false, errors.New("mirage: frame length out of bounds")
+				}
+				c.rWireNeed = c.rPLen + padLen + aeadTagLen
+			}
+			if cap(c.rWire) < c.rWireNeed {
+				c.rWire = make([]byte, c.rWireNeed)
+			} else {
+				c.rWire = c.rWire[:c.rWireNeed]
+			}
+			c.rWireN = 0
+			c.rStage = 1
+		}
+
+		eof, err := c.readExactResumableLocked(c.rWire[:c.rWireNeed], &c.rWireN, false)
+		if err != nil || eof {
+			return 0, nil, eof, err
+		}
+		// Reset incremental state only once a full frame has been read so read deadlines stay resumable.
+		c.rStage = 0
+		c.rHdrN = 0
+		c.rWireN = 0
+
 		nonce := seqToNonce(c.rSeq)
 		var ftype byte
-		var pLen int
 		var payload []byte
 		if c.mode == ModeTLS {
-			var hdr [tlsRecordHeaderLen]byte
-			if _, err := io.ReadFull(c.raw, hdr[:]); err != nil {
-				if errors.Is(err, io.EOF) {
-					return 0, nil, true, nil
-				}
-				return 0, nil, false, err
-			}
-			if hdr[0] != 0x17 || hdr[1] != 0x03 || hdr[2] != 0x03 {
-				return 0, nil, false, errors.New("mirage: expected TLS ApplicationData record")
-			}
-			recLen := int(binary.BigEndian.Uint16(hdr[3:5]))
-			if recLen > maxTLSFrameWire {
-				return 0, nil, false, errors.New("mirage: TLS ApplicationData exceeds max")
-			}
-			if recLen < frameLenPTLen+aeadTagLen {
-				return 0, nil, false, errors.New("mirage: TLS Mirage frame too short")
-			}
-			if cap(c.rWire) < recLen {
-				c.rWire = make([]byte, recLen)
-			} else {
-				c.rWire = c.rWire[:recLen]
-			}
-			if _, err := io.ReadFull(c.raw, c.rWire); err != nil {
-				return 0, nil, false, err
-			}
-			pt, err := c.rDataAE.Open(c.rBody[:0], nonce[:], c.rWire, hdr[:])
+			pt, err := c.rDataAE.Open(c.rBody[:0], nonce[:], c.rWire[:c.rWireNeed], c.rHdr[:tlsRecordHeaderLen])
 			if err != nil {
 				return 0, nil, false, err
 			}
 			c.rBody = pt
 			ftype = pt[0]
-			pLen = int(binary.BigEndian.Uint16(pt[1:3]))
+			pLen := int(binary.BigEndian.Uint16(pt[1:3]))
 			padLen := int(binary.BigEndian.Uint16(pt[3:5]))
 			if pLen > maxFramePayload || padLen > maxFramePad || frameLenPTLen+pLen+padLen != len(pt) {
 				return 0, nil, false, errors.New("mirage: frame length out of bounds")
 			}
 			payload = pt[frameLenPTLen : frameLenPTLen+pLen]
 		} else {
-			var encLenArr [frameLenCTLen]byte
-			if _, err := io.ReadFull(c.raw, encLenArr[:]); err != nil {
-				if errors.Is(err, io.EOF) {
-					return 0, nil, true, nil
-				}
-				return 0, nil, false, err
-			}
-			encLen := encLenArr[:]
-			lenPT, err := c.rLenAE.Open(c.rLenBuf[:0], nonce[:], encLen, nil)
-			if err != nil {
-				return 0, nil, false, err
-			}
-			ftype = lenPT[0]
-			pLen = int(binary.BigEndian.Uint16(lenPT[1:3]))
-			padLen := int(binary.BigEndian.Uint16(lenPT[3:5]))
-			if pLen > maxFramePayload || padLen > maxFramePad {
-				return 0, nil, false, errors.New("mirage: frame length out of bounds")
-			}
-			need := pLen + padLen + aeadTagLen
-			if cap(c.rWire) < need {
-				c.rWire = make([]byte, need)
-			} else {
-				c.rWire = c.rWire[:need]
-			}
-			if _, err := io.ReadFull(c.raw, c.rWire); err != nil {
-				return 0, nil, false, err
-			}
-			body, err := c.rDataAE.Open(c.rBody[:0], nonce[:], c.rWire, encLen)
+			body, err := c.rDataAE.Open(c.rBody[:0], nonce[:], c.rWire[:c.rWireNeed], c.rHdr[:frameLenCTLen])
 			if err != nil {
 				return 0, nil, false, err
 			}
 			c.rBody = body
-			payload = body[:pLen]
+			ftype = c.rFType
+			payload = body[:c.rPLen]
 		}
 
 		c.rSeq++
@@ -671,8 +741,20 @@ func (c *Conn) Read(p []byte) (int, error) {
 func (c *Conn) CloseWrite() error {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
+	if c.wClosed {
+		return c.flushPendingLocked()
+	}
+	if err := c.flushPendingLocked(); err != nil {
+		return err
+	}
+	c.wWire = c.wWire[:0]
+	if err := c.encodeFrameLocked(frameClose, nil); err != nil {
+		return err
+	}
 	// Keep outer TCP full-duplex like TLS close_notify; only send encrypted FrameType::Close.
-	return c.writeFrameLocked(frameClose, nil)
+	c.wClosed = true
+	c.wPending = c.wWire
+	return c.flushPendingLocked()
 }
 
 func (c *Conn) Close() error                       { return c.raw.Close() }

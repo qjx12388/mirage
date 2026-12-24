@@ -1056,3 +1056,493 @@ func TestCustomDialContextTCPAndNativeUDP(t *testing.T) {
 		t.Fatalf("expected >=1 tcp and >=2 udp (DialUDP + rotateNative) custom dial calls, got tcp=%d udp=%d (%+v)", tcpCalls, udpCalls, calls)
 	}
 }
+
+func TestPortRangeParsingURIRoundTripAndRotation(t *testing.T) {
+	ranges, err := ParsePortRanges("30000-35000, 36000")
+	if err != nil {
+		t.Fatalf("ParsePortRanges: %v", err)
+	}
+	if len(ranges) != 2 {
+		t.Fatalf("expected 2 ranges, got %d", len(ranges))
+	}
+	for _, bad := range []string{"", "0", "35000-30000", "30000,,30001", "70000", "abc"} {
+		if _, err := ParsePortRanges(bad); err == nil {
+			t.Fatalf("expected ParsePortRanges(%q) to fail", bad)
+		}
+	}
+
+	var psk [32]byte
+	for i := range psk {
+		psk[i] = byte(i + 1)
+	}
+	orig := &Config{
+		ServerHost:  "203.0.113.10",
+		TCPPort:     30443,
+		UDPPort:     30443,
+		Ports:       "30000-35000",
+		HopInterval: 30 * time.Second,
+		PSK:         psk,
+		Camouflage:  ModeTLS,
+		TLSSNI:      "www.example.com",
+		UDPMode:     UDPAuto,
+		Shaping:     DefaultShapingConfig(),
+	}
+	uri := orig.EncodeURI()
+	parsed, err := ParseURI(uri)
+	if err != nil {
+		t.Fatalf("ParseURI(%q): %v", uri, err)
+	}
+	if parsed.Ports != "30000-35000" || parsed.HopInterval != 30*time.Second {
+		t.Fatalf("URI round-trip mismatch: ports=%q hop=%v", parsed.Ports, parsed.HopInterval)
+	}
+
+	// Verify live TCP + timed UDP port hopping across a range redirected to the test Rust server.
+	echoTCP := startTCPEcho(t)
+	echoUDP := startUDPEcho(t)
+	udpDst, err := net.ResolveUDPAddr("udp", echoUDP)
+	if err != nil {
+		t.Fatalf("ResolveUDPAddr: %v", err)
+	}
+	bin := findRustBinary(t)
+	keyOut, err := exec.Command(bin, "keygen").Output()
+	if err != nil {
+		t.Fatalf("keygen failed: %v", err)
+	}
+	pskStr := strings.TrimSpace(string(keyOut))
+	srvPSK, err := DecodePSK(pskStr)
+	if err != nil {
+		t.Fatalf("DecodePSK: %v", err)
+	}
+	tcpPort, udpPort := startRustServer(t, ModeTLS, pskStr)
+
+	var mu sync.Mutex
+	tcpPorts := make(map[int]int)
+	udpPorts := make(map[int]int)
+	baseDialer := &net.Dialer{}
+	customDial := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, portStr, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, err
+		}
+		if host != "127.0.0.1" {
+			return nil, fmt.Errorf("unexpected host %q", host)
+		}
+		var p int
+		if _, err := fmt.Sscanf(portStr, "%d", &p); err != nil {
+			return nil, err
+		}
+		if p < 30000 || p > 35000 {
+			return nil, fmt.Errorf("dialed port %d outside 30000-35000", p)
+		}
+		mu.Lock()
+		if network == "tcp" {
+			tcpPorts[p]++
+			mu.Unlock()
+			return baseDialer.DialContext(ctx, "tcp", fmt.Sprintf("127.0.0.1:%d", tcpPort))
+		}
+		udpPorts[p]++
+		mu.Unlock()
+		return baseDialer.DialContext(ctx, "udp", fmt.Sprintf("127.0.0.1:%d", udpPort))
+	}
+
+	shaping := DefaultShapingConfig()
+	shaping.JitterMaxMS = 0
+	client, err := NewClient(&Config{
+		ServerHost:  "127.0.0.1",
+		TCPPort:     tcpPort,
+		UDPPort:     udpPort,
+		Ports:       "30000-35000",
+		HopInterval: 5 * time.Second,
+		PSK:         srvPSK,
+		PSKBase64:   pskStr,
+		Camouflage:  ModeTLS,
+		TLSSNI:      "www.example.com",
+		UDPMode:     UDPAuto,
+		Shaping:     shaping,
+		DialContext: customDial,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer client.Close()
+
+	for i := 0; i < 6; i++ {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		conn, err := client.DialTCP(ctx, echoTCP)
+		cancel()
+		if err != nil {
+			t.Fatalf("DialTCP[%d]: %v", i, err)
+		}
+		msg := []byte(fmt.Sprintf("hop-tcp-%d", i))
+		_, _ = conn.Write(msg)
+		_ = conn.CloseWrite()
+		got, err := io.ReadAll(conn)
+		_ = conn.Close()
+		if err != nil || !bytes.Equal(got, msg) {
+			t.Fatalf("TCP[%d] mismatch: got=%q err=%v", i, got, err)
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	pc, err := client.DialUDP(ctx)
+	if err != nil {
+		t.Fatalf("DialUDP: %v", err)
+	}
+	defer pc.Close()
+
+	buf := make([]byte, 2048)
+	for i := 0; i < 3; i++ {
+		if i > 0 {
+			pc.mu.Lock()
+			pc.nextHop = time.Now().Add(-1 * time.Second)
+			pc.mu.Unlock()
+		}
+		msg := []byte(fmt.Sprintf("hop-udp-%d", i))
+		if _, err := pc.WriteTo(msg, udpDst); err != nil {
+			t.Fatalf("UDP[%d] WriteTo: %v", i, err)
+		}
+		_ = pc.SetReadDeadline(time.Now().Add(3 * time.Second))
+		n, _, err := pc.ReadFrom(buf)
+		if err != nil || !bytes.Equal(buf[:n], msg) {
+			t.Fatalf("UDP[%d] mismatch: got=%q err=%v", i, buf[:n], err)
+		}
+	}
+	if err := pc.Close(); err != nil {
+		t.Fatalf("pc.Close: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(tcpPorts) < 2 {
+		t.Fatalf("expected >=2 distinct TCP ports across 6 dials, got %v", tcpPorts)
+	}
+	if len(udpPorts) < 2 {
+		t.Fatalf("expected >=2 distinct UDP ports across 2 hops, got %v", udpPorts)
+	}
+}
+
+func TestMultiPortToggleAndURI(t *testing.T) {
+	boolPtr := func(b bool) *bool { return &b }
+	var psk [32]byte
+	for i := range psk {
+		psk[i] = byte(i + 7)
+	}
+
+	// multi_port=true requires ports.
+	badCfg := &Config{
+		ServerHost: "203.0.113.10",
+		TCPPort:    30443,
+		MultiPort:  boolPtr(true),
+		PSK:        psk,
+		Camouflage: ModeTLS,
+		TLSSNI:     "www.example.com",
+		UDPMode:    UDPAuto,
+		Shaping:    DefaultShapingConfig(),
+	}
+	if err := badCfg.Validate(); err == nil {
+		t.Fatalf("expected Validate to reject multi_port=true without ports")
+	}
+
+	// multi_port=false ignores ports in URI round-trip and MultiPortEnabled().
+	offCfg := *badCfg
+	offCfg.MultiPort = boolPtr(false)
+	offCfg.Ports = "30000-35000"
+	if offCfg.MultiPortEnabled() {
+		t.Fatalf("expected MultiPortEnabled()==false when MultiPort=false")
+	}
+	if err := offCfg.Validate(); err != nil {
+		t.Fatalf("Validate(offCfg): %v", err)
+	}
+	parsedOff, err := ParseURI(offCfg.EncodeURI())
+	if err != nil {
+		t.Fatalf("ParseURI(offCfg): %v", err)
+	}
+	if parsedOff.MultiPort == nil || *parsedOff.MultiPort || parsedOff.Ports != "30000-35000" {
+		t.Fatalf("unexpected offCfg URI parse: multi_port=%v ports=%q", parsedOff.MultiPort, parsedOff.Ports)
+	}
+	if parsedOff.MultiPortEnabled() {
+		t.Fatalf("expected parsed offCfg MultiPortEnabled()==false")
+	}
+
+	// multi_port=1 without ports must be rejected by ParseURI.
+	baseURI := (&Config{
+		ServerHost: "203.0.113.10",
+		TCPPort:    30443,
+		PSK:        psk,
+		Camouflage: ModeTLS,
+		TLSSNI:     "www.example.com",
+		UDPMode:    UDPAuto,
+		Shaping:    DefaultShapingConfig(),
+	}).EncodeURI()
+	if _, err := ParseURI(baseURI + "&multi_port=1"); err == nil {
+		t.Fatalf("expected ParseURI to reject multi_port=1 without ports")
+	}
+
+	// Verify live client with MultiPort=false uses fixed ports even when Ports is set.
+	echoTCP := startTCPEcho(t)
+	echoUDP := startUDPEcho(t)
+	udpDst, err := net.ResolveUDPAddr("udp", echoUDP)
+	if err != nil {
+		t.Fatalf("ResolveUDPAddr: %v", err)
+	}
+	bin := findRustBinary(t)
+	keyOut, err := exec.Command(bin, "keygen").Output()
+	if err != nil {
+		t.Fatalf("keygen failed: %v", err)
+	}
+	pskStr := strings.TrimSpace(string(keyOut))
+	srvPSK, err := DecodePSK(pskStr)
+	if err != nil {
+		t.Fatalf("DecodePSK: %v", err)
+	}
+	tcpPort, udpPort := startRustServer(t, ModeTLS, pskStr)
+
+	var mu sync.Mutex
+	var dialedTCP, dialedUDP []string
+	baseDialer := &net.Dialer{}
+	customDial := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		mu.Lock()
+		if network == "tcp" {
+			dialedTCP = append(dialedTCP, addr)
+		} else {
+			dialedUDP = append(dialedUDP, addr)
+		}
+		mu.Unlock()
+		return baseDialer.DialContext(ctx, network, addr)
+	}
+
+	shaping := DefaultShapingConfig()
+	shaping.JitterMaxMS = 0
+	client, err := NewClient(&Config{
+		ServerHost:  "127.0.0.1",
+		TCPPort:     tcpPort,
+		UDPPort:     udpPort,
+		MultiPort:   boolPtr(false),
+		Ports:       "30000-35000",
+		HopInterval: 5 * time.Second,
+		PSK:         srvPSK,
+		PSKBase64:   pskStr,
+		Camouflage:  ModeTLS,
+		TLSSNI:      "www.example.com",
+		UDPMode:     UDPAuto,
+		Shaping:     shaping,
+		DialContext: customDial,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer client.Close()
+
+	for i := 0; i < 3; i++ {
+		conn, err := client.DialTCP(context.Background(), echoTCP)
+		if err != nil {
+			t.Fatalf("DialTCP[%d]: %v", i, err)
+		}
+		msg := []byte(fmt.Sprintf("fixed-tcp-%d", i))
+		_, _ = conn.Write(msg)
+		_ = conn.CloseWrite()
+		got, err := io.ReadAll(conn)
+		_ = conn.Close()
+		if err != nil || !bytes.Equal(got, msg) {
+			t.Fatalf("TCP[%d] mismatch: got=%q err=%v", i, got, err)
+		}
+	}
+
+	pc, err := client.DialUDP(context.Background())
+	if err != nil {
+		t.Fatalf("DialUDP: %v", err)
+	}
+	defer pc.Close()
+	buf := make([]byte, 2048)
+	for i := 0; i < 2; i++ {
+		if i > 0 {
+			pc.mu.Lock()
+			pc.nextHop = time.Now().Add(-1 * time.Second)
+			pc.mu.Unlock()
+		}
+		msg := []byte(fmt.Sprintf("fixed-udp-%d", i))
+		if _, err := pc.WriteTo(msg, udpDst); err != nil {
+			t.Fatalf("UDP[%d] WriteTo: %v", i, err)
+		}
+		_ = pc.SetReadDeadline(time.Now().Add(3 * time.Second))
+		n, _, err := pc.ReadFrom(buf)
+		if err != nil || !bytes.Equal(buf[:n], msg) {
+			t.Fatalf("UDP[%d] mismatch: got=%q err=%v", i, buf[:n], err)
+		}
+	}
+
+	wantTCP := fmt.Sprintf("127.0.0.1:%d", tcpPort)
+	wantUDP := fmt.Sprintf("127.0.0.1:%d", udpPort)
+	mu.Lock()
+	defer mu.Unlock()
+	for _, a := range dialedTCP {
+		if a != wantTCP {
+			t.Fatalf("expected fixed TCP %s, got %s", wantTCP, a)
+		}
+	}
+	if len(dialedUDP) != 1 || dialedUDP[0] != wantUDP {
+		t.Fatalf("expected single fixed UDP dial to %s (no hopping), got %v", wantUDP, dialedUDP)
+	}
+}
+
+type scriptedDeadlineConn struct {
+	net.Conn
+	mu             sync.Mutex
+	readChunks     []readStep
+	writeChunkSize int
+	failNextWrite  bool
+}
+
+type readStep struct {
+	n   int
+	err error
+}
+
+func (c *scriptedDeadlineConn) Read(p []byte) (int, error) {
+	c.mu.Lock()
+	if len(c.readChunks) > 0 {
+		step := c.readChunks[0]
+		c.readChunks = c.readChunks[1:]
+		c.mu.Unlock()
+		if step.n > 0 {
+			if step.n < len(p) {
+				p = p[:step.n]
+			}
+			n, err := c.Conn.Read(p)
+			if err != nil {
+				return n, err
+			}
+			return n, step.err
+		}
+		return 0, step.err
+	}
+	c.mu.Unlock()
+	return c.Conn.Read(p)
+}
+
+func (c *scriptedDeadlineConn) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	if c.failNextWrite {
+		c.failNextWrite = false
+		limit := c.writeChunkSize
+		c.mu.Unlock()
+		if limit > 0 && limit < len(p) {
+			n, _ := c.Conn.Write(p[:limit])
+			return n, os.ErrDeadlineExceeded
+		}
+		return 0, os.ErrDeadlineExceeded
+	}
+	c.mu.Unlock()
+	return c.Conn.Write(p)
+}
+
+func TestConnResumableReadWriteDeadlinesAndIdempotentCloseWrite(t *testing.T) {
+	shaping := DefaultShapingConfig()
+	shaping.JitterMaxMS = 0
+	shaping.ChaffProb = 0
+	for _, mode := range []CamouflageMode{ModeTLS, ModeNone} {
+		t.Run(string(mode), func(t *testing.T) {
+			var k1, k2, k3, k4 [32]byte
+			for i := 0; i < 32; i++ {
+				k1[i] = byte(i + 1)
+				k2[i] = byte(i + 33)
+				k3[i] = byte(i + 65)
+				k4[i] = byte(i + 97)
+			}
+			cRaw, sRaw := net.Pipe()
+			defer cRaw.Close()
+			defer sRaw.Close()
+
+			cScript := &scriptedDeadlineConn{
+				Conn:           cRaw,
+				writeChunkSize: 7,
+				failNextWrite:  true,
+				readChunks: []readStep{
+					{n: 2, err: os.ErrDeadlineExceeded}, // split inside header
+					{n: 3, err: os.ErrDeadlineExceeded}, // split again inside header/body
+					{n: 5, err: os.ErrDeadlineExceeded}, // split inside body
+				},
+			}
+			clientConn, err := newMirageConn(cScript, sessionKeys{c2sData: k1, c2sLen: k2, s2cData: k3, s2cLen: k4}, cipherAES256GCM, mode, shaping)
+			if err != nil {
+				t.Fatalf("newMirageConn client: %v", err)
+			}
+			serverConn, err := newMirageConn(sRaw, sessionKeys{c2sData: k3, c2sLen: k4, s2cData: k1, s2cLen: k2}, cipherAES256GCM, mode, shaping)
+			if err != nil {
+				t.Fatalf("newMirageConn server: %v", err)
+			}
+
+			sent := []byte("resumable-deadline-payload-0123456789-abcdefghijklmnopqrstuvwxyz")
+			serverDone := make(chan error, 1)
+			go func() {
+				buf := make([]byte, 256)
+				var got []byte
+				for {
+					n, rerr := serverConn.Read(buf)
+					if n > 0 {
+						got = append(got, buf[:n]...)
+					}
+					if errors.Is(rerr, io.EOF) {
+						break
+					}
+					if rerr != nil {
+						serverDone <- rerr
+						return
+					}
+				}
+				if !bytes.Equal(got, sent) {
+					serverDone <- fmt.Errorf("server got %q want %q", got, sent)
+					return
+				}
+				// Send reply back to client (whose reader hits 3 synthetic deadlines mid-frame).
+				if _, werr := serverConn.Write([]byte("reply-after-deadlines")); werr != nil {
+					serverDone <- werr
+					return
+				}
+				serverDone <- serverConn.CloseWrite()
+			}()
+
+			// First write hits a partial write + ErrDeadlineExceeded; retry remaining slice without duplicating plaintext.
+			off := 0
+			for off < len(sent) {
+				n, werr := clientConn.Write(sent[off:])
+				off += n
+				if werr != nil && !errors.Is(werr, os.ErrDeadlineExceeded) {
+					t.Fatalf("unexpected Write error: %v", werr)
+				}
+			}
+			// Idempotent CloseWrite must flush pending bytes and only emit one FrameType::Close.
+			if err := clientConn.CloseWrite(); err != nil {
+				t.Fatalf("CloseWrite #1: %v", err)
+			}
+			if err := clientConn.CloseWrite(); err != nil {
+				t.Fatalf("CloseWrite #2: %v", err)
+			}
+
+			var reply []byte
+			rbuf := make([]byte, 128)
+			for {
+				n, rerr := clientConn.Read(rbuf)
+				if n > 0 {
+					reply = append(reply, rbuf[:n]...)
+				}
+				if errors.Is(rerr, io.EOF) {
+					break
+				}
+				if errors.Is(rerr, os.ErrDeadlineExceeded) {
+					continue
+				}
+				if rerr != nil {
+					t.Fatalf("client Read error: %v", rerr)
+				}
+			}
+			if string(reply) != "reply-after-deadlines" {
+				t.Fatalf("reply mismatch: got %q", reply)
+			}
+			if err := <-serverDone; err != nil {
+				t.Fatalf("server error: %v", err)
+			}
+		})
+	}
+}

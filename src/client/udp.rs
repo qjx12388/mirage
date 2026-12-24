@@ -12,8 +12,8 @@ use tracing::{debug, info, trace, warn};
 use crate::Result;
 use crate::client::protect::bind_protected_udp;
 use crate::client::tcp::MirageTcpClient;
-use crate::config::{ShapingConfig, UdpMode};
-use crate::crypto::{SecretKey, UdpEpochCipherCache, random_bytes};
+use crate::config::{PortRange, ShapingConfig, UdpMode, pick_port};
+use crate::crypto::{SecretKey, UdpEpochCipherCache, random_bytes, random_range_u64};
 use crate::protocol::{
     FLAG_UDP_OVER_TCP, FrameType, MirageWriter, TargetAddr, UDP_DIR_C2S, UDP_DIR_S2C,
     UdpOverTcpPacket, UdpPacket, decode_udp_datagram_cached, encode_udp_datagram_cached,
@@ -41,6 +41,7 @@ struct FailoverState {
     unanswered_count: u32,
     unanswered_since: Option<Instant>,
     next_native_probe: Instant,
+    next_hop: Instant,
 }
 
 struct ClientUdpSession {
@@ -61,6 +62,8 @@ struct NatTables {
 
 pub struct MirageUdpClient {
     server_udp: SocketAddr,
+    port_ranges: Vec<PortRange>,
+    hop_interval: Duration,
     udp_cache: Arc<UdpEpochCipherCache>,
     udp_mode: UdpMode,
     max_clock_skew_secs: u64,
@@ -69,6 +72,7 @@ pub struct MirageUdpClient {
     tcp_client: Arc<MirageTcpClient>,
     native_socket: Arc<RwLock<Arc<UdpSocket>>>,
     socket_rotated: Arc<Notify>,
+    shutdown: CancellationToken,
     tun_peer: Option<Ipv4Addr>,
     dns_override: Option<SocketAddr>,
     failover_threshold: u32,
@@ -127,8 +131,46 @@ impl MirageUdpClient {
         native_recovery_interval: Duration,
         shutdown: CancellationToken,
     ) -> Result<Arc<Self>> {
-        let native_socket = Arc::new(RwLock::new(Arc::new(bind_protected_udp(
+        Self::with_port_rotation(
             server_udp,
+            Vec::new(),
+            Duration::from_secs(30),
+            psk,
+            udp_mode,
+            max_clock_skew_secs,
+            shaping,
+            outbound_iface,
+            tcp_client,
+            tun_peer,
+            dns_override,
+            failover_threshold,
+            failover_window,
+            native_recovery_interval,
+            shutdown,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_port_rotation(
+        server_udp: SocketAddr,
+        port_ranges: Vec<PortRange>,
+        hop_interval: Duration,
+        psk: Arc<SecretKey>,
+        udp_mode: UdpMode,
+        max_clock_skew_secs: u64,
+        shaping: ShapingConfig,
+        outbound_iface: Option<&str>,
+        tcp_client: Arc<MirageTcpClient>,
+        tun_peer: Option<Ipv4Addr>,
+        dns_override: Option<SocketAddr>,
+        failover_threshold: u32,
+        failover_window: Duration,
+        native_recovery_interval: Duration,
+        shutdown: CancellationToken,
+    ) -> Result<Arc<Self>> {
+        let initial_udp = pick_server_udp(server_udp, &port_ranges);
+        let native_socket = Arc::new(RwLock::new(Arc::new(bind_protected_udp(
+            initial_udp,
             outbound_iface,
         )?)));
         let udp_cache = Arc::new(UdpEpochCipherCache::new((*psk).clone()));
@@ -138,9 +180,12 @@ impl MirageUdpClient {
             UdpMode::Native | UdpMode::Auto => ActiveUdpTransport::Native,
         };
         let (uot_tx, uot_rx) = mpsc::channel::<Vec<u8>>(512);
+        let now = Instant::now();
 
         let client = Arc::new(Self {
             server_udp,
+            port_ranges,
+            hop_interval,
             udp_cache,
             udp_mode,
             max_clock_skew_secs,
@@ -149,6 +194,7 @@ impl MirageUdpClient {
             tcp_client,
             native_socket,
             socket_rotated,
+            shutdown: shutdown.clone(),
             tun_peer,
             dns_override,
             failover_threshold,
@@ -162,7 +208,8 @@ impl MirageUdpClient {
                 active: initial_active,
                 unanswered_count: 0,
                 unanswered_since: None,
-                next_native_probe: Instant::now() + native_recovery_interval,
+                next_native_probe: now + native_recovery_interval,
+                next_hop: now + jittered_hop(hop_interval),
             })),
             uot_tx,
             next_scope_id: AtomicU64::new(1), // 0 is reserved for TUN
@@ -217,7 +264,7 @@ impl MirageUdpClient {
     }
 
     pub async fn send_datagram(
-        &self,
+        self: &Arc<Self>,
         scope_id: u64,
         local_addr: SocketAddr,
         dst: TargetAddr,
@@ -273,12 +320,27 @@ impl MirageUdpClient {
 
         match self.udp_mode {
             UdpMode::Native => {
+                if !self.port_ranges.is_empty() {
+                    let do_hop = {
+                        let mut st = self.failover.lock().await;
+                        let now = Instant::now();
+                        if now >= st.next_hop {
+                            st.next_hop = now + jittered_hop(self.hop_interval);
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if do_hop {
+                        self.hop_native_socket(true).await;
+                    }
+                }
                 self.send_native(session_id, seq, effective_dst, payload)
                     .await
             }
             UdpMode::OverTcp => self.send_over_tcp(session_id, effective_dst, payload).await,
             UdpMode::Auto => {
-                let (send_native, send_tcp, rotate_socket) = {
+                let (send_native, send_tcp, rotate_socket, hop_socket) = {
                     let mut st = self.failover.lock().await;
                     let now = Instant::now();
                     match st.active {
@@ -295,33 +357,32 @@ impl MirageUdpClient {
                                 );
                                 st.active = ActiveUdpTransport::OverTcp;
                                 st.next_native_probe = now + self.native_recovery_interval;
-                                (false, true, false)
+                                (false, true, false, false)
                             } else {
-                                (true, false, false)
+                                let hop = !self.port_ranges.is_empty() && now >= st.next_hop;
+                                if hop {
+                                    st.next_hop = now + jittered_hop(self.hop_interval);
+                                }
+                                (true, false, false, hop)
                             }
                         }
                         ActiveUdpTransport::OverTcp => {
                             if now >= st.next_native_probe {
                                 st.next_native_probe = now + self.native_recovery_interval;
-                                (true, true, true)
+                                st.next_hop = now + jittered_hop(self.hop_interval);
+                                (true, true, true, false)
                             } else {
-                                (false, true, false)
+                                (false, true, false, false)
                             }
                         }
                     }
                 };
 
                 if rotate_socket {
-                    // Rotate ephemeral local port to escape 3-tuple residual UDP blocks (USENIX '25).
-                    match bind_protected_udp(self.server_udp, self.outbound_iface.as_deref()) {
-                        Ok(new_sock) => {
-                            *self.native_socket.write().await = Arc::new(new_sock);
-                            self.socket_rotated.notify_one();
-                        }
-                        Err(e) => {
-                            debug!("failed to rotate native UDP socket: {e}");
-                        }
-                    }
+                    // Rotate ephemeral local port (and destination port when configured) to escape residual UDP blocks.
+                    self.hop_native_socket(false).await;
+                } else if hop_socket {
+                    self.hop_native_socket(true).await;
                 }
                 if send_native {
                     let _ = self
@@ -334,6 +395,77 @@ impl MirageUdpClient {
                 }
                 Ok(())
             }
+        }
+    }
+
+    async fn hop_native_socket(self: &Arc<Self>, drain_old: bool) {
+        let dest = pick_server_udp(self.server_udp, &self.port_ranges);
+        match bind_protected_udp(dest, self.outbound_iface.as_deref()) {
+            Ok(new_sock) => {
+                let old_sock = {
+                    let mut guard = self.native_socket.write().await;
+                    std::mem::replace(&mut *guard, Arc::new(new_sock))
+                };
+                self.socket_rotated.notify_one();
+                if drain_old {
+                    let client = Arc::clone(self);
+                    let shutdown = self.shutdown.clone();
+                    tokio::spawn(async move {
+                        let _ = tokio::time::timeout(Duration::from_secs(3), async {
+                            let mut buf = vec![0u8; 65535];
+                            loop {
+                                tokio::select! {
+                                    _ = shutdown.cancelled() => break,
+                                    res = old_sock.recv(&mut buf) => {
+                                        let Ok(n) = res else { break };
+                                        client.handle_native_datagram(&buf[..n]).await;
+                                    }
+                                }
+                            }
+                        })
+                        .await;
+                    });
+                }
+            }
+            Err(e) => {
+                debug!("failed to rotate native UDP socket: {e}");
+            }
+        }
+    }
+
+    async fn handle_native_datagram(&self, raw: &[u8]) {
+        let now = unix_now();
+        let Ok((_nonce, pkt)) =
+            decode_udp_datagram_cached(&self.udp_cache, raw, now, self.max_clock_skew_secs)
+        else {
+            return;
+        };
+        if pkt.direction != UDP_DIR_S2C {
+            return;
+        }
+        let Ok((host, port)) = pkt.addr.to_host_port() else {
+            return;
+        };
+        let Ok(ip) = host.parse::<IpAddr>() else {
+            return;
+        };
+        // Reset failover state ONLY after session lookup and sliding-window replay check pass.
+        if self
+            .deliver_reply(
+                pkt.session_id,
+                SocketAddr::new(ip, port),
+                pkt.payload,
+                Some(pkt.seq),
+            )
+            .await
+        {
+            let mut st = self.failover.lock().await;
+            if st.active == ActiveUdpTransport::OverTcp && self.udp_mode == UdpMode::Auto {
+                info!("native UDP recovered; switching back from UDP-over-TCP");
+                st.active = ActiveUdpTransport::Native;
+            }
+            st.unanswered_count = 0;
+            st.unanswered_since = None;
         }
     }
 
@@ -450,37 +582,7 @@ impl MirageUdpClient {
                             continue;
                         }
                     };
-                    let now = unix_now();
-                    let Ok((_nonce, pkt)) = decode_udp_datagram_cached(&self.udp_cache, &buf[..n], now, self.max_clock_skew_secs) else {
-                        continue;
-                    };
-                    if pkt.direction != UDP_DIR_S2C {
-                        continue;
-                    }
-                    let Ok((host, port)) = pkt.addr.to_host_port() else {
-                        continue;
-                    };
-                    let Ok(ip) = host.parse::<IpAddr>() else {
-                        continue;
-                    };
-                    // Reset failover state ONLY after session lookup and sliding-window replay check pass.
-                    if self
-                        .deliver_reply(
-                            pkt.session_id,
-                            SocketAddr::new(ip, port),
-                            pkt.payload,
-                            Some(pkt.seq),
-                        )
-                        .await
-                    {
-                        let mut st = self.failover.lock().await;
-                        if st.active == ActiveUdpTransport::OverTcp && self.udp_mode == UdpMode::Auto {
-                            info!("native UDP recovered; switching back from UDP-over-TCP");
-                            st.active = ActiveUdpTransport::Native;
-                        }
-                        st.unanswered_count = 0;
-                        st.unanswered_since = None;
-                    }
+                    self.handle_native_datagram(&buf[..n]).await;
                 }
             }
         }
@@ -597,4 +699,17 @@ async fn send_uot_frame<W: tokio::io::AsyncWrite + Unpin>(
     pkt: &[u8],
 ) -> Result<()> {
     writer.write_frame(FrameType::UdpOverTcp, pkt).await
+}
+
+fn pick_server_udp(base: SocketAddr, ranges: &[PortRange]) -> SocketAddr {
+    let port = pick_port(ranges, base.port()).unwrap_or_else(|_| base.port());
+    SocketAddr::new(base.ip(), port)
+}
+
+fn jittered_hop(interval: Duration) -> Duration {
+    let base_ms = interval.as_millis().max(1000) as u64;
+    let delta = base_ms / 5;
+    let min_ms = base_ms.saturating_sub(delta).max(1000);
+    let max_ms = base_ms.saturating_add(delta);
+    Duration::from_millis(random_range_u64(min_ms, max_ms).unwrap_or(base_ms))
 }

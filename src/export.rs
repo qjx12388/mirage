@@ -11,27 +11,42 @@ pub fn export_uri(cfg: &ClientConfig) -> Result<String> {
 pub fn export_sing_box(cfg: &ClientConfig) -> Result<String> {
     let u = MirageUri::from_client_config(cfg, None)?;
     let udp_mode = udp_mode_str(u.udp_mode);
-    let doc = json!({
-        "outbounds": [
-            {
-                "type": "mirage",
-                "tag": "mirage-out",
-                "server": u.host,
-                "server_port": u.tcp_port,
-                "udp_port": u.udp_port,
-                "psk": u.psk,
-                "camouflage": u.camouflage.as_str(),
-                "tls_sni": u.tls_sni,
-                "udp_mode": udp_mode
-            }
-        ]
-    });
+    let mut ob = serde_json::Map::new();
+    ob.insert("type".into(), json!("mirage"));
+    ob.insert("tag".into(), json!("mirage-out"));
+    ob.insert("server".into(), json!(u.host));
+    ob.insert("server_port".into(), json!(u.tcp_port));
+    ob.insert("udp_port".into(), json!(u.udp_port));
+    if let Some(mp) = u.multi_port {
+        ob.insert("multi_port".into(), json!(mp));
+    }
+    if let Some(ports) = &u.ports {
+        ob.insert("ports".into(), json!(ports));
+    }
+    if let Some(hop) = u.hop_interval_secs {
+        ob.insert("hop_interval".into(), json!(hop));
+    }
+    ob.insert("psk".into(), json!(u.psk));
+    ob.insert("camouflage".into(), json!(u.camouflage.as_str()));
+    ob.insert("tls_sni".into(), json!(u.tls_sni));
+    ob.insert("udp_mode".into(), json!(udp_mode));
+    let doc = json!({ "outbounds": [ob] });
     Ok(serde_json::to_string_pretty(&doc).expect("valid JSON"))
 }
 
 pub fn export_mihomo(cfg: &ClientConfig) -> Result<String> {
     let u = MirageUri::from_client_config(cfg, None)?;
     let udp_mode = udp_mode_str(u.udp_mode);
+    let mut extra = String::new();
+    if let Some(mp) = u.multi_port {
+        extra.push_str(&format!("    multi-port: {mp}\n"));
+    }
+    if let Some(ports) = &u.ports {
+        extra.push_str(&format!("    ports: \"{ports}\"\n"));
+    }
+    if let Some(hop) = u.hop_interval_secs {
+        extra.push_str(&format!("    hop-interval: {hop}\n"));
+    }
     Ok(format!(
         "# Native Mihomo (Clash.Meta) outbound using sdk/go/adapters/mihomo\n\
          proxies:\n\
@@ -40,6 +55,7 @@ pub fn export_mihomo(cfg: &ClientConfig) -> Result<String> {
          \x20   server: \"{}\"\n\
          \x20   port: {}\n\
          \x20   udp-port: {}\n\
+         {}\
          \x20   psk: \"{}\"\n\
          \x20   camouflage: {}\n\
          \x20   sni: \"{}\"\n\
@@ -48,6 +64,7 @@ pub fn export_mihomo(cfg: &ClientConfig) -> Result<String> {
         u.host,
         u.tcp_port,
         u.udp_port,
+        extra,
         u.psk,
         u.camouflage.as_str(),
         u.tls_sni,
@@ -58,20 +75,29 @@ pub fn export_mihomo(cfg: &ClientConfig) -> Result<String> {
 pub fn export_xray(cfg: &ClientConfig) -> Result<String> {
     let u = MirageUri::from_client_config(cfg, None)?;
     let udp_mode = udp_mode_str(u.udp_mode);
+    let mut settings = serde_json::Map::new();
+    settings.insert("address".into(), json!(u.host));
+    settings.insert("port".into(), json!(u.tcp_port));
+    settings.insert("udpPort".into(), json!(u.udp_port));
+    if let Some(mp) = u.multi_port {
+        settings.insert("multiPort".into(), json!(mp));
+    }
+    if let Some(ports) = &u.ports {
+        settings.insert("ports".into(), json!(ports));
+    }
+    if let Some(hop) = u.hop_interval_secs {
+        settings.insert("hopInterval".into(), json!(hop));
+    }
+    settings.insert("psk".into(), json!(u.psk));
+    settings.insert("camouflage".into(), json!(u.camouflage.as_str()));
+    settings.insert("sni".into(), json!(u.tls_sni));
+    settings.insert("udpMode".into(), json!(udp_mode));
     let doc = json!({
         "outbounds": [
             {
                 "tag": "mirage-out",
                 "protocol": "mirage",
-                "settings": {
-                    "address": u.host,
-                    "port": u.tcp_port,
-                    "udpPort": u.udp_port,
-                    "psk": u.psk,
-                    "camouflage": u.camouflage.as_str(),
-                    "sni": u.tls_sni,
-                    "udpMode": udp_mode
-                }
+                "settings": settings
             }
         ]
     });
@@ -97,6 +123,9 @@ mod tests {
         let cfg = ClientConfig {
             server_tcp: "203.0.113.42:30443".into(),
             server_udp: Some("203.0.113.42:31443".into()),
+            multi_port: None,
+            ports: None,
+            hop_interval_secs: None,
             psk: psk.into(),
             camouflage: CamouflageMode::Printable,
             tls_sni: "cdn.example.org".into(),
@@ -123,5 +152,28 @@ mod tests {
         assert_eq!(s["camouflage"], "printable");
         assert_eq!(s["sni"], "cdn.example.org");
         assert_eq!(s["udpMode"], "over_tcp");
+        assert!(s.get("multiPort").is_none());
+        assert!(s.get("ports").is_none());
+        assert!(s.get("hopInterval").is_none());
+
+        let mut hopping = cfg;
+        hopping.multi_port = Some(false);
+        hopping.ports = Some("30000-35000".into());
+        hopping.hop_interval_secs = Some(30);
+
+        let sb: serde_json::Value = serde_json::from_str(&export_sing_box(&hopping).unwrap()).unwrap();
+        assert_eq!(sb["outbounds"][0]["multi_port"], false);
+        assert_eq!(sb["outbounds"][0]["ports"], "30000-35000");
+        assert_eq!(sb["outbounds"][0]["hop_interval"], 30);
+
+        let mh = export_mihomo(&hopping).unwrap();
+        assert!(mh.contains("multi-port: false"));
+        assert!(mh.contains("ports: \"30000-35000\""));
+        assert!(mh.contains("hop-interval: 30"));
+
+        let xr: serde_json::Value = serde_json::from_str(&export_xray(&hopping).unwrap()).unwrap();
+        assert_eq!(xr["outbounds"][0]["settings"]["multiPort"], false);
+        assert_eq!(xr["outbounds"][0]["settings"]["ports"], "30000-35000");
+        assert_eq!(xr["outbounds"][0]["settings"]["hopInterval"], 30);
     }
 }

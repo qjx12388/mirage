@@ -621,6 +621,9 @@ fn mirage_uri_export_and_import_round_trip() {
     let cfg = ClientConfig {
         server_tcp: "203.0.113.10:443".into(),
         server_udp: Some("203.0.113.10:8443".into()),
+        multi_port: None,
+        ports: None,
+        hop_interval_secs: None,
         psk: psk.clone(),
         camouflage: CamouflageMode::Tls,
         tls_sni: "cdn.example.com".into(),

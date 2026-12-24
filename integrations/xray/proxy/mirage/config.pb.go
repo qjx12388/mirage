@@ -31,6 +31,9 @@ type ClientConfig struct {
 	Sni           string                 `protobuf:"bytes,6,opt,name=sni,proto3" json:"sni,omitempty"`
 	UdpMode       string                 `protobuf:"bytes,7,opt,name=udp_mode,json=udpMode,proto3" json:"udp_mode,omitempty"`
 	Cipher        string                 `protobuf:"bytes,8,opt,name=cipher,proto3" json:"cipher,omitempty"`
+	Ports         string                 `protobuf:"bytes,9,opt,name=ports,proto3" json:"ports,omitempty"`
+	HopInterval   uint32                 `protobuf:"varint,10,opt,name=hop_interval,json=hopInterval,proto3" json:"hop_interval,omitempty"`
+	MultiPort     *bool                  `protobuf:"varint,11,opt,name=multi_port,json=multiPort,proto3,oneof" json:"multi_port,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -121,11 +124,32 @@ func (x *ClientConfig) GetCipher() string {
 	return ""
 }
 
+func (x *ClientConfig) GetPorts() string {
+	if x != nil {
+		return x.Ports
+	}
+	return ""
+}
+
+func (x *ClientConfig) GetHopInterval() uint32 {
+	if x != nil {
+		return x.HopInterval
+	}
+	return 0
+}
+
+func (x *ClientConfig) GetMultiPort() bool {
+	if x != nil && x.MultiPort != nil {
+		return *x.MultiPort
+	}
+	return false
+}
+
 var File_proxy_mirage_config_proto protoreflect.FileDescriptor
 
 const file_proxy_mirage_config_proto_rawDesc = "" +
 	"\n" +
-	"\x19proxy/mirage/config.proto\x12\x11xray.proxy.mirage\"\xce\x01\n" +
+	"\x19proxy/mirage/config.proto\x12\x11xray.proxy.mirage\"\xba\x02\n" +
 	"\fClientConfig\x12\x18\n" +
 	"\aaddress\x18\x01 \x01(\tR\aaddress\x12\x12\n" +
 	"\x04port\x18\x02 \x01(\rR\x04port\x12\x19\n" +
@@ -136,7 +160,13 @@ const file_proxy_mirage_config_proto_rawDesc = "" +
 	"camouflage\x12\x10\n" +
 	"\x03sni\x18\x06 \x01(\tR\x03sni\x12\x19\n" +
 	"\budp_mode\x18\a \x01(\tR\audpMode\x12\x16\n" +
-	"\x06cipher\x18\b \x01(\tR\x06cipherBU\n" +
+	"\x06cipher\x18\b \x01(\tR\x06cipher\x12\x14\n" +
+	"\x05ports\x18\t \x01(\tR\x05ports\x12!\n" +
+	"\fhop_interval\x18\n" +
+	" \x01(\rR\vhopInterval\x12\"\n" +
+	"\n" +
+	"multi_port\x18\v \x01(\bH\x00R\tmultiPort\x88\x01\x01B\r\n" +
+	"\v_multi_portBU\n" +
 	"\x15com.xray.proxy.mirageP\x01Z&github.com/xtls/xray-core/proxy/mirage\xaa\x02\x11Xray.Proxy.Mirageb\x06proto3"
 
 var (
@@ -168,6 +198,7 @@ func file_proxy_mirage_config_proto_init() {
 	if File_proxy_mirage_config_proto != nil {
 		return
 	}
+	file_proxy_mirage_config_proto_msgTypes[0].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{

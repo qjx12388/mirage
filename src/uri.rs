@@ -3,7 +3,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
 use crate::config::{
     CamouflageMode, CipherPreference, ClientConfig, PoolConfig, ShapingConfig, TunConfig, UdpMode,
-    decode_psk, validate_sni,
+    decode_psk, parse_port_ranges, validate_sni,
 };
 use crate::{MirageError, Result};
 
@@ -13,6 +13,9 @@ pub struct MirageUri {
     pub host: String,
     pub tcp_port: u16,
     pub udp_port: u16,
+    pub multi_port: Option<bool>,
+    pub ports: Option<String>,
+    pub hop_interval_secs: Option<u64>,
     pub camouflage: CamouflageMode,
     pub tls_sni: String,
     pub udp_mode: UdpMode,
@@ -36,6 +39,9 @@ impl MirageUri {
             host,
             tcp_port,
             udp_port,
+            multi_port: cfg.multi_port,
+            ports: cfg.ports.clone(),
+            hop_interval_secs: cfg.hop_interval_secs,
             camouflage: cfg.camouflage,
             tls_sni: cfg.tls_sni.clone(),
             udp_mode: cfg.udp_mode,
@@ -65,6 +71,17 @@ impl MirageUri {
         );
         if self.udp_port != self.tcp_port {
             s.push_str(&format!("&udp_port={}", self.udp_port));
+        }
+        if let Some(mp) = self.multi_port {
+            s.push_str(if mp { "&multi_port=1" } else { "&multi_port=0" });
+        }
+        if let Some(ports) = &self.ports
+            && !ports.is_empty()
+        {
+            s.push_str(&format!("&ports={}", percent_encode(ports)));
+        }
+        if let Some(hop) = self.hop_interval_secs {
+            s.push_str(&format!("&hop_interval={hop}"));
         }
         if let Some(tag) = &self.tag
             && !tag.is_empty()
@@ -96,6 +113,9 @@ impl MirageUri {
 
         let (host, tcp_port) = split_endpoint(host_port)?;
         let mut udp_port = tcp_port;
+        let mut multi_port: Option<bool> = None;
+        let mut ports: Option<String> = None;
+        let mut hop_interval_secs: Option<u64> = None;
         let mut camouflage = CamouflageMode::Tls;
         let mut tls_sni = "www.example.com".to_string();
         let mut udp_mode = UdpMode::Auto;
@@ -131,9 +151,41 @@ impl MirageUri {
                             .filter(|&p| p > 0)
                             .ok_or_else(|| MirageError::Config(format!("invalid udp_port '{val}'")))?;
                     }
+                    "multi_port" => {
+                        multi_port = Some(match val.trim().to_ascii_lowercase().as_str() {
+                            "1" | "true" | "on" => true,
+                            "0" | "false" | "off" => false,
+                            other => {
+                                return Err(MirageError::Config(format!(
+                                    "invalid multi_port '{other}' (expected 1/0/true/false/on/off)"
+                                )));
+                            }
+                        });
+                    }
+                    "ports" => {
+                        let _ = parse_port_ranges(&val)?;
+                        ports = Some(val);
+                    }
+                    "hop_interval" => {
+                        let sec = val
+                            .parse::<u64>()
+                            .ok()
+                            .filter(|s| (5..=3600).contains(s))
+                            .ok_or_else(|| {
+                                MirageError::Config(format!(
+                                    "invalid hop_interval '{val}' (must be in [5, 3600])"
+                                ))
+                            })?;
+                        hop_interval_secs = Some(sec);
+                    }
                     _ => {} // Ignore unknown forward-compatible query params.
                 }
             }
+        }
+        if multi_port == Some(true) && ports.is_none() {
+            return Err(MirageError::Config(
+                "multi_port is true but 'ports' query parameter is missing".into(),
+            ));
         }
         validate_sni(&tls_sni)?;
 
@@ -142,6 +194,9 @@ impl MirageUri {
             host,
             tcp_port,
             udp_port,
+            multi_port,
+            ports,
+            hop_interval_secs,
             camouflage,
             tls_sni,
             udp_mode,
@@ -175,6 +230,9 @@ impl MirageUri {
         ClientConfig {
             server_tcp,
             server_udp,
+            multi_port: self.multi_port,
+            ports: self.ports.clone(),
+            hop_interval_secs: self.hop_interval_secs,
             psk: self.psk.clone(),
             camouflage: self.camouflage,
             tls_sni: self.tls_sni.clone(),
@@ -287,6 +345,9 @@ mod tests {
                 host: "203.0.113.10".into(),
                 tcp_port: 443,
                 udp_port: 443,
+                multi_port: Some(true),
+                ports: Some("30000-35000".into()),
+                hop_interval_secs: Some(30),
                 camouflage: CamouflageMode::Tls,
                 tls_sni: "cdn.example.com".into(),
                 udp_mode: UdpMode::Auto,
@@ -297,6 +358,9 @@ mod tests {
                 host: "2001:db8::1".into(),
                 tcp_port: 8443,
                 udp_port: 9443,
+                multi_port: Some(false),
+                ports: Some("30000-35000".into()),
+                hop_interval_secs: None,
                 camouflage: CamouflageMode::Printable,
                 tls_sni: "www.example.org".into(),
                 udp_mode: UdpMode::OverTcp,
@@ -307,6 +371,9 @@ mod tests {
                 host: "edge.example.net".into(),
                 tcp_port: 443,
                 udp_port: 443,
+                multi_port: None,
+                ports: None,
+                hop_interval_secs: None,
                 camouflage: CamouflageMode::None,
                 tls_sni: "www.example.com".into(),
                 udp_mode: UdpMode::Native,
@@ -329,6 +396,14 @@ mod tests {
         assert!(MirageUri::parse("mirage://badpsk@1.2.3.4:443").is_err());
         let psk = generate_psk().unwrap();
         assert!(MirageUri::parse(&format!("mirage://{psk}@1.2.3.4:443?camo=bogus")).is_err());
+        assert!(MirageUri::parse(&format!("mirage://{psk}@1.2.3.4:443?multi_port=1")).is_err());
+        assert!(MirageUri::parse(&format!("mirage://{psk}@1.2.3.4:443?multi_port=maybe")).is_err());
+        assert_eq!(
+            MirageUri::parse(&format!("mirage://{psk}@1.2.3.4:443?multi_port=off"))
+                .unwrap()
+                .multi_port,
+            Some(false)
+        );
     }
 
     #[test]
@@ -343,6 +418,9 @@ mod tests {
         let cfg = ClientConfig {
             server_tcp: "203.0.113.10:443".into(),
             server_udp: None,
+            multi_port: None,
+            ports: None,
+            hop_interval_secs: None,
             psk: std_psk,
             camouflage: CamouflageMode::Tls,
             tls_sni: "www.example.com".into(),
@@ -376,6 +454,9 @@ mod tests {
         let cfg = ClientConfig {
             server_tcp: "203.0.113.10:443".into(),
             server_udp: Some("198.51.100.20:443".into()),
+            multi_port: None,
+            ports: None,
+            hop_interval_secs: None,
             psk: psk.clone(),
             camouflage: CamouflageMode::Tls,
             tls_sni: "www.example.com".into(),

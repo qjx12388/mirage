@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"strings"
+	"time"
 
 	"github.com/mirage-protocol/mirage-go/mirage"
 )
@@ -16,6 +17,9 @@ type Settings struct {
 	Address     string                                                            `json:"address"`
 	Port        uint16                                                            `json:"port"`
 	UDPPort     uint16                                                            `json:"udpPort,omitempty"`
+	MultiPort   *bool                                                             `json:"multiPort,omitempty"`
+	Ports       string                                                            `json:"ports,omitempty"`
+	HopInterval int                                                               `json:"hopInterval,omitempty"`
 	PSK         string                                                            `json:"psk"`
 	Camouflage  string                                                            `json:"camouflage,omitempty"`
 	SNI         string                                                            `json:"sni,omitempty"`
@@ -60,6 +64,9 @@ func NewAdapter(s Settings) (*Adapter, error) {
 		ServerHost:  s.Address,
 		TCPPort:     s.Port,
 		UDPPort:     udpPort,
+		MultiPort:   s.MultiPort,
+		Ports:       s.Ports,
+		HopInterval: time.Duration(s.HopInterval) * time.Second,
 		PSK:         psk,
 		PSKBase64:   s.PSK,
 		Camouflage:  camo,

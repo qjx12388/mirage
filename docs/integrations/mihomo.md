@@ -43,7 +43,7 @@ Native Mirage v2 (`type: mirage`) integration for **MetaCubeX/mihomo** and analy
 
 ### Files in `integrations/mihomo/`
 
-- [`outbound_mirage.go`](../../integrations/mihomo/outbound_mirage.go) — copied to `adapter/outbound/mirage.go`. Embeds `*Base` and wraps `github.com/mirage-protocol/mirage-go/adapters/mihomo`, embedding `BasicOption` and `mirageadapter.Option`. Wires `outbound.dialer.DialContext` into `adapterOpt.DialContext` (disabling `tfo` for UDP), calls `m.ResolveUDP(ctx, metadata)` in `ListenPacketContext`, exposes `SupportUOT()` for `auto` / `over_tcp` when `udp: true`, forwards `DialerProxy` in `ProxyInfo()`, and delegates `Close()`.
+- [`outbound_mirage.go`](../../integrations/mihomo/outbound_mirage.go) — copied to `adapter/outbound/mirage.go`. Embeds `*Base` and wraps `github.com/mirage-protocol/mirage-go/adapters/mihomo`, embedding `BasicOption` and `mirageadapter.Option`. Wires `outbound.dialer.DialContext` into `adapterOpt.DialContext` (disabling `tfo` for UDP), calls `m.ResolveUDP(ctx, metadata)` in `ListenPacketContext`, returns `false` from `SupportUOT()` (Mirage runs UDP-over-TCP natively inside `ListenPacketContext`, not sing-box's `sp.udp-over-tcp.arpa` over `DialContext`), forwards `DialerProxy` in `ProxyInfo()`, and delegates `Close()`.
 - [`mihomo.patch`](../../integrations/mihomo/mihomo.patch) — minimal diff against `af0c8cd6fe314e01cad8bb6bfbe3df717262a1a0` adding `C.Mirage` in `constant/adapters.go` and `case "mirage":` in `adapter/parser.go`.
 - [`apply.sh`](../../integrations/mihomo/apply.sh) — copies `outbound_mirage.go`, applies `mihomo.patch` (idempotently), bumps `go.mod` to `go 1.24`, adds `require`/`replace` for `github.com/mirage-protocol/mirage-go`, and optionally runs `go mod tidy`.
 
@@ -78,6 +78,10 @@ proxies:
     server: "203.0.113.10"
     port: 30443
     udp-port: 30443
+    # Optional TCP + UDP destination port range rotation (requires server REDIRECT -> 30443)
+    # multi-port: false  # true = require `ports`, false = force fixed port/udp-port, omit = auto
+    # ports: "30000-35000"
+    # hop-interval: 30
     psk: "<BASE64URL_32BYTE_PSK>"
     camouflage: tls
     sni: "www.example.com"
@@ -116,7 +120,13 @@ Based on `clash-verge-rev/clash-verge-rev` commit `bebdeb44c817111de0faa48abe813
 - **Service Mode SHA-256 verification:** `src-tauri/src/core/service.rs:506–590` (`install_service`, `stage_approved_core`, `ensure_approved_core`) computes `clash_verge_service_ipc::management::sha256_file` and compares it against the service's approved `CoreRequirement`. On Windows, `src-tauri/packages/windows/installer.nsi:715–716,1048–1050` invokes `clash-verge-service-install.exe --install-core "$INSTDIR\verge-mihomo.exe" --sha256 "${MIHOMO_SHA256}"`.
 
 **To run Mirage in Clash Verge Rev:**
-1. **Quick test (no app rebuild):** copy the patched `mihomo` binary to `<data_dir>/io.github.clash-verge-rev.clash-verge-rev-cores/verge-mihomo-alpha` (with `.exe` on Windows, `chmod +x` on Unix) and select **Mihomo Alpha** in Settings (if Service Mode is enabled, approve/re-stage the core so the service SHA-256 matches). Note that `IVerge::VALID_CLASH_CORES` does not accept custom names like `verge-mihomo-mirage`.
+1. **Quick test (no app rebuild):** copy the patched `mihomo` binary to `<data_dir>/io.github.clash-verge-rev.clash-verge-rev-cores/verge-mihomo-alpha` (with `.exe` on Windows, `chmod +x` on Unix) and select **Mihomo Alpha** in Settings. If Service Mode is enabled, stage the updated core into the privileged helper with its SHA-256 digest:
+   ```bash
+   sudo "/Applications/Clash Verge.app/Contents/Resources/resources/clash-verge-service-install" \
+     --install-core "/Applications/Clash Verge.app/Contents/MacOS/verge-mihomo-alpha" \
+     --sha256 "$(shasum -a 256 '/Applications/Clash Verge.app/Contents/MacOS/verge-mihomo-alpha' | awk '{print $1}')"
+   ```
+   (Without `--install-core`, Service Mode silently keeps running the previously approved copy in `/Library/Application Support/clash-verge-service/cores/`.) Note that `IVerge::VALID_CLASH_CORES` does not accept custom names like `verge-mihomo-mirage`.
 2. **Custom bundled build:** place the built binary at `src-tauri/sidecar/verge-mihomo-<rustc-host-triple>[.exe]` (e.g., `verge-mihomo-aarch64-apple-darwin`, `verge-mihomo-x86_64-unknown-linux-gnu`, `verge-mihomo-x86_64-pc-windows-msvc.exe`) before running the Tauri build (do not pass `FORCE` to `scripts/build/prebuild.mjs`, or it will overwrite the custom sidecar). On Windows installers, update `MIHOMO_SHA256` to match.
 
 ### Optional Changes for Native `mirage://` URI Import in Clash Verge Rev

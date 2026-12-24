@@ -11,7 +11,9 @@ use tracing::debug;
 
 use crate::Result;
 use crate::client::protect::connect_protected_tcp;
-use crate::config::{CamouflageMode, CipherPreference, PoolConfig, ShapingConfig};
+use crate::config::{
+    CamouflageMode, CipherPreference, PoolConfig, PortRange, ShapingConfig, pick_port,
+};
 use crate::crypto::{SecretKey, random_range_u64};
 use crate::protocol::{
     FLAG_POOLED_TCP, FLAG_TCP_STREAM, MirageReader, MirageWriter, TargetAddr, build_client_init,
@@ -40,6 +42,7 @@ struct TcpPool {
 
 pub struct MirageTcpClient {
     server_addr: SocketAddr,
+    port_ranges: Vec<PortRange>,
     psk: Arc<SecretKey>,
     camouflage: CamouflageMode,
     tls_sni: String,
@@ -60,6 +63,7 @@ impl MirageTcpClient {
     ) -> Self {
         Self {
             server_addr,
+            port_ranges: Vec::new(),
             psk,
             camouflage,
             tls_sni,
@@ -73,6 +77,17 @@ impl MirageTcpClient {
     pub fn with_cipher(mut self, cipher: CipherPreference) -> Self {
         self.cipher = cipher;
         self
+    }
+
+    pub fn with_port_ranges(mut self, ranges: Vec<PortRange>) -> Self {
+        self.port_ranges = ranges;
+        self
+    }
+
+    fn next_server_addr(&self) -> SocketAddr {
+        let port = pick_port(&self.port_ranges, self.server_addr.port())
+            .unwrap_or_else(|_| self.server_addr.port());
+        SocketAddr::new(self.server_addr.ip(), port)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -111,6 +126,33 @@ impl MirageTcpClient {
         pool_cfg: PoolConfig,
         shutdown: CancellationToken,
     ) -> Arc<Self> {
+        Self::with_pool_cipher_and_ports(
+            server_addr,
+            Vec::new(),
+            psk,
+            camouflage,
+            tls_sni,
+            cipher,
+            shaping,
+            outbound_iface,
+            pool_cfg,
+            shutdown,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_pool_cipher_and_ports(
+        server_addr: SocketAddr,
+        port_ranges: Vec<PortRange>,
+        psk: Arc<SecretKey>,
+        camouflage: CamouflageMode,
+        tls_sni: String,
+        cipher: CipherPreference,
+        shaping: ShapingConfig,
+        outbound_iface: Option<String>,
+        pool_cfg: PoolConfig,
+        shutdown: CancellationToken,
+    ) -> Arc<Self> {
         let pool = if pool_cfg.min_idle > 0 {
             Some(Arc::new(TcpPool {
                 cfg: pool_cfg,
@@ -127,6 +169,7 @@ impl MirageTcpClient {
         };
         Arc::new(Self {
             server_addr,
+            port_ranges,
             psk,
             camouflage,
             tls_sni,
@@ -149,9 +192,10 @@ impl MirageTcpClient {
     }
 
     async fn open_direct_stream(&self, flags: u8, target: TargetAddr) -> Result<MirageStreamPair> {
+        let dest = self.next_server_addr();
         let mut stream = tokio::time::timeout(
             Duration::from_secs(10),
-            connect_protected_tcp(self.server_addr, self.outbound_iface.as_deref()),
+            connect_protected_tcp(dest, self.outbound_iface.as_deref()),
         )
         .await
         .map_err(|_| crate::MirageError::Protocol("connect timeout".into()))??;
@@ -201,6 +245,7 @@ impl MirageTcpClient {
         }
         let pool = Arc::clone(pool);
         let server_addr = self.server_addr;
+        let port_ranges = self.port_ranges.clone();
         let psk = Arc::clone(&self.psk);
         let camouflage = self.camouflage;
         let tls_sni = self.tls_sni.clone();
@@ -241,7 +286,8 @@ impl MirageTcpClient {
                 shaping,
                 outbound_iface,
             )
-            .with_cipher(cipher);
+            .with_cipher(cipher)
+            .with_port_ranges(port_ranges);
             while needed > 0 && !pool.shutdown.is_cancelled() {
                 match helper
                     .open_direct_stream(FLAG_POOLED_TCP, TargetAddr::None)

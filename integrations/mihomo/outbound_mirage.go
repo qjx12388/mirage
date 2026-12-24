@@ -41,13 +41,11 @@ func (m *Mirage) ListenPacketContext(ctx context.Context, metadata *C.Metadata) 
 	return NewPacketConn(pc, m), nil
 }
 
-// SupportUOT implements C.ProxyAdapter
+// SupportUOT implements C.ProxyAdapter.
+// Mirage handles UDP-over-TCP internally inside ListenPacketContext rather than
+// sing-box's sp.udp-over-tcp.arpa protocol over DialContext.
 func (m *Mirage) SupportUOT() bool {
-	if !m.udp {
-		return false
-	}
-	mode := strings.ToLower(strings.TrimSpace(m.option.UDPMode))
-	return mode == "" || mode == "auto" || mode == "over_tcp"
+	return false
 }
 
 // ProxyInfo implements C.ProxyAdapter

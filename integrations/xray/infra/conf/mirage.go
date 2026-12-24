@@ -10,9 +10,12 @@ import (
 // (matching `mirage export --format xray`).
 type MirageClientConfig struct {
 	Address    string `json:"address"`
-	Port       uint16 `json:"port"`
-	UDPPort    uint16 `json:"udpPort,omitempty"`
-	PSK        string `json:"psk"`
+	Port        uint16 `json:"port"`
+	UDPPort     uint16 `json:"udpPort,omitempty"`
+	MultiPort   *bool  `json:"multiPort,omitempty"`
+	Ports       string `json:"ports,omitempty"`
+	HopInterval uint32 `json:"hopInterval,omitempty"`
+	PSK         string `json:"psk"`
 	Camouflage string `json:"camouflage,omitempty"`
 	SNI        string `json:"sni,omitempty"`
 	UDPMode    string `json:"udpMode,omitempty"`
@@ -35,10 +38,13 @@ func (c *MirageClientConfig) Build() (proto.Message, error) {
 		udpPort = c.Port
 	}
 	return &mirage.ClientConfig{
-		Address:    c.Address,
-		Port:       uint32(c.Port),
-		UdpPort:    uint32(udpPort),
-		Psk:        c.PSK,
+		Address:     c.Address,
+		Port:        uint32(c.Port),
+		UdpPort:     uint32(udpPort),
+		MultiPort:   c.MultiPort,
+		Ports:       c.Ports,
+		HopInterval: c.HopInterval,
+		Psk:         c.PSK,
 		Camouflage: c.Camouflage,
 		Sni:        c.SNI,
 		UdpMode:    c.UDPMode,

@@ -40,9 +40,12 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 	}
 	client, err := miragesb.NewOutbound(tag, miragesb.Options{
 		Server:     options.Server,
-		ServerPort: options.ServerPort,
-		UDPPort:    options.UDPPort,
-		PSK:        options.PSK,
+		ServerPort:  options.ServerPort,
+		UDPPort:     options.UDPPort,
+		MultiPort:   options.MultiPort,
+		Ports:       options.Ports,
+		HopInterval: options.HopInterval,
+		PSK:         options.PSK,
 		Camouflage: options.Camouflage,
 		TLSSNI:     options.TLSSNI,
 		UDPMode:    options.UDPMode,

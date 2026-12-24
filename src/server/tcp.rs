@@ -47,6 +47,7 @@ pub async fn run_tcp_server(
                 match res {
                     Ok((stream, peer)) => {
                         let _ = stream.set_nodelay(true);
+                        let _ = crate::client::protect::apply_tcp_keepalive_stream(&stream);
                         let cfg = Arc::clone(&cfg);
                         let psk = Arc::clone(&psk);
                         let replay = Arc::clone(&replay_cache);
@@ -135,7 +136,7 @@ async fn read_and_auth(
             if peek_buf.len() >= 3 && !is_tls_handshake_prefix(&peek_buf) {
                 return HandshakeResult::Probe(peek_buf);
             }
-            if !read_until_exact(stream, &mut peek_buf, TLS_RECORD_HEADER_LEN, Duration::from_millis(300)).await {
+            if !read_until_exact(stream, &mut peek_buf, TLS_RECORD_HEADER_LEN, Duration::from_millis(1500)).await {
                 return HandshakeResult::Probe(peek_buf);
             }
             if !is_tls_handshake_prefix(&peek_buf) {
@@ -146,7 +147,7 @@ async fn read_and_auth(
             if rec_len < 96 || total_needed > MAX_HANDSHAKE_WIRE {
                 return HandshakeResult::Probe(peek_buf);
             }
-            if !read_until_exact(stream, &mut peek_buf, total_needed, Duration::from_secs(2)).await {
+            if !read_until_exact(stream, &mut peek_buf, total_needed, Duration::from_secs(5)).await {
                 return HandshakeResult::Probe(peek_buf);
             }
             let Ok((inner, aad)) = unwrap_client_init(CamouflageMode::Tls, &peek_buf[..total_needed]) else {
@@ -190,7 +191,7 @@ async fn read_and_auth(
             if total_needed > MAX_HANDSHAKE_WIRE {
                 return HandshakeResult::Probe(peek_buf);
             }
-            if !read_until_exact(stream, &mut peek_buf, total_needed, Duration::from_secs(2)).await {
+            if !read_until_exact(stream, &mut peek_buf, total_needed, Duration::from_secs(5)).await {
                 return HandshakeResult::Probe(peek_buf);
             }
             let Ok((inner, aad)) = unwrap_client_init(cfg.camouflage, &peek_buf[..total_needed]) else {
@@ -311,6 +312,7 @@ async fn handle_tcp_tunnel(
             .await
             .map_err(|_| MirageError::Protocol("target connect timeout".into()))??;
     let _ = target.set_nodelay(true);
+    let _ = crate::client::protect::apply_tcp_keepalive_stream(&target);
 
     let (srv_wire, keys) = build_server_init(&parsed, psk, cfg.camouflage, cfg.cipher)?;
     stream.write_all(&srv_wire).await?;
@@ -432,6 +434,7 @@ async fn handle_pooled_tcp(
         }
     };
     let _ = target.set_nodelay(true);
+    let _ = crate::client::protect::apply_tcp_keepalive_stream(&target);
 
     pump_mirage_stream(target, m_reader, m_writer, Some(shutdown)).await
 }

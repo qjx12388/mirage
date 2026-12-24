@@ -76,10 +76,81 @@ type PoolConfig struct {
 	IdleTTL time.Duration
 }
 
+type PortRange struct {
+	Start uint16
+	End   uint16
+}
+
+func ParsePortRanges(spec string) ([]PortRange, error) {
+	trimmed := strings.TrimSpace(spec)
+	if trimmed == "" {
+		return nil, errors.New("mirage: ports specification cannot be empty")
+	}
+	parts := strings.Split(trimmed, ",")
+	if len(parts) > 64 {
+		return nil, errors.New("mirage: ports specification supports at most 64 ranges")
+	}
+	out := make([]PortRange, 0, len(parts))
+	for _, raw := range parts {
+		tok := strings.TrimSpace(raw)
+		if tok == "" {
+			return nil, fmt.Errorf("mirage: empty token in ports specification %q", spec)
+		}
+		var s, e int
+		var err error
+		if a, b, ok := strings.Cut(tok, "-"); ok {
+			s, err = strconv.Atoi(strings.TrimSpace(a))
+			if err != nil {
+				return nil, fmt.Errorf("mirage: invalid start port in %q", tok)
+			}
+			e, err = strconv.Atoi(strings.TrimSpace(b))
+			if err != nil {
+				return nil, fmt.Errorf("mirage: invalid end port in %q", tok)
+			}
+		} else {
+			s, err = strconv.Atoi(tok)
+			if err != nil {
+				return nil, fmt.Errorf("mirage: invalid port %q", tok)
+			}
+			e = s
+		}
+		if s < 1 || e < 1 || s > 65535 || e > 65535 || s > e {
+			return nil, fmt.Errorf("mirage: invalid port range %q (must satisfy 1 <= start <= end <= 65535)", tok)
+		}
+		out = append(out, PortRange{Start: uint16(s), End: uint16(e)})
+	}
+	return out, nil
+}
+
+func PickPort(ranges []PortRange, fallback uint16) uint16 {
+	var total int
+	for _, r := range ranges {
+		total += int(r.End-r.Start) + 1
+	}
+	if total <= 0 {
+		return fallback
+	}
+	idx, err := randomRangeInt(0, total-1)
+	if err != nil {
+		return fallback
+	}
+	for _, r := range ranges {
+		span := int(r.End-r.Start) + 1
+		if idx < span {
+			return r.Start + uint16(idx)
+		}
+		idx -= span
+	}
+	return fallback
+}
+
 type Config struct {
 	ServerHost       string
 	TCPPort          uint16
 	UDPPort          uint16
+	MultiPort        *bool
+	Ports            string
+	HopInterval      time.Duration
 	PSK              [32]byte
 	PSKBase64        string
 	Camouflage       CamouflageMode
@@ -106,6 +177,13 @@ func (c *Config) UDPAddr() string {
 		p = c.TCPPort
 	}
 	return net.JoinHostPort(c.ServerHost, strconv.Itoa(int(p)))
+}
+
+func (c *Config) MultiPortEnabled() bool {
+	if c.MultiPort != nil {
+		return *c.MultiPort
+	}
+	return strings.TrimSpace(c.Ports) != ""
 }
 
 func DecodePSK(encoded string) ([32]byte, error) {
@@ -155,6 +233,37 @@ func ParseURI(raw string) (*Config, error) {
 	udpPort := uint16(portNum)
 	q := u.Query()
 
+	var multiPort *bool
+	if v := q.Get("multi_port"); v != "" {
+		var b bool
+		switch strings.ToLower(strings.TrimSpace(v)) {
+		case "1", "true", "on":
+			b = true
+		case "0", "false", "off":
+			b = false
+		default:
+			return nil, fmt.Errorf("mirage: invalid multi_port %q (expected 1/0/true/false/on/off)", v)
+		}
+		multiPort = &b
+	}
+
+	ports := ""
+	if v := q.Get("ports"); v != "" {
+		if _, err := ParsePortRanges(v); err != nil {
+			return nil, err
+		}
+		ports = v
+	}
+
+	var hopInterval time.Duration
+	if v := q.Get("hop_interval"); v != "" {
+		sec, err := strconv.Atoi(v)
+		if err != nil || sec < 5 || sec > 3600 {
+			return nil, fmt.Errorf("mirage: invalid hop_interval %q (must be in [5, 3600])", v)
+		}
+		hopInterval = time.Duration(sec) * time.Second
+	}
+
 	camo := ModeTLS
 	if v := q.Get("camo"); v != "" {
 		switch strings.ToLower(v) {
@@ -200,6 +309,9 @@ func ParseURI(raw string) (*Config, error) {
 		ServerHost:       host,
 		TCPPort:          uint16(portNum),
 		UDPPort:          udpPort,
+		MultiPort:        multiPort,
+		Ports:            ports,
+		HopInterval:      hopInterval,
 		PSK:              psk,
 		PSKBase64:        base64.RawURLEncoding.EncodeToString(psk[:]),
 		Camouflage:       camo,
@@ -269,6 +381,17 @@ func (c *Config) Validate() error {
 	if c.TCPPort == 0 {
 		return errors.New("mirage: invalid tcp port 0")
 	}
+	if strings.TrimSpace(c.Ports) != "" {
+		if _, err := ParsePortRanges(c.Ports); err != nil {
+			return err
+		}
+	}
+	if c.MultiPort != nil && *c.MultiPort && strings.TrimSpace(c.Ports) == "" {
+		return errors.New("mirage: multi_port is true but ports is not configured")
+	}
+	if c.HopInterval != 0 && (c.HopInterval < 5*time.Second || c.HopInterval > time.Hour) {
+		return errors.New("mirage: hop_interval must be in [5s, 1h]")
+	}
 	switch c.Camouflage {
 	case ModeTLS, ModePrintable, ModeNone:
 	default:
@@ -322,6 +445,19 @@ func (c *Config) EncodeURI() string {
 		psk, host, c.TCPPort, camo, url.QueryEscape(c.TLSSNI), udpMode)
 	if c.UDPPort != 0 && c.UDPPort != c.TCPPort {
 		s += fmt.Sprintf("&udp_port=%d", c.UDPPort)
+	}
+	if c.MultiPort != nil {
+		if *c.MultiPort {
+			s += "&multi_port=1"
+		} else {
+			s += "&multi_port=0"
+		}
+	}
+	if strings.TrimSpace(c.Ports) != "" {
+		s += "&ports=" + url.QueryEscape(c.Ports)
+	}
+	if c.HopInterval > 0 {
+		s += fmt.Sprintf("&hop_interval=%d", int(c.HopInterval/time.Second))
 	}
 	if c.Tag != "" {
 		s += "#" + url.PathEscape(c.Tag)

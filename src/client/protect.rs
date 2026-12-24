@@ -1,10 +1,30 @@
 use std::net::{Ipv4Addr, SocketAddr};
 use std::process::Command;
+use std::time::Duration;
 
-use socket2::{Domain, Protocol, Socket, Type};
+use socket2::{Domain, Protocol, Socket, TcpKeepalive, Type};
 use tokio::net::{TcpSocket, TcpStream, UdpSocket};
 
 use crate::{MirageError, Result};
+
+pub fn apply_tcp_keepalive(socket: &Socket) -> std::io::Result<()> {
+    let keepalive = TcpKeepalive::new()
+        .with_time(Duration::from_secs(30))
+        .with_interval(Duration::from_secs(10));
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let keepalive = keepalive.with_retries(3);
+    socket.set_tcp_keepalive(&keepalive)
+}
+
+pub fn apply_tcp_keepalive_stream(stream: &TcpStream) -> std::io::Result<()> {
+    let sock_ref = socket2::SockRef::from(stream);
+    let keepalive = TcpKeepalive::new()
+        .with_time(Duration::from_secs(30))
+        .with_interval(Duration::from_secs(10));
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let keepalive = keepalive.with_retries(3);
+    sock_ref.set_tcp_keepalive(&keepalive)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DefaultRoute {
@@ -200,6 +220,7 @@ pub async fn connect_protected_tcp(
     }
     socket.set_tcp_nodelay(true)?;
     socket.set_keepalive(true)?;
+    let _ = apply_tcp_keepalive(&socket);
     socket.set_nonblocking(true)?;
 
     let std_stream: std::net::TcpStream = socket.into();

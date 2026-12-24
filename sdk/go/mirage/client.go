@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net"
 	"os"
+	"strconv"
 	"sync"
 	"syscall"
 	"time"
@@ -17,9 +18,10 @@ type idleSession struct {
 }
 
 type Client struct {
-	cfg      *Config
-	dialer   net.Dialer
-	udpCache *udpEpochCache
+	cfg        *Config
+	portRanges []PortRange
+	dialer     net.Dialer
+	udpCache   *udpEpochCache
 
 	poolMu        sync.Mutex
 	poolIdle      []idleSession
@@ -59,13 +61,101 @@ func NewClient(cfg *Config) (*Client, error) {
 	if err := cp.Validate(); err != nil {
 		return nil, err
 	}
+	var portRanges []PortRange
+	if cp.MultiPortEnabled() {
+		var err error
+		portRanges, err = ParsePortRanges(cp.Ports)
+		if err != nil {
+			return nil, err
+		}
+		if cp.HopInterval == 0 {
+			cp.HopInterval = 30 * time.Second
+		}
+	}
 	poolCtx, poolCancel := context.WithCancel(context.Background())
 	return &Client{
 		cfg:        &cp,
+		portRanges: portRanges,
+		dialer:     net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second},
 		udpCache:   newUDPEpochCache(cp.PSK),
 		poolCtx:    poolCtx,
 		poolCancel: poolCancel,
 	}, nil
+}
+
+func tuneTCPConn(conn net.Conn) {
+	cur := conn
+	for i := 0; i < 8 && cur != nil; i++ {
+		if tc, ok := cur.(*net.TCPConn); ok {
+			_ = tc.SetNoDelay(true)
+			_ = tc.SetKeepAlive(true)
+			_ = tc.SetKeepAlivePeriod(30 * time.Second)
+			return
+		}
+		if u, ok := cur.(interface{ NetConn() net.Conn }); ok {
+			next := u.NetConn()
+			if next == cur {
+				return
+			}
+			cur = next
+			continue
+		}
+		return
+	}
+}
+
+func (c *Client) pickTCPAddr() string {
+	p := PickPort(c.portRanges, c.cfg.TCPPort)
+	return net.JoinHostPort(c.cfg.ServerHost, strconv.Itoa(int(p)))
+}
+
+func (c *Client) pickUDPAddr() string {
+	base := c.cfg.UDPPort
+	if base == 0 {
+		base = c.cfg.TCPPort
+	}
+	p := PickPort(c.portRanges, base)
+	return net.JoinHostPort(c.cfg.ServerHost, strconv.Itoa(int(p)))
+}
+
+func (c *Client) dialNativeUDP(ctx context.Context) (net.Conn, error) {
+	addr := c.pickUDPAddr()
+	if c.cfg.DialContext != nil {
+		conn, err := c.cfg.DialContext(ctx, "udp", addr)
+		if err != nil {
+			return nil, err
+		}
+		if conn == nil {
+			return nil, errors.New("mirage: dialer returned nil udp conn")
+		}
+		return conn, nil
+	}
+	raddr, err := net.ResolveUDPAddr("udp", addr)
+	if err != nil {
+		return nil, err
+	}
+	network := "udp6"
+	if raddr.IP.To4() != nil {
+		network = "udp4"
+	}
+	return net.DialUDP(network, nil, raddr)
+}
+
+func jitteredHop(interval time.Duration) time.Duration {
+	if interval < time.Second {
+		interval = time.Second
+	}
+	delta := interval / 5
+	minD := interval - delta
+	if minD < time.Second {
+		minD = time.Second
+	}
+	maxD := interval + delta
+	ms, err := randomRangeInt(int(minD/time.Millisecond), int(maxD/time.Millisecond))
+	if err != nil {
+		return interval
+	}
+	return time.Duration(ms) * time.Millisecond
 }
 
 // Close stops background pool refills and closes any idle pooled connections.
@@ -173,12 +263,13 @@ func (c *Client) schedulePoolRefill() {
 }
 
 func (c *Client) openStream(ctx context.Context, flags byte, target TargetAddr) (*Conn, error) {
+	addr := c.pickTCPAddr()
 	var raw net.Conn
 	var err error
 	if c.cfg.DialContext != nil {
-		raw, err = c.cfg.DialContext(ctx, "tcp", c.cfg.TCPAddr())
+		raw, err = c.cfg.DialContext(ctx, "tcp", addr)
 	} else {
-		raw, err = c.dialer.DialContext(ctx, "tcp", c.cfg.TCPAddr())
+		raw, err = c.dialer.DialContext(ctx, "tcp", addr)
 	}
 	if err != nil {
 		return nil, err
@@ -186,9 +277,7 @@ func (c *Client) openStream(ctx context.Context, flags byte, target TargetAddr) 
 	if raw == nil {
 		return nil, errors.New("mirage: dialer returned nil conn")
 	}
-	if tc, ok := raw.(*net.TCPConn); ok {
-		_ = tc.SetNoDelay(true)
-	}
+	tuneTCPConn(raw)
 	wire, state, err := buildClientInit(c.cfg.PSK, flags, target, c.cfg.Camouflage, c.cfg.TLSSNI, c.cfg.Cipher)
 	if err != nil {
 		_ = raw.Close()
@@ -273,9 +362,10 @@ type PacketConn struct {
 	unansweredCount int
 	unansweredSince time.Time
 	nextNativeProbe time.Time
+	nextHop         time.Time
 
 	nativeConn net.Conn
-	serverUDP  *net.UDPAddr
+	draining   map[net.Conn]struct{}
 	uotConn    *Conn
 	replyCh    chan udpReply
 	done       chan struct{}
@@ -295,7 +385,8 @@ func (c *Client) DialUDP(ctx context.Context) (*PacketConn, error) {
 	pc := &PacketConn{
 		client:    c,
 		sessionID: sid,
-		replyCh:   make(chan udpReply, 128),
+		draining:  make(map[net.Conn]struct{}),
+		replyCh:   make(chan udpReply, 512),
 		done:      make(chan struct{}),
 		dlWake:    make(chan struct{}),
 	}
@@ -308,35 +399,16 @@ func (c *Client) DialUDP(ctx context.Context) (*PacketConn, error) {
 		return pc, nil
 	}
 
-	var nativeConn net.Conn
-	var serverUDP *net.UDPAddr
-	if c.cfg.DialContext != nil {
-		var err error
-		nativeConn, err = c.cfg.DialContext(ctx, "udp", c.cfg.UDPAddr())
-		if err != nil {
-			return nil, err
-		}
-		if nativeConn == nil {
-			return nil, errors.New("mirage: dialer returned nil udp conn")
-		}
-	} else {
-		var err error
-		serverUDP, err = net.ResolveUDPAddr("udp", c.cfg.UDPAddr())
-		if err != nil {
-			return nil, err
-		}
-		network := "udp6"
-		if serverUDP.IP.To4() != nil {
-			network = "udp4"
-		}
-		nativeConn, err = net.DialUDP(network, nil, serverUDP)
-		if err != nil {
-			return nil, err
-		}
+	nativeConn, err := c.dialNativeUDP(ctx)
+	if err != nil {
+		return nil, err
 	}
+	now := time.Now()
 	pc.nativeConn = nativeConn
-	pc.serverUDP = serverUDP
-	pc.nextNativeProbe = time.Now().Add(120 * time.Second)
+	pc.nextNativeProbe = now.Add(120 * time.Second)
+	if len(c.portRanges) > 0 {
+		pc.nextHop = now.Add(jitteredHop(c.cfg.HopInterval))
+	}
 	go pc.nativeRecvLoop(nativeConn)
 	return pc, nil
 }
@@ -468,10 +540,16 @@ func (p *PacketConn) WriteToTarget(payload []byte, target TargetAddr) (int, erro
 	sendNative := false
 	sendTCP := false
 	rotateNative := false
+	hopNative := false
+	hasPorts := len(p.client.portRanges) > 0
 	now := time.Now()
 	switch mode {
 	case UDPNative:
 		sendNative = true
+		if hasPorts && !now.Before(p.nextHop) {
+			p.nextHop = now.Add(jitteredHop(p.client.cfg.HopInterval))
+			hopNative = true
+		}
 	case UDPOverTCP:
 		sendTCP = true
 	case UDPAuto:
@@ -486,36 +564,30 @@ func (p *PacketConn) WriteToTarget(payload []byte, target TargetAddr) (int, erro
 				sendTCP = true
 			} else {
 				sendNative = true
+				if hasPorts && !now.Before(p.nextHop) {
+					p.nextHop = now.Add(jitteredHop(p.client.cfg.HopInterval))
+					hopNative = true
+				}
 			}
 		} else {
 			sendTCP = true
 			if !now.Before(p.nextNativeProbe) {
 				p.nextNativeProbe = now.Add(120 * time.Second)
+				if hasPorts {
+					p.nextHop = now.Add(jitteredHop(p.client.cfg.HopInterval))
+				}
 				sendNative = true
 				rotateNative = true
 			}
 		}
 	}
 	nativeConn := p.nativeConn
-	serverUDP := p.serverUDP
 	p.mu.Unlock()
 
-	if rotateNative {
-		var newConn net.Conn
-		var err error
-		if p.client.cfg.DialContext != nil {
-			dialCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			newConn, err = p.client.cfg.DialContext(dialCtx, "udp", p.client.cfg.UDPAddr())
-			cancel()
-		} else if serverUDP != nil {
-			network := "udp6"
-			if serverUDP.IP.To4() != nil {
-				network = "udp4"
-			}
-			newConn, err = net.DialUDP(network, nil, serverUDP)
-		} else {
-			err = errors.New("mirage: no udp dialer available")
-		}
+	if rotateNative || hopNative {
+		dialCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		newConn, err := p.client.dialNativeUDP(dialCtx)
+		cancel()
 		if err == nil && newConn != nil {
 			p.mu.Lock()
 			if p.closed {
@@ -526,9 +598,30 @@ func (p *PacketConn) WriteToTarget(payload []byte, target TargetAddr) (int, erro
 			oldConn := p.nativeConn
 			p.nativeConn = newConn
 			nativeConn = newConn
+			if hopNative && oldConn != nil {
+				p.draining[oldConn] = struct{}{}
+			}
 			p.mu.Unlock()
 			if oldConn != nil {
-				_ = oldConn.Close()
+				if hopNative {
+					go func(c net.Conn) {
+						timer := time.NewTimer(3 * time.Second)
+						defer timer.Stop()
+						select {
+						case <-timer.C:
+						case <-p.done:
+						}
+						p.mu.Lock()
+						_, still := p.draining[c]
+						delete(p.draining, c)
+						p.mu.Unlock()
+						if still {
+							_ = c.Close()
+						}
+					}(oldConn)
+				} else {
+					_ = oldConn.Close()
+				}
 			}
 			go p.nativeRecvLoop(newConn)
 		}
@@ -556,24 +649,33 @@ func (p *PacketConn) WriteToTarget(payload []byte, target TargetAddr) (int, erro
 		} else if _, err := nativeConn.Write(wire); err != nil {
 			if errors.Is(err, syscall.ECONNREFUSED) {
 				// Retry once to clear a queued ICMP Port Unreachable error; treat repeated ECONNREFUSED as silent drop.
-				if _, err2 := nativeConn.Write(wire); err2 != nil && !errors.Is(err2, syscall.ECONNREFUSED) && !sendTCP {
-					return 0, err2
+				if _, err2 := nativeConn.Write(wire); err2 != nil && !errors.Is(err2, syscall.ECONNREFUSED) {
+					if mode == UDPAuto && !sendTCP {
+						p.mu.Lock()
+						if !p.closed {
+							p.useOverTCP = true
+							p.nextNativeProbe = now.Add(120 * time.Second)
+						}
+						p.mu.Unlock()
+						sendTCP = true
+					} else if !sendTCP {
+						return 0, err2
+					}
 				}
+			} else if mode == UDPAuto && !sendTCP {
+				p.mu.Lock()
+				if !p.closed {
+					p.useOverTCP = true
+					p.nextNativeProbe = now.Add(120 * time.Second)
+				}
+				p.mu.Unlock()
+				sendTCP = true
 			} else if !sendTCP {
 				return 0, err
 			}
 		}
 	}
 	if sendTCP {
-		if err := p.ensureUoT(context.Background()); err != nil {
-			return 0, err
-		}
-		p.mu.Lock()
-		conn := p.uotConn
-		p.mu.Unlock()
-		if conn == nil {
-			return 0, errors.New("mirage: UDP-over-TCP tunnel unavailable")
-		}
 		enc, err := (udpOverTCPPacket{sessionID: p.sessionID, addr: target, payload: payload}).encode()
 		if err != nil {
 			return 0, err
@@ -581,14 +683,33 @@ func (p *PacketConn) WriteToTarget(payload []byte, target TargetAddr) (int, erro
 		if len(enc) > maxFramePayload {
 			return 0, errors.New("mirage: UDP-over-TCP datagram exceeds max frame payload")
 		}
-		if err := conn.writeFrame(frameUDPOverTCP, enc); err != nil {
-			p.mu.Lock()
-			if p.uotConn == conn {
-				p.uotConn = nil
+		var lastErr error
+		for attempt := 0; attempt < 2; attempt++ {
+			if err := p.ensureUoT(context.Background()); err != nil {
+				return 0, err
 			}
+			p.mu.Lock()
+			conn := p.uotConn
 			p.mu.Unlock()
-			_ = conn.Close()
-			return 0, err
+			if conn == nil {
+				lastErr = errors.New("mirage: UDP-over-TCP tunnel unavailable")
+				continue
+			}
+			if err := conn.writeFrame(frameUDPOverTCP, enc); err != nil {
+				lastErr = err
+				p.mu.Lock()
+				if p.uotConn == conn {
+					p.uotConn = nil
+				}
+				p.mu.Unlock()
+				_ = conn.Close()
+				continue
+			}
+			lastErr = nil
+			break
+		}
+		if lastErr != nil {
+			return 0, lastErr
 		}
 	}
 	return len(payload), nil
@@ -645,11 +766,19 @@ func (p *PacketConn) Close() error {
 	nc := p.nativeConn
 	uc := p.uotConn
 	p.uotConn = nil
+	var draining []net.Conn
+	for c := range p.draining {
+		draining = append(draining, c)
+		delete(p.draining, c)
+	}
 	close(p.done)
 	p.mu.Unlock()
 
 	if nc != nil {
 		_ = nc.Close()
+	}
+	for _, c := range draining {
+		_ = c.Close()
 	}
 	if uc != nil {
 		_ = uc.Close()

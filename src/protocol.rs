@@ -1,8 +1,12 @@
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use x25519_dalek::EphemeralSecret;
 
@@ -915,14 +919,31 @@ impl<R: AsyncRead + Unpin> AsyncRead for PrefixedReader<R> {
     }
 }
 
+const HALF_CLOSE_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Bidirectional pump between a plaintext stream and a Mirage encrypted tunnel.
-/// Preserves clean TCP half-close while tearing down the opposite direction promptly
-/// on any read/write error or shutdown signal to prevent deadlocked half-open sockets.
+/// Preserves clean TCP half-close (with a bounded idle drain timeout) while tearing
+/// down the opposite direction promptly on any read/write error or shutdown signal.
 pub async fn pump_mirage_stream<S, R, W>(
+    local: S,
+    m_reader: MirageReader<R>,
+    m_writer: MirageWriter<W>,
+    shutdown: Option<CancellationToken>,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    pump_mirage_stream_with_idle_timeout(local, m_reader, m_writer, shutdown, HALF_CLOSE_IDLE_TIMEOUT).await
+}
+
+pub async fn pump_mirage_stream_with_idle_timeout<S, R, W>(
     local: S,
     mut m_reader: MirageReader<R>,
     mut m_writer: MirageWriter<W>,
     shutdown: Option<CancellationToken>,
+    half_close_idle: Duration,
 ) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -936,14 +957,37 @@ where
     };
     let stop_l = stop.clone();
     let stop_r = stop.clone();
+    let peer_l2r_done = Arc::new(AtomicBool::new(false));
+    let peer_r2l_done = Arc::new(AtomicBool::new(false));
+    let notify_l2r_done = Arc::new(Notify::new());
+    let notify_r2l_done = Arc::new(Notify::new());
 
+    let l2r_done_flag = Arc::clone(&peer_l2r_done);
+    let l2r_done_notify = Arc::clone(&notify_l2r_done);
+    let r2l_seen_flag = Arc::clone(&peer_r2l_done);
+    let r2l_seen_notify = Arc::clone(&notify_r2l_done);
     let l2r = async move {
         let mut buf = vec![0u8; 16384];
+        let mut half_closed_deadline: Option<Pin<Box<tokio::time::Sleep>>> = None;
         loop {
+            if half_closed_deadline.is_none() && r2l_seen_flag.load(Ordering::Acquire) {
+                half_closed_deadline = Some(Box::pin(tokio::time::sleep(half_close_idle)));
+            }
             tokio::select! {
                 _ = stop_l.cancelled() => {
                     let _ = m_writer.write_close().await;
                     let _ = m_writer.shutdown().await;
+                    break;
+                }
+                _ = r2l_seen_notify.notified(), if half_closed_deadline.is_none() => {
+                    half_closed_deadline = Some(Box::pin(tokio::time::sleep(half_close_idle)));
+                }
+                _ = async {
+                    if let Some(d) = half_closed_deadline.as_mut() {
+                        d.as_mut().await;
+                    }
+                }, if half_closed_deadline.is_some() => {
+                    let _ = m_writer.write_close().await;
                     break;
                 }
                 res = l_read.read(&mut buf) => {
@@ -954,6 +998,9 @@ where
                             break;
                         }
                         Ok(n) => {
+                            if let Some(d) = half_closed_deadline.as_mut() {
+                                d.as_mut().reset(tokio::time::Instant::now() + half_close_idle);
+                            }
                             if let Err(e) = m_writer.write_data_shaped(&buf[..n]).await {
                                 stop_l.cancel();
                                 return Err(e);
@@ -969,20 +1016,44 @@ where
                 }
             }
         }
+        l2r_done_flag.store(true, Ordering::Release);
+        l2r_done_notify.notify_one();
         Ok::<(), MirageError>(())
     };
 
+    let l2r_seen_flag = Arc::clone(&peer_l2r_done);
+    let l2r_seen_notify = Arc::clone(&notify_l2r_done);
+    let r2l_done_flag = Arc::clone(&peer_r2l_done);
+    let r2l_done_notify = Arc::clone(&notify_r2l_done);
     let r2l = async move {
         let mut frame_buf = Vec::new();
+        let mut half_closed_deadline: Option<Pin<Box<tokio::time::Sleep>>> = None;
         loop {
+            if half_closed_deadline.is_none() && l2r_seen_flag.load(Ordering::Acquire) {
+                half_closed_deadline = Some(Box::pin(tokio::time::sleep(half_close_idle)));
+            }
             tokio::select! {
                 _ = stop_r.cancelled() => {
+                    let _ = l_write.shutdown().await;
+                    break;
+                }
+                _ = l2r_seen_notify.notified(), if half_closed_deadline.is_none() => {
+                    half_closed_deadline = Some(Box::pin(tokio::time::sleep(half_close_idle)));
+                }
+                _ = async {
+                    if let Some(d) = half_closed_deadline.as_mut() {
+                        d.as_mut().await;
+                    }
+                }, if half_closed_deadline.is_some() => {
                     let _ = l_write.shutdown().await;
                     break;
                 }
                 res = m_reader.read_frame_into(&mut frame_buf) => {
                     match res {
                         Ok(Some(FrameType::Data)) => {
+                            if let Some(d) = half_closed_deadline.as_mut() {
+                                d.as_mut().reset(tokio::time::Instant::now() + half_close_idle);
+                            }
                             if !frame_buf.is_empty()
                                 && let Err(e) = l_write.write_all(&frame_buf).await
                             {
@@ -1004,6 +1075,8 @@ where
                 }
             }
         }
+        r2l_done_flag.store(true, Ordering::Release);
+        r2l_done_notify.notify_one();
         Ok::<(), MirageError>(())
     };
 
@@ -1604,5 +1677,52 @@ mod tests {
         // Verify wire compatibility with uncached decoder.
         let (_, dec_uncached) = decode_udp_datagram(&psk, &wire_next, boundary - 5, 60).unwrap();
         assert_eq!(dec_uncached.payload, b"next-epoch");
+    }
+
+    #[tokio::test]
+    async fn pump_half_close_idle_timeout_exits_cleanly() {
+        let shaping = ShapingConfig {
+            jitter_max_ms: 0,
+            chaff_prob: 0.0,
+            ..Default::default()
+        };
+        let c2s_d = SecretKey::from_bytes(random_bytes().unwrap());
+        let c2s_l = SecretKey::from_bytes(random_bytes().unwrap());
+        let s2c_d = SecretKey::from_bytes(random_bytes().unwrap());
+        let s2c_l = SecretKey::from_bytes(random_bytes().unwrap());
+
+        let (local_app, local_pump) = tokio::io::duplex(4096);
+        let (remote_peer, remote_pump) = tokio::io::duplex(4096);
+        let (r_read, r_write) = tokio::io::split(remote_pump);
+
+        let m_reader = MirageReader::new(r_read, CipherSuite::Aes256Gcm, s2c_d, s2c_l, CamouflageMode::Tls);
+        let m_writer = MirageWriter::new(
+            r_write,
+            CipherSuite::Aes256Gcm,
+            c2s_d,
+            c2s_l,
+            CamouflageMode::Tls,
+            &shaping,
+        )
+        .unwrap();
+
+        let pump = tokio::spawn(pump_mirage_stream_with_idle_timeout(
+            local_pump,
+            m_reader,
+            m_writer,
+            None,
+            Duration::from_millis(120),
+        ));
+
+        // Close local write side while keeping remote peer silently open.
+        let (mut _lr, mut lw) = tokio::io::split(local_app);
+        lw.shutdown().await.unwrap();
+
+        let res = tokio::time::timeout(Duration::from_secs(2), pump)
+            .await
+            .expect("pump must exit after half-close idle timeout")
+            .unwrap();
+        assert!(res.is_ok(), "expected clean timeout exit, got {res:?}");
+        drop(remote_peer);
     }
 }

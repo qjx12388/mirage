@@ -5,7 +5,7 @@ use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 
-use crate::crypto::{SecretKey, random_bytes};
+use crate::crypto::{SecretKey, random_bytes, random_range_u64};
 use crate::{MirageError, Result};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -281,11 +281,87 @@ impl PoolConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PortRange {
+    pub start: u16,
+    pub end: u16,
+}
+
+pub fn parse_port_ranges(spec: &str) -> Result<Vec<PortRange>> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Err(MirageError::Config("ports specification cannot be empty".into()));
+    }
+    let mut ranges = Vec::new();
+    for raw_tok in trimmed.split(',') {
+        let tok = raw_tok.trim();
+        if tok.is_empty() {
+            return Err(MirageError::Config(format!(
+                "empty token in ports specification '{spec}'"
+            )));
+        }
+        let (start, end) = match tok.split_once('-') {
+            Some((a, b)) => {
+                let s = a.trim().parse::<u16>().map_err(|_| {
+                    MirageError::Config(format!("invalid start port in '{tok}'"))
+                })?;
+                let e = b.trim().parse::<u16>().map_err(|_| {
+                    MirageError::Config(format!("invalid end port in '{tok}'"))
+                })?;
+                (s, e)
+            }
+            None => {
+                let p = tok.parse::<u16>().map_err(|_| {
+                    MirageError::Config(format!("invalid port '{tok}'"))
+                })?;
+                (p, p)
+            }
+        };
+        if start == 0 || end == 0 || start > end {
+            return Err(MirageError::Config(format!(
+                "invalid port range '{tok}' (must satisfy 1 <= start <= end <= 65535)"
+            )));
+        }
+        ranges.push(PortRange { start, end });
+        if ranges.len() > 64 {
+            return Err(MirageError::Config(
+                "ports specification supports at most 64 ranges".into(),
+            ));
+        }
+    }
+    Ok(ranges)
+}
+
+pub fn pick_port(ranges: &[PortRange], fallback: u16) -> Result<u16> {
+    let total: u64 = ranges
+        .iter()
+        .map(|r| u64::from(r.end - r.start) + 1)
+        .sum();
+    if total == 0 {
+        return Ok(fallback);
+    }
+    let mut idx = random_range_u64(0, total - 1)?;
+    for r in ranges {
+        let span = u64::from(r.end - r.start) + 1;
+        if idx < span {
+            return Ok(r.start + idx as u16);
+        }
+        idx -= span;
+    }
+    Ok(fallback)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClientConfig {
     pub server_tcp: String,
     #[serde(default)]
     pub server_udp: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub multi_port: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ports: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hop_interval_secs: Option<u64>,
     pub psk: String,
     #[serde(default)]
     pub camouflage: CamouflageMode,
@@ -318,11 +394,48 @@ impl ClientConfig {
         self.server_udp.as_deref().unwrap_or(&self.server_tcp)
     }
 
+    pub fn multi_port_enabled(&self) -> bool {
+        self.multi_port.unwrap_or_else(|| {
+            self.ports
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+        })
+    }
+
+    pub fn effective_port_ranges(&self) -> Result<Vec<PortRange>> {
+        if !self.multi_port_enabled() {
+            return Ok(Vec::new());
+        }
+        match self.ports.as_deref() {
+            Some(spec) if !spec.trim().is_empty() => parse_port_ranges(spec),
+            _ => Err(MirageError::Config(
+                "multi_port is true but 'ports' is not configured".into(),
+            )),
+        }
+    }
+
     pub fn validate(&self) -> Result<()> {
         let _ = decode_psk(&self.psk)?;
         let _ = crate::uri::split_endpoint(&self.server_tcp)?;
         if let Some(udp) = &self.server_udp {
             let _ = crate::uri::split_endpoint(udp)?;
+        }
+        if let Some(spec) = &self.ports {
+            let _ = parse_port_ranges(spec)?;
+        }
+        if self.multi_port == Some(true)
+            && self.ports.as_deref().is_none_or(|s| s.trim().is_empty())
+        {
+            return Err(MirageError::Config(
+                "multi_port is true but 'ports' is not configured".into(),
+            ));
+        }
+        if let Some(sec) = self.hop_interval_secs
+            && !(5..=3600).contains(&sec)
+        {
+            return Err(MirageError::Config(
+                "hop_interval_secs must be in [5, 3600]".into(),
+            ));
         }
         validate_sni(&self.tls_sni)?;
         if self.max_clock_skew_secs == 0 || self.max_clock_skew_secs > 600 {
@@ -579,6 +692,9 @@ mod tests {
         let base = ClientConfig {
             server_tcp: "203.0.113.10:443".into(),
             server_udp: None,
+            multi_port: None,
+            ports: None,
+            hop_interval_secs: None,
             psk: generate_psk().unwrap(),
             camouflage: CamouflageMode::Tls,
             tls_sni: "www.example.com".into(),
@@ -606,5 +722,62 @@ mod tests {
         let mut bad_pool = base;
         bad_pool.pool.min_idle = 9;
         assert!(bad_pool.validate().is_err());
+    }
+
+    #[test]
+    fn port_ranges_parse_and_pick() {
+        let single = parse_port_ranges("30443").unwrap();
+        assert_eq!(single, vec![PortRange { start: 30443, end: 30443 }]);
+        assert_eq!(pick_port(&single, 1).unwrap(), 30443);
+
+        let multi = parse_port_ranges("30000-30002, 31000, 35000-35000").unwrap();
+        assert_eq!(multi.len(), 3);
+        for _ in 0..32 {
+            let p = pick_port(&multi, 1).unwrap();
+            assert!((30000..=30002).contains(&p) || p == 31000 || p == 35000);
+        }
+
+        assert_eq!(pick_port(&[], 30443).unwrap(), 30443);
+        for bad in ["", "   ", "0", "0-10", "35000-30000", "30000,,30001", "abc", "70000"] {
+            assert!(parse_port_ranges(bad).is_err(), "expected error for {bad:?}");
+        }
+
+        let mut cfg = ClientConfig {
+            server_tcp: "203.0.113.10:30443".into(),
+            server_udp: None,
+            multi_port: Some(false),
+            ports: Some("30000-35000".into()),
+            hop_interval_secs: Some(30),
+            psk: generate_psk().unwrap(),
+            camouflage: CamouflageMode::Tls,
+            tls_sni: "www.example.com".into(),
+            udp_mode: UdpMode::Auto,
+            max_clock_skew_secs: 60,
+            cipher: CipherPreference::Auto,
+            shaping: ShapingConfig::default(),
+            tun: TunConfig::default(),
+            pool: PoolConfig::default(),
+        };
+        assert!(cfg.validate().is_ok());
+        assert!(!cfg.multi_port_enabled());
+        assert!(cfg.effective_port_ranges().unwrap().is_empty());
+
+        cfg.multi_port = Some(true);
+        assert!(cfg.validate().is_ok());
+        assert!(cfg.multi_port_enabled());
+        assert_eq!(cfg.effective_port_ranges().unwrap().len(), 1);
+
+        cfg.multi_port = None;
+        assert!(cfg.multi_port_enabled());
+        assert_eq!(cfg.effective_port_ranges().unwrap().len(), 1);
+
+        cfg.ports = None;
+        cfg.multi_port = Some(true);
+        assert!(cfg.validate().is_err());
+        assert!(cfg.effective_port_ranges().is_err());
+
+        cfg.multi_port = Some(false);
+        assert!(cfg.validate().is_ok());
+        assert!(!cfg.multi_port_enabled());
     }
 }

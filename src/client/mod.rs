@@ -13,6 +13,8 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
+use std::time::Duration;
+
 use crate::config::{ClientConfig, decode_psk, parse_ipv4_cidr};
 use crate::client::protect::detect_default_route;
 use crate::client::route::RouteGuard;
@@ -58,8 +60,11 @@ pub async fn run_client(mut cfg: ClientConfig, force_auto_route: bool) -> Result
         .or_else(|| detected_route.as_ref().map(|r| r.interface.clone()));
 
     let shutdown = CancellationToken::new();
-    let tcp_client = MirageTcpClient::with_pool_and_cipher(
+    let port_ranges = cfg.effective_port_ranges()?;
+    let hop_interval = Duration::from_secs(cfg.hop_interval_secs.unwrap_or(30));
+    let tcp_client = MirageTcpClient::with_pool_cipher_and_ports(
         server_tcp,
+        port_ranges.clone(),
         Arc::clone(&psk),
         cfg.camouflage,
         cfg.tls_sni.clone(),
@@ -69,8 +74,10 @@ pub async fn run_client(mut cfg: ClientConfig, force_auto_route: bool) -> Result
         cfg.pool.clone(),
         shutdown.clone(),
     );
-    let udp_client = MirageUdpClient::new(
+    let udp_client = MirageUdpClient::with_port_rotation(
         server_udp,
+        port_ranges,
+        hop_interval,
         psk,
         cfg.udp_mode,
         cfg.max_clock_skew_secs,
@@ -79,6 +86,9 @@ pub async fn run_client(mut cfg: ClientConfig, force_auto_route: bool) -> Result
         Arc::clone(&tcp_client),
         Some(cfg.tun.peer),
         cfg.tun.dns_override,
+        5,
+        Duration::from_secs(5),
+        Duration::from_secs(120),
         shutdown.clone(),
     )?;
 

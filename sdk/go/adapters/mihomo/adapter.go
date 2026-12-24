@@ -4,6 +4,7 @@ import (
 	"context"
 	"net"
 	"strings"
+	"time"
 
 	"github.com/mirage-protocol/mirage-go/mirage"
 )
@@ -16,6 +17,9 @@ type Option struct {
 	Server      string                                                            `proxy:"server"`
 	Port        uint16                                                            `proxy:"port"`
 	UDPPort     uint16                                                            `proxy:"udp-port,omitempty"`
+	MultiPort   *bool                                                             `proxy:"multi-port,omitempty" json:"multi-port,omitempty"`
+	Ports       string                                                            `proxy:"ports,omitempty" json:"ports,omitempty"`
+	HopInterval int                                                               `proxy:"hop-interval,omitempty" json:"hop-interval,omitempty"`
 	PSK         string                                                            `proxy:"psk"`
 	Camouflage  string                                                            `proxy:"camouflage,omitempty"`
 	SNI         string                                                            `proxy:"sni,omitempty"`
@@ -57,6 +61,9 @@ func NewAdapter(opt Option) (*Adapter, error) {
 		ServerHost:  opt.Server,
 		TCPPort:     opt.Port,
 		UDPPort:     udpPort,
+		MultiPort:   opt.MultiPort,
+		Ports:       opt.Ports,
+		HopInterval: time.Duration(opt.HopInterval) * time.Second,
 		PSK:         psk,
 		PSKBase64:   opt.PSK,
 		Camouflage:  camo,

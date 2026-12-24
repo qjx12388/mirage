@@ -15,4 +15,7 @@ message ClientConfig {
   string sni = 6;
   string udp_mode = 7;
   string cipher = 8;
+  string ports = 9;
+  uint32 hop_interval = 10;
+  optional bool multi_port = 11;
 }

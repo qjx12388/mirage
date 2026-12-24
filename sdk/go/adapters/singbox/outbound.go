@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"strings"
+	"time"
 
 	"github.com/mirage-protocol/mirage-go/mirage"
 )
@@ -16,6 +17,9 @@ type Options struct {
 	Server      string                                                            `json:"server"`
 	ServerPort  uint16                                                            `json:"server_port"`
 	UDPPort     uint16                                                            `json:"udp_port,omitempty"`
+	MultiPort   *bool                                                             `json:"multi_port,omitempty"`
+	Ports       string                                                            `json:"ports,omitempty"`
+	HopInterval int                                                               `json:"hop_interval,omitempty"`
 	PSK         string                                                            `json:"psk"`
 	Camouflage  string                                                            `json:"camouflage,omitempty"`
 	TLSSNI      string                                                            `json:"tls_sni,omitempty"`
@@ -54,6 +58,9 @@ func NewOutbound(tag string, opts Options) (*Outbound, error) {
 		ServerHost:  opts.Server,
 		TCPPort:     opts.ServerPort,
 		UDPPort:     udpPort,
+		MultiPort:   opts.MultiPort,
+		Ports:       opts.Ports,
+		HopInterval: time.Duration(opts.HopInterval) * time.Second,
 		PSK:         psk,
 		PSKBase64:   opts.PSK,
 		Camouflage:  camo,

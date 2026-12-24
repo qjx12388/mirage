@@ -178,18 +178,31 @@ pub unsafe extern "C" fn mirage_client_new_from_uri(
         };
 
         let shutdown = CancellationToken::new();
-        let tcp = Arc::new(MirageTcpClient::new(
-            server_tcp,
-            Arc::clone(&psk),
-            cfg.camouflage,
-            cfg.tls_sni.clone(),
-            cfg.shaping.clone(),
-            None,
-        ));
+        let port_ranges = match cfg.effective_port_ranges() {
+            Ok(r) => r,
+            Err(e) => {
+                set_err(err_out, e);
+                return std::ptr::null_mut();
+            }
+        };
+        let hop_interval = Duration::from_secs(cfg.hop_interval_secs.unwrap_or(30));
+        let tcp = Arc::new(
+            MirageTcpClient::new(
+                server_tcp,
+                Arc::clone(&psk),
+                cfg.camouflage,
+                cfg.tls_sni.clone(),
+                cfg.shaping.clone(),
+                None,
+            )
+            .with_port_ranges(port_ranges.clone()),
+        );
         let udp_res = {
             let _guard = rt.enter();
-            MirageUdpClient::new(
+            MirageUdpClient::with_port_rotation(
                 server_udp,
+                port_ranges,
+                hop_interval,
                 psk,
                 cfg.udp_mode,
                 cfg.max_clock_skew_secs,
@@ -198,6 +211,9 @@ pub unsafe extern "C" fn mirage_client_new_from_uri(
                 Arc::clone(&tcp),
                 None,
                 None,
+                5,
+                Duration::from_secs(5),
+                Duration::from_secs(120),
                 shutdown.clone(),
             )
         };
