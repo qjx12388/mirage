@@ -17,7 +17,10 @@ use tokio_util::sync::CancellationToken;
 use mirage::client::netstack::run_netstack_bridge;
 use mirage::client::tcp::MirageTcpClient;
 use mirage::client::udp::MirageUdpClient;
-use mirage::config::{CamouflageMode, ServerConfig, ShapingConfig, UdpMode, decode_psk, generate_psk};
+use mirage::config::{
+    CamouflageMode, CipherPreference, ServerConfig, ShapingConfig, UdpMode, decode_psk,
+    generate_psk,
+};
 use mirage::server::start_server;
 
 struct VirtualDevice {
@@ -133,6 +136,9 @@ async fn rootless_virtual_tun_tcp_and_udp_dns_override() {
             max_clock_skew_secs: 60,
             allow_private_targets: true,
             max_probe_tasks: 16,
+            max_idle_pool_sessions: 16,
+            pool_idle_timeout_secs: 60,
+            cipher: CipherPreference::Auto,
             shaping: shaping.clone(),
         },
         CancellationToken::new(),

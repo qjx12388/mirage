@@ -58,14 +58,17 @@ pub async fn run_client(mut cfg: ClientConfig, force_auto_route: bool) -> Result
         .or_else(|| detected_route.as_ref().map(|r| r.interface.clone()));
 
     let shutdown = CancellationToken::new();
-    let tcp_client = Arc::new(MirageTcpClient::new(
+    let tcp_client = MirageTcpClient::with_pool_and_cipher(
         server_tcp,
         Arc::clone(&psk),
         cfg.camouflage,
         cfg.tls_sni.clone(),
+        cfg.cipher,
         cfg.shaping.clone(),
         outbound_iface.clone(),
-    ));
+        cfg.pool.clone(),
+        shutdown.clone(),
+    );
     let udp_client = MirageUdpClient::new(
         server_udp,
         psk,
@@ -83,10 +86,16 @@ pub async fn run_client(mut cfg: ClientConfig, force_auto_route: bool) -> Result
     let mut route_guard: Option<RouteGuard> = None;
 
     if cfg.tun.enabled {
-        let (tun_dev, tun_name) = tun_dev::create_tun_device(&cfg.tun)?;
+        let (tun_dev, tun_name, offload_active) = tun_dev::create_tun_device(&cfg.tun)?;
         info!(
-            "TUN device {tun_name} up ({}/{} peer {}, mtu={}, outbound_iface={:?})",
-            cfg.tun.address, cfg.tun.prefix_len, cfg.tun.peer, cfg.tun.mtu, outbound_iface
+            "TUN device {tun_name} up ({}/{} peer {}, mtu={}, offload={}, tcp_window={}, outbound_iface={:?})",
+            cfg.tun.address,
+            cfg.tun.prefix_len,
+            cfg.tun.peer,
+            cfg.tun.mtu,
+            offload_active,
+            cfg.tun.tcp_window_bytes,
+            outbound_iface
         );
 
         if cfg.tun.auto_route {
@@ -115,31 +124,141 @@ pub async fn run_client(mut cfg: ClientConfig, force_auto_route: bool) -> Result
         let dev_rx = Arc::clone(&tun_dev);
         let s_rx = shutdown.clone();
         let mtu = cfg.tun.mtu as usize;
-        tasks.push(tokio::spawn(async move {
-            let mut buf = vec![0u8; mtu.max(1500) + 64];
-            loop {
-                tokio::select! {
-                    _ = s_rx.cancelled() => break,
-                    res = dev_rx.recv(&mut buf) => {
-                        match res {
-                            Ok(n) if n > 0 => {
-                                if tun_in_tx.send(buf[..n].to_vec()).await.is_err() {
+        #[cfg(target_os = "linux")]
+        if offload_active {
+            tasks.push(tokio::spawn(async move {
+                let mut original_buffer = vec![0u8; tun_rs::VIRTIO_NET_HDR_LEN + 65535];
+                let mut bufs = vec![vec![0u8; mtu.max(1500) + 64]; tun_rs::IDEAL_BATCH_SIZE];
+                let mut sizes = vec![0usize; tun_rs::IDEAL_BATCH_SIZE];
+                loop {
+                    tokio::select! {
+                        _ = s_rx.cancelled() => break,
+                        res = dev_rx.recv_multiple(&mut original_buffer, &mut bufs, &mut sizes, 0) => {
+                            match res {
+                                Ok(count) => {
+                                    for i in 0..count {
+                                        let n = sizes[i];
+                                        if n > 0 && tun_in_tx.send(bufs[i][..n].to_vec()).await.is_err() {
+                                            return;
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    warn!("TUN recv_multiple error: {e}");
                                     break;
                                 }
-                            }
-                            Ok(_) => continue,
-                            Err(e) => {
-                                warn!("TUN recv error: {e}");
-                                break;
                             }
                         }
                     }
                 }
-            }
-        }));
+            }));
+        } else {
+            tasks.push(tokio::spawn(async move {
+                let mut buf = vec![0u8; mtu.max(1500) + 64];
+                loop {
+                    tokio::select! {
+                        _ = s_rx.cancelled() => break,
+                        res = dev_rx.recv(&mut buf) => {
+                            match res {
+                                Ok(n) if n > 0 => {
+                                    if tun_in_tx.send(buf[..n].to_vec()).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                Ok(_) => continue,
+                                Err(e) => {
+                                    warn!("TUN recv error: {e}");
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }));
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = offload_active;
+            tasks.push(tokio::spawn(async move {
+                let mut buf = vec![0u8; mtu.max(1500) + 64];
+                loop {
+                    tokio::select! {
+                        _ = s_rx.cancelled() => break,
+                        res = dev_rx.recv(&mut buf) => {
+                            match res {
+                                Ok(n) if n > 0 => {
+                                    if tun_in_tx.send(buf[..n].to_vec()).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                Ok(_) => continue,
+                                Err(e) => {
+                                    warn!("TUN recv error: {e}");
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }));
+        }
 
         let dev_tx = Arc::clone(&tun_dev);
         let s_tx = shutdown.clone();
+        #[cfg(target_os = "linux")]
+        if offload_active {
+            tasks.push(tokio::spawn(async move {
+                let mut gro_table = tun_rs::GROTable::default();
+                let mut batch: Vec<Vec<u8>> = (0..tun_rs::IDEAL_BATCH_SIZE)
+                    .map(|_| Vec::with_capacity(tun_rs::VIRTIO_NET_HDR_LEN + 1600))
+                    .collect();
+                loop {
+                    let first = tokio::select! {
+                        _ = s_tx.cancelled() => break,
+                        pkt = tun_out_rx.recv() => match pkt {
+                            Some(p) => p,
+                            None => break,
+                        },
+                    };
+                    batch[0].clear();
+                    batch[0].resize(tun_rs::VIRTIO_NET_HDR_LEN, 0u8);
+                    batch[0].extend_from_slice(&first);
+                    let mut count = 1usize;
+                    while count < tun_rs::IDEAL_BATCH_SIZE {
+                        match tun_out_rx.try_recv() {
+                            Ok(pkt) => {
+                                batch[count].clear();
+                                batch[count].resize(tun_rs::VIRTIO_NET_HDR_LEN, 0u8);
+                                batch[count].extend_from_slice(&pkt);
+                                count += 1;
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    if let Err(e) = dev_tx
+                        .send_multiple(&mut gro_table, &mut batch[..count], tun_rs::VIRTIO_NET_HDR_LEN)
+                        .await
+                    {
+                        warn!("TUN send_multiple error: {e}");
+                    }
+                }
+            }));
+        } else {
+            tasks.push(tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = s_tx.cancelled() => break,
+                        pkt = tun_out_rx.recv() => {
+                            let Some(pkt) = pkt else { break; };
+                            if let Err(e) = dev_tx.send(&pkt).await {
+                                warn!("TUN send error: {e}");
+                            }
+                        }
+                    }
+                }
+            }));
+        }
+        #[cfg(not(target_os = "linux"))]
         tasks.push(tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -165,11 +284,13 @@ pub async fn run_client(mut cfg: ClientConfig, force_auto_route: bool) -> Result
         let ns_shutdown = shutdown.clone();
         let ns_tcp = Arc::clone(&tcp_client);
         let ns_udp = Arc::clone(&udp_client);
+        let tcp_window_bytes = cfg.tun.tcp_window_bytes;
         tasks.push(tokio::spawn(async move {
-            if let Err(e) = netstack::run_netstack_bridge(
+            if let Err(e) = netstack::run_netstack_bridge_with_window(
                 tun_in_rx,
                 tun_out_tx,
                 mtu,
+                tcp_window_bytes,
                 bypass_ips,
                 bypass_cidrs,
                 ns_tcp,

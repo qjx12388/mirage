@@ -10,7 +10,7 @@ use tracing::{debug, trace, warn};
 
 use crate::client::tcp::MirageTcpClient;
 use crate::client::udp::{MirageUdpClient, UdpReply};
-use crate::config::ipv4_in_cidr;
+use crate::config::{TunConfig, ipv4_in_cidr};
 use crate::protocol::TargetAddr;
 use crate::{MirageError, Result};
 
@@ -18,9 +18,35 @@ use crate::{MirageError, Result};
 /// to `netstack-smoltcp` and dispatching TCP/UDP flows through the Mirage client.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_netstack_bridge(
+    tun_rx: mpsc::Receiver<Vec<u8>>,
+    tun_tx: mpsc::Sender<Vec<u8>>,
+    mtu: usize,
+    bypass_ips: HashSet<IpAddr>,
+    bypass_cidrs: Vec<(Ipv4Addr, u8)>,
+    tcp_client: Arc<MirageTcpClient>,
+    udp_client: Arc<MirageUdpClient>,
+    shutdown: CancellationToken,
+) -> Result<()> {
+    run_netstack_bridge_with_window(
+        tun_rx,
+        tun_tx,
+        mtu,
+        TunConfig::default().tcp_window_bytes,
+        bypass_ips,
+        bypass_cidrs,
+        tcp_client,
+        udp_client,
+        shutdown,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_netstack_bridge_with_window(
     mut tun_rx: mpsc::Receiver<Vec<u8>>,
     tun_tx: mpsc::Sender<Vec<u8>>,
     mtu: usize,
+    tcp_window_bytes: u32,
     bypass_ips: HashSet<IpAddr>,
     bypass_cidrs: Vec<(Ipv4Addr, u8)>,
     tcp_client: Arc<MirageTcpClient>,
@@ -38,6 +64,8 @@ pub async fn run_netstack_bridge(
         .stack_buffer_size(1024)
         .tcp_buffer_size(512)
         .udp_buffer_size(512)
+        .tcp_recv_buffer_size(tcp_window_bytes)
+        .tcp_send_buffer_size(tcp_window_bytes)
         .add_ip_filter_fn(move |src, dst| {
             if src.is_multicast() || dst.is_multicast() {
                 return false;
