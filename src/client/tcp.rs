@@ -279,12 +279,38 @@ impl MirageTcpClient {
         }
     }
 
+    fn spawn_mux_bg_dial(&self) {
+        let Some(mux) = &self.mux else { return };
+        let mux = Arc::clone(mux);
+        let helper = MirageTcpClient::new(
+            self.server_addr,
+            Arc::clone(&self.psk),
+            self.camouflage,
+            self.tls_sni.clone(),
+            self.shaping.clone(),
+            self.outbound_iface.clone(),
+        )
+        .with_cipher(self.cipher)
+        .with_port_ranges(self.port_ranges.clone())
+        .with_hedge_delay(self.hedge_delay);
+        tokio::spawn(async move {
+            if !mux.try_reserve_bg_dial().await {
+                return;
+            }
+            let res = helper.open_direct_stream(FLAG_MUX, TargetAddr::None).await;
+            mux.finish_bg_dial(res).await;
+        });
+    }
+
     pub async fn open_mux_stream(&self, target: TargetAddr) -> Result<MuxStream> {
         let Some(mux) = &self.mux else {
             return Err(MirageError::Config("mux is disabled".into()));
         };
-        mux.open_stream(&target, |flags, t| self.open_direct_stream(flags, t))
-            .await
+        let stream = mux
+            .open_stream(&target, |flags, t| self.open_direct_stream(flags, t))
+            .await?;
+        self.spawn_mux_bg_dial();
+        Ok(stream)
     }
 
     async fn open_direct_stream_to(
@@ -541,7 +567,10 @@ impl MirageTcpClient {
                 .open_stream(&target, |flags, t| self.open_direct_stream(flags, t))
                 .await
             {
-                Ok(stream) => return pump_mux_stream(local, stream, shutdown).await,
+                Ok(stream) => {
+                    self.spawn_mux_bg_dial();
+                    return pump_mux_stream(local, stream, shutdown).await;
+                }
                 Err(e) => debug!("mux open failed ({e}); falling back to pooled/direct TCP"),
             }
         }

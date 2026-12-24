@@ -1,6 +1,6 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::{Mutex, Notify, mpsc};
@@ -217,6 +217,8 @@ struct MuxPoolState {
     conns: Vec<Arc<MuxConn>>,
     in_flight_dials: usize,
     rr_cursor: usize,
+    bg_backoff_ms: u64,
+    next_bg_attempt: Instant,
 }
 
 pub(crate) struct MirageMuxPool {
@@ -234,10 +236,63 @@ impl MirageMuxPool {
                 conns: Vec::new(),
                 in_flight_dials: 0,
                 rr_cursor: 0,
+                bg_backoff_ms: 0,
+                next_bg_attempt: Instant::now(),
             }),
             notify: Notify::new(),
             shutdown,
         }
+    }
+
+    pub(crate) async fn try_reserve_bg_dial(&self) -> bool {
+        if self.shutdown.is_cancelled() {
+            return false;
+        }
+        let mut st = self.state.lock().await;
+        st.conns.retain(|c| !c.is_closed());
+        let mut non_retiring = 0usize;
+        for c in &st.conns {
+            c.check_lifetime();
+            if !c.is_retiring() {
+                non_retiring += 1;
+            }
+        }
+        if non_retiring + st.in_flight_dials < self.cfg.max_conns
+            && Instant::now() >= st.next_bg_attempt
+        {
+            st.in_flight_dials += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) async fn finish_bg_dial(
+        &self,
+        res: Result<(MirageReader<OwnedReadHalf>, MirageWriter<OwnedWriteHalf>)>,
+    ) {
+        let mut st = self.state.lock().await;
+        st.in_flight_dials = st.in_flight_dials.saturating_sub(1);
+        match res {
+            Ok((reader, writer)) => {
+                if !self.shutdown.is_cancelled() {
+                    let conn = MuxConn::spawn(reader, writer, &self.cfg, self.shutdown.clone());
+                    st.conns.push(conn);
+                    st.bg_backoff_ms = 0;
+                    st.next_bg_attempt = Instant::now();
+                }
+            }
+            Err(_) => {
+                st.bg_backoff_ms = if st.bg_backoff_ms == 0 {
+                    1_000
+                } else {
+                    (st.bg_backoff_ms * 2).min(30_000)
+                };
+                st.next_bg_attempt = Instant::now() + Duration::from_millis(st.bg_backoff_ms);
+            }
+        }
+        drop(st);
+        self.notify.notify_waiters();
     }
 
     pub(crate) async fn active_conn_count(&self) -> usize {
@@ -302,7 +357,9 @@ impl MirageMuxPool {
                     non_retiring += 1;
                 }
             }
-            if non_retiring + st.in_flight_dials < self.cfg.max_conns {
+            if let Some(stream) = Self::pick_usable(&mut st, target) {
+                return Ok(stream);
+            } else if non_retiring + st.in_flight_dials < self.cfg.max_conns {
                 st.in_flight_dials += 1;
                 drop(st);
                 let dial_res = dial_mux(FLAG_MUX, TargetAddr::None).await;
@@ -313,6 +370,8 @@ impl MirageMuxPool {
                         let conn = MuxConn::spawn(reader, writer, &self.cfg, self.shutdown.clone());
                         let stream = conn.try_open_stream(target);
                         st.conns.push(conn);
+                        st.bg_backoff_ms = 0;
+                        st.next_bg_attempt = Instant::now();
                         drop(st);
                         self.notify.notify_waiters();
                         if let Some(stream) = stream {
@@ -326,8 +385,6 @@ impl MirageMuxPool {
                         return Err(e);
                     }
                 }
-            } else if let Some(stream) = Self::pick_usable(&mut st, target) {
-                return Ok(stream);
             } else if st.in_flight_dials > 0 {
                 // Register notification before dropping the mutex to prevent lost wakeups.
                 let notified = self.notify.notified();
@@ -346,5 +403,85 @@ impl MirageMuxPool {
                 ));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{CamouflageMode, ShapingProfile};
+    use crate::crypto::{CipherSuite, SecretKey};
+    use std::sync::atomic::AtomicUsize;
+    use tokio::net::{TcpListener, TcpStream};
+
+    #[tokio::test]
+    async fn warm_reuse_does_not_block_on_extra_cold_dials() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept_task = tokio::spawn(async move {
+            let mut peers = Vec::new();
+            while let Ok((s, _)) = listener.accept().await {
+                peers.push(s);
+            }
+        });
+
+        let shutdown = CancellationToken::new();
+        let pool = MirageMuxPool::new(
+            MuxConfig {
+                max_conns: 4,
+                max_streams: 32,
+                max_lifetime_secs: 240,
+                idle_timeout_secs: 90,
+            },
+            shutdown.clone(),
+        );
+        let dial_calls = Arc::new(AtomicUsize::new(0));
+        let make_dialer = |calls: Arc<AtomicUsize>| {
+            move |_flags: u8, _t: TargetAddr| {
+                let calls = Arc::clone(&calls);
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    let sock = TcpStream::connect(addr).await?;
+                    let (r, w) = sock.into_split();
+                    let reader = MirageReader::new(
+                        r,
+                        CipherSuite::ChaCha20Poly1305,
+                        SecretKey::from_bytes([1u8; 32]),
+                        SecretKey::from_bytes([2u8; 32]),
+                        CamouflageMode::None,
+                    );
+                    let writer = MirageWriter::new(
+                        w,
+                        CipherSuite::ChaCha20Poly1305,
+                        SecretKey::from_bytes([3u8; 32]),
+                        SecretKey::from_bytes([4u8; 32]),
+                        CamouflageMode::None,
+                        &ShapingProfile::Fast.shaping_config(),
+                    )?;
+                    Ok((reader, writer))
+                }
+            }
+        };
+
+        let target = TargetAddr::Domain("example.com".into(), 443);
+        let _s1 = pool
+            .open_stream(&target, make_dialer(Arc::clone(&dial_calls)))
+            .await
+            .unwrap();
+        assert_eq!(dial_calls.load(Ordering::SeqCst), 1);
+
+        let _s2 = pool
+            .open_stream(&target, make_dialer(Arc::clone(&dial_calls)))
+            .await
+            .unwrap();
+        assert_eq!(
+            dial_calls.load(Ordering::SeqCst),
+            1,
+            "second stream must reuse warm mux session without calling dial_mux synchronously"
+        );
+        assert!(pool.try_reserve_bg_dial().await);
+
+        shutdown.cancel();
+        accept_task.abort();
     }
 }
