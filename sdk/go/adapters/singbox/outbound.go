@@ -14,17 +14,23 @@ const Type = "mirage"
 
 // Options mirrors the JSON outbound emitted by `mirage export --format sing-box`.
 type Options struct {
-	Server      string                                                            `json:"server"`
-	ServerPort  uint16                                                            `json:"server_port"`
-	UDPPort     uint16                                                            `json:"udp_port,omitempty"`
-	MultiPort   *bool                                                             `json:"multi_port,omitempty"`
-	Ports       string                                                            `json:"ports,omitempty"`
-	HopInterval int                                                               `json:"hop_interval,omitempty"`
-	PSK         string                                                            `json:"psk"`
-	Camouflage  string                                                            `json:"camouflage,omitempty"`
-	TLSSNI      string                                                            `json:"tls_sni,omitempty"`
-	UDPMode     string                                                            `json:"udp_mode,omitempty"`
-	DialContext func(ctx context.Context, network, addr string) (net.Conn, error) `json:"-"`
+	Server         string                                                            `json:"server"`
+	ServerPort     uint16                                                            `json:"server_port"`
+	UDPPort        uint16                                                            `json:"udp_port,omitempty"`
+	MultiPort      *bool                                                             `json:"multi_port,omitempty"`
+	Ports          string                                                            `json:"ports,omitempty"`
+	HopInterval    int                                                               `json:"hop_interval,omitempty"`
+	PSK            string                                                            `json:"psk"`
+	Camouflage     string                                                            `json:"camouflage,omitempty"`
+	TLSSNI         string                                                            `json:"tls_sni,omitempty"`
+	UDPMode        string                                                            `json:"udp_mode,omitempty"`
+	Shaping        string                                                            `json:"shaping,omitempty"`
+	PoolMinIdle    int                                                               `json:"pool_min_idle,omitempty"`
+	PoolIdleTTL    int                                                               `json:"pool_idle_ttl,omitempty"`
+	MuxConns       int                                                               `json:"mux_conns,omitempty"`
+	MuxMaxStreams  int                                                               `json:"mux_max_streams,omitempty"`
+	MuxMaxLifetime int                                                               `json:"mux_max_lifetime,omitempty"`
+	DialContext    func(ctx context.Context, network, addr string) (net.Conn, error) `json:"-"`
 }
 
 // Outbound is a native Mirage v2 outbound implementation for sing-box (no SOCKS5).
@@ -55,18 +61,27 @@ func NewOutbound(tag string, opts Options) (*Outbound, error) {
 		udpMode = mirage.UDPMode(strings.ToLower(strings.TrimSpace(opts.UDPMode)))
 	}
 	c, err := mirage.NewClient(&mirage.Config{
-		ServerHost:  opts.Server,
-		TCPPort:     opts.ServerPort,
-		UDPPort:     udpPort,
-		MultiPort:   opts.MultiPort,
-		Ports:       opts.Ports,
-		HopInterval: time.Duration(opts.HopInterval) * time.Second,
-		PSK:         psk,
-		PSKBase64:   opts.PSK,
-		Camouflage:  camo,
-		TLSSNI:      sni,
-		UDPMode:     udpMode,
-		Shaping:     mirage.DefaultShapingConfig(),
+		ServerHost:     opts.Server,
+		TCPPort:        opts.ServerPort,
+		UDPPort:        udpPort,
+		MultiPort:      opts.MultiPort,
+		Ports:          opts.Ports,
+		HopInterval:    time.Duration(opts.HopInterval) * time.Second,
+		PSK:            psk,
+		PSKBase64:      opts.PSK,
+		Camouflage:     camo,
+		TLSSNI:         sni,
+		UDPMode:        udpMode,
+		ShapingProfile: opts.Shaping,
+		Pool: mirage.PoolConfig{
+			MinIdle: opts.PoolMinIdle,
+			IdleTTL: time.Duration(opts.PoolIdleTTL) * time.Second,
+		},
+		Mux: mirage.MuxConfig{
+			MaxConns:    opts.MuxConns,
+			MaxStreams:  opts.MuxMaxStreams,
+			MaxLifetime: time.Duration(opts.MuxMaxLifetime) * time.Second,
+		},
 		DialContext: opts.DialContext,
 	})
 	if err != nil {

@@ -12,6 +12,15 @@ import (
 	"time"
 )
 
+const hedgedDialDelay = 1200 * time.Millisecond
+
+var udpRecvBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 65535)
+		return &b
+	},
+}
+
 type idleSession struct {
 	conn      *Conn
 	createdAt time.Time
@@ -22,6 +31,7 @@ type Client struct {
 	portRanges []PortRange
 	dialer     net.Dialer
 	udpCache   *udpEpochCache
+	mux        *muxPool
 
 	poolMu        sync.Mutex
 	poolIdle      []idleSession
@@ -50,13 +60,28 @@ func NewClient(cfg *Config) (*Client, error) {
 		cp.MaxClockSkewSecs = 60
 	}
 	if cp.Shaping == (ShapingConfig{}) {
-		cp.Shaping = DefaultShapingConfig()
+		sc, err := ShapingConfigForProfile(cp.ShapingProfile)
+		if err != nil {
+			return nil, err
+		}
+		cp.Shaping = sc
 	}
 	if cp.UDPPort == 0 {
 		cp.UDPPort = cp.TCPPort
 	}
 	if cp.Pool.MinIdle > 0 && cp.Pool.IdleTTL == 0 {
 		cp.Pool.IdleTTL = 35 * time.Second
+	}
+	if cp.Mux.MaxConns > 0 {
+		if cp.Mux.MaxStreams == 0 {
+			cp.Mux.MaxStreams = 32
+		}
+		if cp.Mux.MaxLifetime == 0 {
+			cp.Mux.MaxLifetime = 240 * time.Second
+		}
+		if cp.Mux.IdleTimeout == 0 {
+			cp.Mux.IdleTimeout = 90 * time.Second
+		}
 	}
 	if err := cp.Validate(); err != nil {
 		return nil, err
@@ -73,14 +98,18 @@ func NewClient(cfg *Config) (*Client, error) {
 		}
 	}
 	poolCtx, poolCancel := context.WithCancel(context.Background())
-	return &Client{
+	client := &Client{
 		cfg:        &cp,
 		portRanges: portRanges,
 		dialer:     net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second},
 		udpCache:   newUDPEpochCache(cp.PSK),
 		poolCtx:    poolCtx,
 		poolCancel: poolCancel,
-	}, nil
+	}
+	if cp.Mux.MaxConns > 0 {
+		client.mux = newMuxPool(client, cp.Mux)
+	}
+	return client, nil
 }
 
 func tuneTCPConn(conn net.Conn) {
@@ -158,9 +187,12 @@ func jitteredHop(interval time.Duration) time.Duration {
 	return time.Duration(ms) * time.Millisecond
 }
 
-// Close stops background pool refills and closes any idle pooled connections.
+// Close stops background pool refills and closes mux and idle pooled connections.
 func (c *Client) Close() error {
 	c.poolCancel()
+	if c.mux != nil {
+		_ = c.mux.Close()
+	}
 	c.poolMu.Lock()
 	idle := c.poolIdle
 	c.poolIdle = nil
@@ -262,7 +294,86 @@ func (c *Client) schedulePoolRefill() {
 	}()
 }
 
+type dialResult struct {
+	conn *Conn
+	err  error
+}
+
 func (c *Client) openStream(ctx context.Context, flags byte, target TargetAddr) (*Conn, error) {
+	if flags != flagTCPStream && flags != flagMux {
+		return c.openStreamOnce(ctx, flags, target)
+	}
+	return c.openStreamHedged(ctx, flags, target, hedgedDialDelay)
+}
+
+func (c *Client) openStreamHedged(ctx context.Context, flags byte, target TargetAddr, delay time.Duration) (*Conn, error) {
+	hedgeCtx, cancel := context.WithCancel(ctx)
+	results := make(chan dialResult, 2)
+	launch := func() {
+		go func() {
+			conn, err := c.openStreamOnce(hedgeCtx, flags, target)
+			results <- dialResult{conn: conn, err: err}
+		}()
+	}
+	drainRemaining := func(rem int) {
+		if rem <= 0 {
+			return
+		}
+		go func() {
+			for i := 0; i < rem; i++ {
+				if late := <-results; late.conn != nil {
+					_ = late.conn.Close()
+				}
+			}
+		}()
+	}
+
+	launch()
+	inFlight := 1
+	startedSecond := false
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	timerCh := timer.C
+
+	var lastErr error
+	for {
+		select {
+		case res := <-results:
+			inFlight--
+			if res.err == nil {
+				cancel()
+				drainRemaining(inFlight)
+				return res.conn, nil
+			}
+			lastErr = res.err
+			if !startedSecond && ctx.Err() == nil {
+				startedSecond = true
+				timerCh = nil
+				timer.Stop()
+				inFlight++
+				launch()
+				continue
+			}
+			if inFlight == 0 {
+				cancel()
+				return nil, lastErr
+			}
+		case <-timerCh:
+			timerCh = nil
+			if !startedSecond && ctx.Err() == nil {
+				startedSecond = true
+				inFlight++
+				launch()
+			}
+		case <-ctx.Done():
+			cancel()
+			drainRemaining(inFlight)
+			return nil, ctx.Err()
+		}
+	}
+}
+
+func (c *Client) openStreamOnce(ctx context.Context, flags byte, target TargetAddr) (*Conn, error) {
 	addr := c.pickTCPAddr()
 	var raw net.Conn
 	var err error
@@ -277,32 +388,62 @@ func (c *Client) openStream(ctx context.Context, flags byte, target TargetAddr) 
 	if raw == nil {
 		return nil, errors.New("mirage: dialer returned nil conn")
 	}
+	stop := context.AfterFunc(ctx, func() {
+		_ = raw.Close()
+	})
+	closeOnErr := func() {
+		stop()
+		_ = raw.Close()
+	}
 	tuneTCPConn(raw)
 	wire, state, err := buildClientInit(c.cfg.PSK, flags, target, c.cfg.Camouflage, c.cfg.TLSSNI, c.cfg.Cipher)
 	if err != nil {
-		_ = raw.Close()
+		closeOnErr()
 		return nil, err
 	}
 	if dl, ok := ctx.Deadline(); ok {
 		_ = raw.SetDeadline(dl)
-		defer raw.SetDeadline(time.Time{})
 	}
 	if _, err := raw.Write(wire); err != nil {
-		_ = raw.Close()
+		closeOnErr()
 		return nil, err
 	}
 	keys, suite, err := readServerInit(raw, state, c.cfg.PSK, c.cfg.Camouflage)
 	if err != nil {
-		_ = raw.Close()
+		closeOnErr()
 		return nil, err
 	}
-	return newMirageConn(raw, keys, suite, c.cfg.Camouflage, c.cfg.Shaping)
+	conn, err := newMirageConn(raw, keys, suite, c.cfg.Camouflage, c.cfg.Shaping)
+	if err != nil {
+		closeOnErr()
+		return nil, err
+	}
+	if !stop() {
+		_ = raw.Close()
+		return nil, ctx.Err()
+	}
+	_ = raw.SetDeadline(time.Time{})
+	return conn, nil
 }
 
 func (c *Client) DialTCP(ctx context.Context, targetAddr string) (*Conn, error) {
 	target, err := ParseTargetAddr(targetAddr)
 	if err != nil {
 		return nil, err
+	}
+	if c.mux != nil {
+		ms, err := c.mux.openStream(ctx, target)
+		if err == nil {
+			return &Conn{
+				mux:         ms,
+				mode:        ms.sess.conn.mode,
+				cipherSuite: ms.sess.conn.cipherSuite,
+			}, nil
+		}
+		if ctx.Err() != nil {
+			return nil, err
+		}
+		// Automatic fallback to warm pool / direct TCP on mux dial failure.
 	}
 	if c.cfg.Pool.MinIdle > 0 {
 		ttl := c.cfg.Pool.IdleTTL
@@ -335,7 +476,7 @@ func (c *Client) DialTCP(ctx context.Context, targetAddr string) (*Conn, error) 
 			if err := picked.writeConnect(target); err == nil {
 				_ = picked.SetWriteDeadline(time.Time{})
 				c.schedulePoolRefill()
-				return picked, nil
+				return newPooledConn(picked, c, target), nil
 			}
 			_ = picked.Close()
 		}
@@ -454,7 +595,9 @@ func (p *PacketConn) ensureUoT(ctx context.Context) error {
 }
 
 func (p *PacketConn) nativeRecvLoop(conn net.Conn) {
-	buf := make([]byte, 65535)
+	bufPtr := udpRecvBufPool.Get().(*[]byte)
+	buf := *bufPtr
+	defer udpRecvBufPool.Put(bufPtr)
 	for {
 		n, err := conn.Read(buf)
 		if err != nil {
