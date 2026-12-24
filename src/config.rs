@@ -977,8 +977,7 @@ mod tests {
         assert_eq!(parsed_srv.effective_shaping(), stealth);
         parsed_srv.validate().unwrap();
 
-        let mut bad_mux = MuxConfig::default();
-        bad_mux.max_conns = 9;
+        let mut bad_mux = MuxConfig { max_conns: 9, ..Default::default() };
         assert!(bad_mux.validate().is_err());
         bad_mux = MuxConfig { max_streams: 0, ..Default::default() };
         assert!(bad_mux.validate().is_err());
