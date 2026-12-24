@@ -5,7 +5,7 @@ use crate::config::{ClientConfig, UdpMode};
 use crate::uri::MirageUri;
 
 pub fn export_uri(cfg: &ClientConfig) -> Result<String> {
-    Ok(MirageUri::from_client_config(cfg, Some("Mirage-v1".into()))?.to_uri_string())
+    Ok(MirageUri::from_client_config(cfg, Some("Mirage-v2".into()))?.to_uri_string())
 }
 
 pub fn export_sing_box(cfg: &ClientConfig) -> Result<String> {

@@ -12,7 +12,7 @@ use mirage::{client, server};
 #[command(
     name = "mirage",
     version,
-    about = "Mirage v1: custom high-randomness anti-DPI TCP/UDP proxy protocol"
+    about = "Mirage v2: custom high-randomness anti-DPI TCP/UDP proxy protocol"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -36,7 +36,7 @@ enum Commands {
         #[arg(long)]
         auto_route: bool,
     },
-    /// Export native Mirage v1 share URI and third-party outbound configurations
+    /// Export native Mirage v2 share URI and third-party outbound configurations
     Export {
         #[arg(short, long)]
         config: PathBuf,
@@ -102,6 +102,20 @@ async fn main() {
             let rendered = toml::to_string_pretty(&cfg)
                 .map_err(|e| mirage::MirageError::Config(format!("TOML serialize failed: {e}")))?;
             if let Some(path) = output {
+                #[cfg(unix)]
+                {
+                    use std::io::Write;
+                    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+                    let mut f = std::fs::OpenOptions::new()
+                        .write(true)
+                        .create(true)
+                        .truncate(true)
+                        .mode(0o600)
+                        .open(&path)?;
+                    f.write_all(rendered.as_bytes())?;
+                    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+                }
+                #[cfg(not(unix))]
                 std::fs::write(&path, &rendered)?;
                 println!("wrote {}", path.display());
             } else {
