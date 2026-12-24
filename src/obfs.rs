@@ -3,7 +3,7 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::config::{CamouflageMode, ShapingConfig};
-use crate::crypto::{random_bool, random_range_u64, random_range_usize};
+use crate::crypto::{random_bytes, random_range_usize};
 use crate::{MirageError, Result};
 
 pub const PRINTABLE_PREFIX_LEN: usize = 24;
@@ -27,7 +27,7 @@ pub fn tls_client_hello_aad(sni: &[u8]) -> Vec<u8> {
 pub fn generate_printable_prefix() -> Result<[u8; PRINTABLE_PREFIX_LEN]> {
     let mut out = [0u8; PRINTABLE_PREFIX_LEN];
     for b in &mut out {
-        *b = random_range_u64(0x21, 0x7e)? as u8;
+        *b = crate::crypto::random_range_u64(0x21, 0x7e)? as u8;
     }
     Ok(out)
 }
@@ -450,11 +450,13 @@ pub async fn write_tls_app_record<W: AsyncWrite + Unpin>(
 }
 
 /// Reads a TLS ApplicationData record, returning `Ok(None)` only on clean EOF
-/// at a record boundary. Any truncation mid-header or mid-body returns an error.
-pub async fn read_tls_app_record_opt<R: AsyncRead + Unpin>(
+/// at a record boundary. Returns the 5-byte TLS header for RFC 8446-style AAD.
+/// Any truncation mid-header or mid-body returns an error.
+pub async fn read_tls_app_record_into<R: AsyncRead + Unpin>(
     reader: &mut R,
     max_len: usize,
-) -> Result<Option<Vec<u8>>> {
+    out: &mut Vec<u8>,
+) -> Result<Option<[u8; TLS_RECORD_HEADER_LEN]>> {
     let mut hdr = [0u8; TLS_RECORD_HEADER_LEN];
     if reader.read(&mut hdr[..1]).await? == 0 {
         return Ok(None);
@@ -467,9 +469,24 @@ pub async fn read_tls_app_record_opt<R: AsyncRead + Unpin>(
     if len > max_len {
         return Err(MirageError::Protocol("TLS ApplicationData exceeds max".into()));
     }
-    let mut buf = vec![0u8; len];
-    reader.read_exact(&mut buf).await?;
-    Ok(Some(buf))
+    out.resize(len, 0u8);
+    reader.read_exact(out).await?;
+    Ok(Some(hdr))
+}
+
+pub async fn read_tls_app_record_opt<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    max_len: usize,
+) -> Result<Option<Vec<u8>>> {
+    let mut buf = Vec::new();
+    if read_tls_app_record_into(reader, max_len, &mut buf)
+        .await?
+        .is_some()
+    {
+        Ok(Some(buf))
+    } else {
+        Ok(None)
+    }
 }
 
 pub async fn read_tls_app_record<R: AsyncRead + Unpin>(
@@ -484,43 +501,128 @@ pub async fn read_tls_app_record<R: AsyncRead + Unpin>(
     })
 }
 
+/// Fast per-session CSPRNG backed by a buffered BLAKE3-XOF stream seeded once
+/// from OS randomness so framing never triggers per-frame `getrandom` syscalls.
+struct SessionRng {
+    xof: blake3::OutputReader,
+    buf: [u8; 512],
+    pos: usize,
+}
+
+impl SessionRng {
+    fn from_os() -> Result<Self> {
+        let seed = zeroize::Zeroizing::new(random_bytes::<32>()?);
+        let xof = blake3::Hasher::new_keyed(&seed).finalize_xof();
+        Ok(Self {
+            xof,
+            buf: [0u8; 512],
+            pos: 512,
+        })
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        if self.pos + 8 > self.buf.len() {
+            self.xof.fill(&mut self.buf);
+            self.pos = 0;
+        }
+        let mut raw = [0u8; 8];
+        raw.copy_from_slice(&self.buf[self.pos..self.pos + 8]);
+        self.pos += 8;
+        u64::from_le_bytes(raw)
+    }
+
+    fn range_u64(&mut self, min: u64, max: u64) -> u64 {
+        if min >= max {
+            return min;
+        }
+        let span = max - min;
+        if span == u64::MAX {
+            return self.next_u64();
+        }
+        let bound = span + 1;
+        let limit = u64::MAX - (u64::MAX % bound);
+        loop {
+            let v = self.next_u64();
+            if v < limit {
+                return min + (v % bound);
+            }
+        }
+    }
+
+    fn range_usize(&mut self, min: usize, max: usize) -> usize {
+        if min >= max {
+            return min;
+        }
+        self.range_u64(min as u64, max as u64) as usize
+    }
+
+    fn gen_bool(&mut self, prob: f64) -> bool {
+        if prob <= 0.0 {
+            return false;
+        }
+        if prob >= 1.0 {
+            return true;
+        }
+        let sample = self.next_u64() as f64 / (u64::MAX as f64 + 1.0);
+        sample < prob
+    }
+}
+
 /// Per-session stochastic traffic morphing profile.
 /// Early frames (`0..early_cutoff`) use irregular small chunks, wide padding,
 /// jitter, and probabilistic chaff to disrupt TLS-in-TLS & ML classifiers.
 /// Bulk frames taper to large chunks and low padding for high throughput.
-#[derive(Debug, Clone)]
 pub struct SessionMorphProfile {
     cfg: ShapingConfig,
+    rng: SessionRng,
     pub early_cutoff: u64,
     pub early_chunk_cap: usize,
     pub early_pad_extra: usize,
     pub jitter_cap_ms: u64,
     pub chaff_prob: f64,
     frames_sent: u64,
+    data_frames_sent: u64,
+}
+
+impl std::fmt::Debug for SessionMorphProfile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionMorphProfile")
+            .field("early_cutoff", &self.early_cutoff)
+            .field("early_chunk_cap", &self.early_chunk_cap)
+            .field("early_pad_extra", &self.early_pad_extra)
+            .field("jitter_cap_ms", &self.jitter_cap_ms)
+            .field("chaff_prob", &self.chaff_prob)
+            .field("frames_sent", &self.frames_sent)
+            .field("data_frames_sent", &self.data_frames_sent)
+            .finish()
+    }
 }
 
 impl SessionMorphProfile {
     pub fn sample(cfg: &ShapingConfig) -> Result<Self> {
-        let early_cutoff = random_range_u64(cfg.early_frames_min as u64, cfg.early_frames_max as u64)?;
-        let early_chunk_cap = random_range_usize(cfg.early_chunk_min, cfg.early_chunk_max)?;
+        let mut rng = SessionRng::from_os()?;
+        let early_cutoff = rng.range_u64(cfg.early_frames_min as u64, cfg.early_frames_max as u64);
+        let early_chunk_cap = rng.range_usize(cfg.early_chunk_min, cfg.early_chunk_max);
         let half_pad_span = cfg.early_pad_max.saturating_sub(cfg.early_pad_min) / 2;
-        let early_pad_extra = random_range_usize(0, half_pad_span)?;
+        let early_pad_extra = rng.range_usize(0, half_pad_span);
         let jitter_cap_ms = if cfg.jitter_max_ms == 0 {
             0
         } else {
-            random_range_u64(1, cfg.jitter_max_ms)?
+            rng.range_u64(1, cfg.jitter_max_ms)
         };
-        let jitter_factor = (random_range_u64(60, 140)? as f64) / 100.0;
+        let jitter_factor = (rng.range_u64(60, 140) as f64) / 100.0;
         let chaff_prob = (cfg.chaff_prob * jitter_factor).clamp(0.0, 0.5);
 
         Ok(Self {
             cfg: cfg.clone(),
+            rng,
             early_cutoff,
             early_chunk_cap,
             early_pad_extra,
             jitter_cap_ms,
             chaff_prob,
             frames_sent: 0,
+            data_frames_sent: 0,
         })
     }
 
@@ -528,19 +630,26 @@ impl SessionMorphProfile {
         self.frames_sent < self.early_cutoff
     }
 
-    pub fn next_chunk_len(&self, remaining: usize) -> Result<usize> {
+    pub fn next_chunk_len(&mut self, remaining: usize) -> usize {
         if remaining == 0 {
-            return Ok(0);
+            return 0;
+        }
+        // Guarantee inner TLS ClientHello (~517 B) splits across >= 2 outer frames (USENIX '24).
+        if self.data_frames_sent == 0 && remaining >= 256 && self.early_cutoff > 1 {
+            let lo = self.cfg.early_chunk_min.min(remaining / 2).max(1);
+            let hi = (remaining - 64).min(384).max(lo);
+            let split = self.rng.range_usize(lo, hi);
+            return split.min(crate::protocol::MAX_FRAME_PAYLOAD);
         }
         let target = if self.is_early() {
-            random_range_usize(self.cfg.early_chunk_min, self.early_chunk_cap)?
+            self.rng.range_usize(self.cfg.early_chunk_min, self.early_chunk_cap)
         } else {
-            random_range_usize(self.cfg.bulk_chunk_min, self.cfg.bulk_chunk_max)?
+            self.rng.range_usize(self.cfg.bulk_chunk_min, self.cfg.bulk_chunk_max)
         };
-        Ok(remaining.min(target).min(crate::protocol::MAX_FRAME_PAYLOAD))
+        remaining.min(target).min(crate::protocol::MAX_FRAME_PAYLOAD)
     }
 
-    pub fn next_pad_len(&self, payload_len: usize) -> Result<usize> {
+    pub fn next_pad_len(&mut self, payload_len: usize) -> usize {
         let max_pad = crate::protocol::MAX_FRAME_PAD;
         if self.is_early() || payload_len < 256 {
             let min = self.cfg.early_pad_min.min(max_pad);
@@ -550,33 +659,48 @@ impl SessionMorphProfile {
                 .saturating_sub(self.early_pad_extra / 2)
                 .max(min)
                 .min(max_pad);
-            let base = random_range_usize(min, max)?;
-            Ok(base.min(max_pad))
+            self.rng.range_usize(min, max).min(max_pad)
         } else {
-            random_range_usize(0, self.cfg.bulk_pad_max.min(max_pad))
+            self.rng.range_usize(0, self.cfg.bulk_pad_max.min(max_pad))
         }
     }
 
-    pub async fn maybe_jitter(&self) {
+    pub fn next_close_pad_len(&mut self) -> usize {
+        self.rng.range_usize(0, 64)
+    }
+
+    pub fn next_chaff_len(&mut self) -> usize {
+        self.rng.range_usize(16, 160)
+    }
+
+    pub async fn maybe_jitter(&mut self) {
         if !self.is_early() || self.jitter_cap_ms == 0 {
             return;
         }
-        if let Ok(ms) = random_range_u64(0, self.jitter_cap_ms)
-            && ms > 0
-        {
+        let ms = self.rng.range_u64(0, self.jitter_cap_ms);
+        if ms > 0 {
             tokio::time::sleep(Duration::from_millis(ms)).await;
         }
     }
 
-    pub fn should_emit_chaff(&self) -> bool {
+    pub fn should_emit_chaff(&mut self) -> bool {
         if !self.is_early() || self.chaff_prob <= 0.0 {
             return false;
         }
-        random_bool(self.chaff_prob).unwrap_or(false)
+        self.rng.gen_bool(self.chaff_prob)
     }
 
     pub fn on_frame_sent(&mut self) {
-        self.frames_sent = self.frames_sent.saturating_add(1);
+        self.on_frame_sent_typed(true, true);
+    }
+
+    pub fn on_frame_sent_typed(&mut self, is_data: bool, count_early: bool) {
+        if count_early {
+            self.frames_sent = self.frames_sent.saturating_add(1);
+        }
+        if is_data {
+            self.data_frames_sent = self.data_frames_sent.saturating_add(1);
+        }
     }
 }
 

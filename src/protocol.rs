@@ -6,23 +6,25 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio_util::sync::CancellationToken;
 use x25519_dalek::EphemeralSecret;
 
-use crate::config::{CamouflageMode, ShapingConfig};
+use crate::config::{CamouflageMode, CipherPreference, ShapingConfig};
 use crate::crypto::{
-    AEAD_TAG_LEN, NONCE24_LEN, SALT16_LEN, SecretKey, SessionKeys, aead_decrypt, aead_encrypt,
-    derive_session_keys, derive_tcp_client_body_key, derive_tcp_client_hdr_key,
-    derive_tcp_server_key, derive_udp_epoch_key, fill_random, random_bytes, random_range_usize,
-    rekey_direction, seq_to_nonce, x25519_dh, x25519_keypair, xaead_decrypt, xaead_encrypt,
+    AEAD_TAG_LEN, CipherSuite, DataCipher, NONCE24_LEN, SALT16_LEN, SecretKey, SessionKeys,
+    UdpEpochCipherCache, aead_decrypt, aead_encrypt, client_cipher_offer, derive_session_keys,
+    derive_tcp_client_body_key, derive_tcp_client_hdr_key, derive_tcp_server_key,
+    derive_udp_epoch_key, fill_random, random_bytes, random_range_usize, rekey_direction,
+    select_server_cipher, seq_to_nonce, x25519_dh, x25519_keypair, xaead_decrypt, xaead_encrypt,
 };
 use crate::obfs::{
     SessionMorphProfile, prepare_client_camouflage_aad, read_server_init_tls,
-    read_tls_app_record_opt, wrap_client_init, wrap_server_init_tls, write_tls_app_record,
+    read_tls_app_record_into, wrap_client_init, wrap_server_init_tls,
 };
 use crate::replay::{ReplayCache, salt16_to_token, unix_now, verify_timestamp};
 use crate::{MirageError, Result};
 
-pub const PROTOCOL_VERSION: u8 = 0x01;
+pub const PROTOCOL_VERSION: u8 = 0x02;
 pub const FLAG_TCP_STREAM: u8 = 0x01;
 pub const FLAG_UDP_OVER_TCP: u8 = 0x02;
+pub const FLAG_POOLED_TCP: u8 = 0x03;
 
 pub const CLIENT_HDR_PT_LEN: usize = 32;
 pub const CLIENT_HDR_CT_LEN: usize = CLIENT_HDR_PT_LEN + AEAD_TAG_LEN; // 48
@@ -40,7 +42,10 @@ pub const MAX_HANDSHAKE_PAD: usize = 512;
 pub const MAX_HANDSHAKE_WIRE: usize = 2048;
 pub const MAX_FRAME_PAYLOAD: usize = 16384;
 pub const MAX_FRAME_PAD: usize = 1024;
+pub const MAX_TLS_FRAME_WIRE: usize =
+    FRAME_LEN_PT_LEN + MAX_FRAME_PAYLOAD + MAX_FRAME_PAD + AEAD_TAG_LEN;
 pub const MAX_FRAME_WIRE: usize = FRAME_LEN_CT_LEN + MAX_FRAME_PAYLOAD + MAX_FRAME_PAD + AEAD_TAG_LEN;
+const BULK_BATCH_BYTES: usize = 64 * 1024;
 
 pub const REKEY_INTERVAL: u64 = 1 << 20;
 pub const UDP_EPOCH_SECS: u64 = 3600;
@@ -150,6 +155,7 @@ pub enum FrameType {
     UdpOverTcp = 0x02,
     Chaff = 0x03,
     Close = 0x04,
+    Connect = 0x05,
 }
 
 impl FrameType {
@@ -159,6 +165,7 @@ impl FrameType {
             0x02 => Ok(FrameType::UdpOverTcp),
             0x03 => Ok(FrameType::Chaff),
             0x04 => Ok(FrameType::Close),
+            0x05 => Ok(FrameType::Connect),
             other => Err(MirageError::Protocol(format!("unknown frame type: {other:#x}"))),
         }
     }
@@ -168,6 +175,7 @@ pub struct ClientHandshakeState {
     pub client_salt: [u8; SALT16_LEN],
     pub client_eph_secret: EphemeralSecret,
     pub client_eph_pub: [u8; 32],
+    pub cipher_offer: u8,
 }
 
 pub struct ParsedClientInit {
@@ -176,6 +184,8 @@ pub struct ParsedClientInit {
     pub flags: u8,
     pub client_eph_pub: [u8; 32],
     pub target: TargetAddr,
+    pub cipher_offer: u8,
+    pub cipher_prefer: CipherSuite,
 }
 
 pub fn build_client_init(
@@ -184,17 +194,18 @@ pub fn build_client_init(
     target: &TargetAddr,
     camouflage: CamouflageMode,
     tls_sni: &str,
+    cipher_pref: CipherPreference,
 ) -> Result<(Vec<u8> /* wire */, ClientHandshakeState)> {
     let client_salt: [u8; SALT16_LEN] = random_bytes()?;
     let (client_eph_secret, client_eph_pub) = x25519_keypair();
     let pad_len = random_range_usize(16, 192)?.min(MAX_HANDSHAKE_PAD);
+    let (cipher_offer, cipher_prefer) = client_cipher_offer(cipher_pref);
 
     let mut body = Vec::with_capacity(64 + pad_len);
     body.extend_from_slice(&client_eph_pub);
     target.encode(&mut body)?;
-    let pad_start = body.len();
-    body.resize(pad_start + pad_len, 0u8);
-    fill_random(&mut body[pad_start..])?;
+    // Zero-filled padding is indistinguishable from random once encrypted by AEAD.
+    body.resize(body.len() + pad_len, 0u8);
     if body.len() > MAX_BODY_LEN {
         return Err(MirageError::Protocol("ClientInit body exceeds max".into()));
     }
@@ -206,7 +217,9 @@ pub fn build_client_init(
     hdr[2..10].copy_from_slice(&now.to_be_bytes());
     hdr[10..12].copy_from_slice(&(body.len() as u16).to_be_bytes());
     hdr[12..14].copy_from_slice(&(pad_len as u16).to_be_bytes());
-    fill_random(&mut hdr[14..])?;
+    hdr[14] = cipher_offer;
+    hdr[15] = cipher_prefer as u8;
+    fill_random(&mut hdr[16..])?;
 
     let (printable_prefix, cam_aad) = prepare_client_camouflage_aad(camouflage, tls_sni)?;
     let hdr_key = derive_tcp_client_hdr_key(psk, &client_salt);
@@ -231,6 +244,7 @@ pub fn build_client_init(
             client_salt,
             client_eph_secret,
             client_eph_pub,
+            cipher_offer,
         },
     ))
 }
@@ -287,7 +301,7 @@ pub fn parse_client_init(
         return Err(MirageError::AuthFailed);
     }
     let flags = hdr[1];
-    if flags != FLAG_TCP_STREAM && flags != FLAG_UDP_OVER_TCP {
+    if flags != FLAG_TCP_STREAM && flags != FLAG_UDP_OVER_TCP && flags != FLAG_POOLED_TCP {
         return Err(MirageError::AuthFailed);
     }
     let ts = u64::from_be_bytes(hdr[2..10].try_into().expect("8 bytes"));
@@ -297,6 +311,11 @@ pub fn parse_client_init(
     let body_len = u16::from_be_bytes([hdr[10], hdr[11]]) as usize;
     let pad_len = u16::from_be_bytes([hdr[12], hdr[13]]) as usize;
     if !(33..=MAX_BODY_LEN).contains(&body_len) || pad_len > MAX_HANDSHAKE_PAD {
+        return Err(MirageError::AuthFailed);
+    }
+    let cipher_offer = hdr[14];
+    let cipher_prefer = CipherSuite::from_u8(hdr[15]).map_err(|_| MirageError::AuthFailed)?;
+    if (cipher_offer & cipher_prefer.bit()) == 0 {
         return Err(MirageError::AuthFailed);
     }
     let expected_total = CLIENT_FIXED_INNER_LEN + body_len + AEAD_TAG_LEN;
@@ -335,6 +354,8 @@ pub fn parse_client_init(
         flags,
         client_eph_pub,
         target,
+        cipher_offer,
+        cipher_prefer,
     })
 }
 
@@ -342,7 +363,10 @@ pub fn build_server_init(
     parsed: &ParsedClientInit,
     psk: &SecretKey,
     camouflage: CamouflageMode,
+    server_cipher_pref: CipherPreference,
 ) -> Result<(Vec<u8> /* wire */, SessionKeys)> {
+    let chosen_cipher =
+        select_server_cipher(server_cipher_pref, parsed.cipher_offer, parsed.cipher_prefer)?;
     let server_salt: [u8; SALT16_LEN] = random_bytes()?;
     let (server_eph_secret, server_eph_pub) = x25519_keypair();
     let shared = x25519_dh(server_eph_secret, parsed.client_eph_pub)?;
@@ -353,17 +377,19 @@ pub fn build_server_init(
         &server_salt,
         &parsed.client_eph_pub,
         &server_eph_pub,
+        PROTOCOL_VERSION,
+        chosen_cipher,
     );
 
     let pad_len = random_range_usize(16, 256)?;
-    let mut pad = vec![0u8; pad_len];
-    fill_random(&mut pad)?;
+    let pad = vec![0u8; pad_len];
 
     let mut hdr = [0u8; SERVER_HDR_PT_LEN];
     hdr[..32].copy_from_slice(&server_eph_pub);
     hdr[32..34].copy_from_slice(&(pad_len as u16).to_be_bytes());
     hdr[34] = 0x00; // OK
-    fill_random(&mut hdr[35..])?;
+    hdr[35] = chosen_cipher as u8;
+    fill_random(&mut hdr[36..])?;
 
     let srv_key = derive_tcp_server_key(psk, &parsed.client_salt, &server_salt);
     let mut hdr_aad = [0u8; 32];
@@ -440,6 +466,10 @@ pub async fn read_server_init<R: AsyncRead + Unpin>(
     if status != 0x00 {
         return Err(MirageError::AuthFailed);
     }
+    let chosen_cipher = CipherSuite::from_u8(hdr[35]).map_err(|_| MirageError::AuthFailed)?;
+    if (state.cipher_offer & chosen_cipher.bit()) == 0 {
+        return Err(MirageError::AuthFailed);
+    }
     let srv_key = derive_tcp_server_key(psk, &state.client_salt, &server_salt);
     let _pad = aead_decrypt(&srv_key, &seq_to_nonce(1), &enc_hdr, &enc_pad)?;
 
@@ -451,13 +481,20 @@ pub async fn read_server_init<R: AsyncRead + Unpin>(
         &server_salt,
         &state.client_eph_pub,
         &server_eph_pub,
+        PROTOCOL_VERSION,
+        chosen_cipher,
     ))
 }
 
 pub struct MirageWriter<W> {
     inner: W,
+    cipher: CipherSuite,
     data_key: SecretKey,
     len_key: SecretKey,
+    data_cipher: DataCipher,
+    len_cipher: Option<DataCipher>,
+    /// Lazily allocated reusable wire buffer so idle pooled sockets hold zero scratch RAM.
+    scratch: Vec<u8>,
     seq: u64,
     rekey_interval: u64,
     camouflage: CamouflageMode,
@@ -467,15 +504,27 @@ pub struct MirageWriter<W> {
 impl<W: AsyncWrite + Unpin> MirageWriter<W> {
     pub fn new(
         inner: W,
+        cipher: CipherSuite,
         data_key: SecretKey,
         len_key: SecretKey,
         camouflage: CamouflageMode,
         shaping: &ShapingConfig,
     ) -> Result<Self> {
+        let data_cipher = DataCipher::new(cipher, &data_key);
+        let len_cipher = match camouflage {
+            CamouflageMode::Tls => None,
+            CamouflageMode::None | CamouflageMode::Printable => {
+                Some(DataCipher::new(cipher, &len_key))
+            }
+        };
         Ok(Self {
             inner,
+            cipher,
             data_key,
             len_key,
+            data_cipher,
+            len_cipher,
+            scratch: Vec::new(),
             seq: 0,
             rekey_interval: REKEY_INTERVAL,
             camouflage,
@@ -483,69 +532,165 @@ impl<W: AsyncWrite + Unpin> MirageWriter<W> {
         })
     }
 
+    pub fn cipher(&self) -> CipherSuite {
+        self.cipher
+    }
+
     pub fn set_rekey_interval(&mut self, interval: u64) {
         self.rekey_interval = interval.max(1);
     }
 
-    pub async fn write_frame(&mut self, frame_type: FrameType, payload: &[u8]) -> Result<()> {
+    fn encode_frame_into_scratch(&mut self, frame_type: FrameType, payload: &[u8]) -> Result<()> {
         if payload.len() > MAX_FRAME_PAYLOAD {
             return Err(MirageError::Protocol("frame payload exceeds max".into()));
         }
         let pad_len = if frame_type == FrameType::Close {
-            random_range_usize(0, 64)?
+            self.shaper.next_close_pad_len()
         } else {
-            self.shaper.next_pad_len(payload.len())?
+            self.shaper.next_pad_len(payload.len())
         };
-        let mut body = vec![0u8; payload.len() + pad_len];
-        body[..payload.len()].copy_from_slice(payload);
-        if pad_len > 0 {
-            fill_random(&mut body[payload.len()..])?;
-        }
-
-        let mut len_pt = [0u8; FRAME_LEN_PT_LEN];
-        len_pt[0] = frame_type as u8;
-        len_pt[1..3].copy_from_slice(&(payload.len() as u16).to_be_bytes());
-        len_pt[3..5].copy_from_slice(&(pad_len as u16).to_be_bytes());
-
         let nonce = seq_to_nonce(self.seq);
-        let enc_len = aead_encrypt(&self.len_key, &nonce, b"", &len_pt)?;
-        let enc_body = aead_encrypt(&self.data_key, &nonce, &enc_len, &body)?;
-
-        let mut frame = Vec::with_capacity(enc_len.len() + enc_body.len());
-        frame.extend_from_slice(&enc_len);
-        frame.extend_from_slice(&enc_body);
 
         match self.camouflage {
-            CamouflageMode::Tls => write_tls_app_record(&mut self.inner, &frame).await?,
+            CamouflageMode::Tls => {
+                // Single-AEAD TLS 1.3-style framing with the 5-byte TLS header bound as AAD.
+                let pt_len = FRAME_LEN_PT_LEN + payload.len() + pad_len;
+                let rec_len = pt_len + AEAD_TAG_LEN;
+                if rec_len > u16::MAX as usize {
+                    return Err(MirageError::Protocol("TLS AppData record too large".into()));
+                }
+                let tls_hdr = [0x17, 0x03, 0x03, (rec_len >> 8) as u8, rec_len as u8];
+                self.scratch.extend_from_slice(&tls_hdr);
+                let pt_start = self.scratch.len();
+                self.scratch.push(frame_type as u8);
+                self.scratch
+                    .extend_from_slice(&(payload.len() as u16).to_be_bytes());
+                self.scratch
+                    .extend_from_slice(&(pad_len as u16).to_be_bytes());
+                self.scratch.extend_from_slice(payload);
+                if pad_len > 0 {
+                    self.scratch.resize(pt_start + pt_len, 0u8);
+                }
+                let tag = self.data_cipher.encrypt_in_place_detached(
+                    &nonce,
+                    &tls_hdr,
+                    &mut self.scratch[pt_start..pt_start + pt_len],
+                )?;
+                self.scratch.extend_from_slice(&tag);
+            }
             CamouflageMode::None | CamouflageMode::Printable => {
-                self.inner.write_all(&frame).await?;
+                let len_start = self.scratch.len();
+                self.scratch.push(frame_type as u8);
+                self.scratch
+                    .extend_from_slice(&(payload.len() as u16).to_be_bytes());
+                self.scratch
+                    .extend_from_slice(&(pad_len as u16).to_be_bytes());
+                let len_cipher = self
+                    .len_cipher
+                    .as_ref()
+                    .expect("len_cipher present outside TLS mode");
+                let len_tag = len_cipher.encrypt_in_place_detached(
+                    &nonce,
+                    b"",
+                    &mut self.scratch[len_start..len_start + FRAME_LEN_PT_LEN],
+                )?;
+                self.scratch.extend_from_slice(&len_tag);
+
+                let body_start = self.scratch.len();
+                let body_len = payload.len() + pad_len;
+                self.scratch.extend_from_slice(payload);
+                if pad_len > 0 {
+                    self.scratch.resize(body_start + body_len, 0u8);
+                }
+                let (left, right) = self.scratch.split_at_mut(body_start);
+                let enc_len = &left[len_start..len_start + FRAME_LEN_CT_LEN];
+                let body_tag = self.data_cipher.encrypt_in_place_detached(
+                    &nonce,
+                    enc_len,
+                    &mut right[..body_len],
+                )?;
+                self.scratch.extend_from_slice(&body_tag);
             }
         }
-        self.inner.flush().await?;
 
         self.seq += 1;
         if self.seq == self.rekey_interval {
             rekey_direction(&mut self.data_key, &mut self.len_key);
+            self.data_cipher = DataCipher::new(self.cipher, &self.data_key);
+            if self.len_cipher.is_some() {
+                self.len_cipher = Some(DataCipher::new(self.cipher, &self.len_key));
+            }
             self.seq = 0;
         }
-        self.shaper.on_frame_sent();
+        self.shaper.on_frame_sent_typed(
+            frame_type == FrameType::Data,
+            frame_type != FrameType::Connect,
+        );
         Ok(())
+    }
+
+    async fn write_frame_inner(
+        &mut self,
+        frame_type: FrameType,
+        payload: &[u8],
+        flush: bool,
+    ) -> Result<()> {
+        self.scratch.clear();
+        self.encode_frame_into_scratch(frame_type, payload)?;
+        self.inner.write_all(&self.scratch).await?;
+        if flush {
+            self.inner.flush().await?;
+        }
+        Ok(())
+    }
+
+    pub async fn write_frame(&mut self, frame_type: FrameType, payload: &[u8]) -> Result<()> {
+        self.write_frame_inner(frame_type, payload, true).await
+    }
+
+    pub async fn write_connect(&mut self, target: &TargetAddr) -> Result<()> {
+        let mut encoded = Vec::with_capacity(32);
+        target.encode(&mut encoded)?;
+        self.write_frame(FrameType::Connect, &encoded).await
     }
 
     pub async fn write_data_shaped(&mut self, data: &[u8]) -> Result<()> {
         let mut offset = 0usize;
+        let mut need_flush = false;
         while offset < data.len() {
-            if self.shaper.should_emit_chaff() {
-                let chaff_len = random_range_usize(16, 160)?;
-                let mut chaff = vec![0u8; chaff_len];
-                fill_random(&mut chaff)?;
-                self.write_frame(FrameType::Chaff, &chaff).await?;
+            if self.shaper.is_early() {
+                if self.shaper.should_emit_chaff() {
+                    let chaff_len = self.shaper.next_chaff_len();
+                    let chaff = vec![0u8; chaff_len];
+                    self.write_frame_inner(FrameType::Chaff, &chaff, true)
+                        .await?;
+                }
+                let chunk_len = self.shaper.next_chunk_len(data.len() - offset);
+                self.shaper.maybe_jitter().await;
+                self.write_frame_inner(FrameType::Data, &data[offset..offset + chunk_len], true)
+                    .await?;
+                offset += chunk_len;
+                need_flush = false;
+            } else {
+                // Batch bulk frames into one write syscall (<= 64 KiB) without altering early-flight timing.
+                self.scratch.clear();
+                while offset < data.len()
+                    && !self.shaper.is_early()
+                    && self.scratch.len() < BULK_BATCH_BYTES
+                {
+                    let chunk_len = self.shaper.next_chunk_len(data.len() - offset);
+                    self.encode_frame_into_scratch(
+                        FrameType::Data,
+                        &data[offset..offset + chunk_len],
+                    )?;
+                    offset += chunk_len;
+                }
+                self.inner.write_all(&self.scratch).await?;
+                need_flush = true;
             }
-            let chunk_len = self.shaper.next_chunk_len(data.len() - offset)?;
-            self.shaper.maybe_jitter().await;
-            self.write_frame(FrameType::Data, &data[offset..offset + chunk_len])
-                .await?;
-            offset += chunk_len;
+        }
+        if need_flush {
+            self.inner.flush().await?;
         }
         Ok(())
     }
@@ -566,8 +711,13 @@ impl<W: AsyncWrite + Unpin> MirageWriter<W> {
 
 pub struct MirageReader<R> {
     inner: R,
+    cipher: CipherSuite,
     data_key: SecretKey,
     len_key: SecretKey,
+    data_cipher: DataCipher,
+    len_cipher: Option<DataCipher>,
+    /// Lazily allocated reusable wire buffer so idle pooled sockets hold zero scratch RAM.
+    scratch: Vec<u8>,
     seq: u64,
     rekey_interval: u64,
     camouflage: CamouflageMode,
@@ -576,85 +726,158 @@ pub struct MirageReader<R> {
 impl<R: AsyncRead + Unpin> MirageReader<R> {
     pub fn new(
         inner: R,
+        cipher: CipherSuite,
         data_key: SecretKey,
         len_key: SecretKey,
         camouflage: CamouflageMode,
     ) -> Self {
+        let data_cipher = DataCipher::new(cipher, &data_key);
+        let len_cipher = match camouflage {
+            CamouflageMode::Tls => None,
+            CamouflageMode::None | CamouflageMode::Printable => {
+                Some(DataCipher::new(cipher, &len_key))
+            }
+        };
         Self {
             inner,
+            cipher,
             data_key,
             len_key,
+            data_cipher,
+            len_cipher,
+            scratch: Vec::new(),
             seq: 0,
             rekey_interval: REKEY_INTERVAL,
             camouflage,
         }
     }
 
+    pub fn cipher(&self) -> CipherSuite {
+        self.cipher
+    }
+
     pub fn set_rekey_interval(&mut self, interval: u64) {
         self.rekey_interval = interval.max(1);
     }
 
-    /// Reads the next non-chaff frame. Returns `Ok(None)` on `Close` or clean EOF
-    /// at a frame/record boundary. Mid-frame truncation returns an error.
-    pub async fn read_frame(&mut self) -> Result<Option<(FrameType, Vec<u8>)>> {
+    pub fn inner_ref(&self) -> &R {
+        &self.inner
+    }
+
+    /// Reads the next non-chaff frame into `out`, reusing internal scratch buffers.
+    /// Returns `Ok(None)` on `Close` or clean EOF at a frame/record boundary.
+    pub async fn read_frame_into(&mut self, out: &mut Vec<u8>) -> Result<Option<FrameType>> {
         loop {
             let nonce = seq_to_nonce(self.seq);
-            let (enc_len, len_pt, enc_body) = match self.camouflage {
+            let frame_type = match self.camouflage {
                 CamouflageMode::Tls => {
-                    let Some(rec) = read_tls_app_record_opt(&mut self.inner, MAX_FRAME_WIRE).await?
+                    let Some(tls_hdr) = read_tls_app_record_into(
+                        &mut self.inner,
+                        MAX_TLS_FRAME_WIRE,
+                        &mut self.scratch,
+                    )
+                    .await?
                     else {
                         return Ok(None);
                     };
-                    if rec.len() < FRAME_LEN_CT_LEN + AEAD_TAG_LEN {
+                    if self.scratch.len() < FRAME_LEN_PT_LEN + AEAD_TAG_LEN {
                         return Err(MirageError::Protocol("TLS Mirage frame too short".into()));
                     }
-                    let enc_len = rec[..FRAME_LEN_CT_LEN].to_vec();
-                    let len_pt = aead_decrypt(&self.len_key, &nonce, b"", &enc_len)?;
-                    let enc_body = rec[FRAME_LEN_CT_LEN..].to_vec();
-                    (enc_len, len_pt, enc_body)
+                    let pt_len = self.scratch.len() - AEAD_TAG_LEN;
+                    let body_tag: [u8; AEAD_TAG_LEN] =
+                        self.scratch[pt_len..].try_into().expect("16 bytes");
+                    self.data_cipher.decrypt_in_place_detached(
+                        &nonce,
+                        &tls_hdr,
+                        &mut self.scratch[..pt_len],
+                        &body_tag,
+                    )?;
+                    let frame_type = FrameType::from_u8(self.scratch[0])?;
+                    let payload_len = u16::from_be_bytes([self.scratch[1], self.scratch[2]]) as usize;
+                    let pad_len = u16::from_be_bytes([self.scratch[3], self.scratch[4]]) as usize;
+                    if payload_len > MAX_FRAME_PAYLOAD
+                        || pad_len > MAX_FRAME_PAD
+                        || FRAME_LEN_PT_LEN + payload_len + pad_len != pt_len
+                    {
+                        return Err(MirageError::Protocol("frame length out of bounds".into()));
+                    }
+                    if !matches!(frame_type, FrameType::Chaff | FrameType::Close) {
+                        out.clear();
+                        out.extend_from_slice(
+                            &self.scratch[FRAME_LEN_PT_LEN..FRAME_LEN_PT_LEN + payload_len],
+                        );
+                    }
+                    frame_type
                 }
                 CamouflageMode::None | CamouflageMode::Printable => {
-                    let mut enc_len = vec![0u8; FRAME_LEN_CT_LEN];
-                    if self.inner.read(&mut enc_len[..1]).await? == 0 {
+                    let mut enc_len_aad = [0u8; FRAME_LEN_CT_LEN];
+                    if self.inner.read(&mut enc_len_aad[..1]).await? == 0 {
                         return Ok(None);
                     }
-                    self.inner.read_exact(&mut enc_len[1..]).await?;
-                    let len_pt = aead_decrypt(&self.len_key, &nonce, b"", &enc_len)?;
+                    self.inner.read_exact(&mut enc_len_aad[1..]).await?;
+                    let mut len_pt = [0u8; FRAME_LEN_PT_LEN];
+                    len_pt.copy_from_slice(&enc_len_aad[..FRAME_LEN_PT_LEN]);
+                    let len_tag: [u8; AEAD_TAG_LEN] = enc_len_aad
+                        [FRAME_LEN_PT_LEN..FRAME_LEN_CT_LEN]
+                        .try_into()
+                        .expect("16 bytes");
+                    let len_cipher = self
+                        .len_cipher
+                        .as_ref()
+                        .expect("len_cipher present outside TLS mode");
+                    len_cipher.decrypt_in_place_detached(&nonce, b"", &mut len_pt, &len_tag)?;
+                    let frame_type = FrameType::from_u8(len_pt[0])?;
                     let payload_len = u16::from_be_bytes([len_pt[1], len_pt[2]]) as usize;
                     let pad_len = u16::from_be_bytes([len_pt[3], len_pt[4]]) as usize;
                     if payload_len > MAX_FRAME_PAYLOAD || pad_len > MAX_FRAME_PAD {
                         return Err(MirageError::Protocol("frame length out of bounds".into()));
                     }
-                    let mut enc_body = vec![0u8; payload_len + pad_len + AEAD_TAG_LEN];
-                    self.inner.read_exact(&mut enc_body).await?;
-                    (enc_len, len_pt, enc_body)
+                    let body_len = payload_len + pad_len;
+                    self.scratch.resize(body_len + AEAD_TAG_LEN, 0u8);
+                    self.inner.read_exact(&mut self.scratch).await?;
+                    let body_tag: [u8; AEAD_TAG_LEN] = self.scratch
+                        [body_len..body_len + AEAD_TAG_LEN]
+                        .try_into()
+                        .expect("16 bytes");
+                    self.data_cipher.decrypt_in_place_detached(
+                        &nonce,
+                        &enc_len_aad,
+                        &mut self.scratch[..body_len],
+                        &body_tag,
+                    )?;
+                    if !matches!(frame_type, FrameType::Chaff | FrameType::Close) {
+                        out.clear();
+                        out.extend_from_slice(&self.scratch[..payload_len]);
+                    }
+                    frame_type
                 }
             };
-
-            let frame_type = FrameType::from_u8(len_pt[0])?;
-            let payload_len = u16::from_be_bytes([len_pt[1], len_pt[2]]) as usize;
-            let pad_len = u16::from_be_bytes([len_pt[3], len_pt[4]]) as usize;
-            if payload_len > MAX_FRAME_PAYLOAD || pad_len > MAX_FRAME_PAD {
-                return Err(MirageError::Protocol("frame length out of bounds".into()));
-            }
-            if enc_body.len() != payload_len + pad_len + AEAD_TAG_LEN {
-                return Err(MirageError::Protocol("frame body size mismatch".into()));
-            }
-            let mut body = aead_decrypt(&self.data_key, &nonce, &enc_len, &enc_body)?;
-            body.truncate(payload_len);
 
             self.seq += 1;
             if self.seq == self.rekey_interval {
                 rekey_direction(&mut self.data_key, &mut self.len_key);
+                self.data_cipher = DataCipher::new(self.cipher, &self.data_key);
+                if self.len_cipher.is_some() {
+                    self.len_cipher = Some(DataCipher::new(self.cipher, &self.len_key));
+                }
                 self.seq = 0;
             }
 
             match frame_type {
                 FrameType::Chaff => continue,
                 FrameType::Close => return Ok(None),
-                FrameType::Data | FrameType::UdpOverTcp => return Ok(Some((frame_type, body))),
+                FrameType::Data | FrameType::UdpOverTcp | FrameType::Connect => {
+                    return Ok(Some(frame_type));
+                }
             }
         }
+    }
+
+    /// Reads the next non-chaff frame. Returns `Ok(None)` on `Close` or clean EOF
+    /// at a frame/record boundary. Mid-frame truncation returns an error.
+    pub async fn read_frame(&mut self) -> Result<Option<(FrameType, Vec<u8>)>> {
+        let mut out = Vec::new();
+        Ok(self.read_frame_into(&mut out).await?.map(|ft| (ft, out)))
     }
 }
 
@@ -750,17 +973,18 @@ where
     };
 
     let r2l = async move {
+        let mut frame_buf = Vec::new();
         loop {
             tokio::select! {
                 _ = stop_r.cancelled() => {
                     let _ = l_write.shutdown().await;
                     break;
                 }
-                res = m_reader.read_frame() => {
+                res = m_reader.read_frame_into(&mut frame_buf) => {
                     match res {
-                        Ok(Some((FrameType::Data, data))) => {
-                            if !data.is_empty()
-                                && let Err(e) = l_write.write_all(&data).await
+                        Ok(Some(FrameType::Data)) => {
+                            if !frame_buf.is_empty()
+                                && let Err(e) = l_write.write_all(&frame_buf).await
                             {
                                 stop_r.cancel();
                                 return Err(MirageError::Io(e));
@@ -829,6 +1053,144 @@ pub struct UdpPacket {
     pub payload: Vec<u8>,
 }
 
+pub fn encode_udp_datagram_cached(
+    cache: &UdpEpochCipherCache,
+    pkt: &UdpPacket,
+    now: u64,
+    max_wire_size: usize,
+    max_pad: usize,
+) -> Result<Vec<u8>> {
+    let epoch = now / UDP_EPOCH_SECS;
+    let rnd: [u8; NONCE24_LEN + 2] = random_bytes()?;
+    let mut nonce = [0u8; NONCE24_LEN];
+    nonce.copy_from_slice(&rnd[..NONCE24_LEN]);
+    let pad_seed = u16::from_le_bytes([rnd[NONCE24_LEN], rnd[NONCE24_LEN + 1]]);
+    let mut wire = Vec::with_capacity(NONCE24_LEN + 64 + pkt.payload.len() + max_pad + AEAD_TAG_LEN);
+    wire.extend_from_slice(&nonce);
+    wire.push(pkt.direction);
+    wire.extend_from_slice(&pkt.session_id.to_be_bytes());
+    wire.extend_from_slice(&pkt.seq.to_be_bytes());
+    wire.extend_from_slice(&pkt.timestamp.to_be_bytes());
+    pkt.addr.encode(&mut wire)?;
+    if pkt.payload.len() > u16::MAX as usize {
+        return Err(MirageError::Protocol("UDP payload too large".into()));
+    }
+    wire.extend_from_slice(&(pkt.payload.len() as u16).to_be_bytes());
+    wire.extend_from_slice(&pkt.payload);
+
+    let overhead = NONCE24_LEN + AEAD_TAG_LEN;
+    let pt_len = wire.len() - NONCE24_LEN;
+    let available = max_wire_size.saturating_sub(overhead + pt_len);
+    let pad_cap = available.min(max_pad);
+    let pad_len = if pad_cap > 0 {
+        ((pad_seed as u32 * (pad_cap as u32 + 1)) >> 16) as usize
+    } else {
+        0
+    };
+    if pad_len > 0 {
+        wire.resize(wire.len() + pad_len, 0u8);
+    }
+
+    let full_pt_len = wire.len() - NONCE24_LEN;
+    let tag = cache.encrypt_detached(
+        epoch,
+        &nonce,
+        b"",
+        &mut wire[NONCE24_LEN..NONCE24_LEN + full_pt_len],
+    )?;
+    wire.extend_from_slice(&tag);
+    Ok(wire)
+}
+
+pub fn decode_udp_datagram_cached(
+    cache: &UdpEpochCipherCache,
+    wire: &[u8],
+    now: u64,
+    max_skew: u64,
+) -> Result<([u8; NONCE24_LEN], UdpPacket)> {
+    // Minimum: 24 nonce + (1+8+8+8+1+2 = 28) pt + 16 tag = 68 bytes.
+    if wire.len() < NONCE24_LEN + 28 + AEAD_TAG_LEN {
+        return Err(MirageError::AuthFailed);
+    }
+    let mut nonce = [0u8; NONCE24_LEN];
+    nonce.copy_from_slice(&wire[..NONCE24_LEN]);
+    let ct = &wire[NONCE24_LEN..];
+    let pt_len = ct.len() - AEAD_TAG_LEN;
+    let ct_body = &ct[..pt_len];
+    let tag: [u8; AEAD_TAG_LEN] = ct[pt_len..].try_into().expect("16 bytes");
+
+    let epoch = now / UDP_EPOCH_SECS;
+    let rem = now % UDP_EPOCH_SECS;
+    let mut candidate_epochs = [epoch, epoch];
+    let mut n_epochs = 1usize;
+    if rem <= max_skew && epoch > 0 {
+        candidate_epochs[1] = epoch - 1;
+        n_epochs = 2;
+    } else if UDP_EPOCH_SECS - rem <= max_skew {
+        candidate_epochs[1] = epoch + 1;
+        n_epochs = 2;
+    }
+
+    let mut pt = ct_body.to_vec();
+    let mut ok = false;
+    for (idx, &ep) in candidate_epochs[..n_epochs].iter().enumerate() {
+        if idx > 0 {
+            pt.copy_from_slice(ct_body);
+        }
+        if cache.decrypt_detached(ep, &nonce, b"", &mut pt, &tag).is_ok() {
+            ok = true;
+            break;
+        }
+    }
+    if !ok {
+        return Err(MirageError::AuthFailed);
+    }
+    parse_udp_plaintext(nonce, &pt, now, max_skew)
+}
+
+fn parse_udp_plaintext(
+    nonce: [u8; NONCE24_LEN],
+    pt: &[u8],
+    now: u64,
+    max_skew: u64,
+) -> Result<([u8; NONCE24_LEN], UdpPacket)> {
+    if pt.len() < 28 {
+        return Err(MirageError::AuthFailed);
+    }
+    let direction = pt[0];
+    if direction != UDP_DIR_C2S && direction != UDP_DIR_S2C && direction != UDP_DIR_CHAFF {
+        return Err(MirageError::AuthFailed);
+    }
+    let session_id = u64::from_be_bytes(pt[1..9].try_into().expect("8 bytes"));
+    let seq = u64::from_be_bytes(pt[9..17].try_into().expect("8 bytes"));
+    let timestamp = u64::from_be_bytes(pt[17..25].try_into().expect("8 bytes"));
+    if !verify_timestamp(timestamp, now, max_skew) {
+        return Err(MirageError::AuthFailed);
+    }
+    let (addr, consumed) = TargetAddr::decode(&pt[25..])?;
+    let len_off = 25 + consumed;
+    if pt.len() < len_off + 2 {
+        return Err(MirageError::AuthFailed);
+    }
+    let payload_len = u16::from_be_bytes([pt[len_off], pt[len_off + 1]]) as usize;
+    let payload_start = len_off + 2;
+    if pt.len() < payload_start + payload_len {
+        return Err(MirageError::AuthFailed);
+    }
+    let payload = pt[payload_start..payload_start + payload_len].to_vec();
+    Ok((
+        nonce,
+        UdpPacket {
+            direction,
+            session_id,
+            seq,
+            timestamp,
+            addr,
+            payload,
+        },
+    ))
+}
+
 pub fn encode_udp_datagram(
     psk: &SecretKey,
     pkt: &UdpPacket,
@@ -838,7 +1200,10 @@ pub fn encode_udp_datagram(
 ) -> Result<Vec<u8>> {
     let epoch = now / UDP_EPOCH_SECS;
     let key = derive_udp_epoch_key(psk, epoch);
-    let nonce: [u8; NONCE24_LEN] = random_bytes()?;
+    let rnd: [u8; NONCE24_LEN + 2] = random_bytes()?;
+    let mut nonce = [0u8; NONCE24_LEN];
+    nonce.copy_from_slice(&rnd[..NONCE24_LEN]);
+    let pad_seed = u16::from_le_bytes([rnd[NONCE24_LEN], rnd[NONCE24_LEN + 1]]);
 
     let mut pt = Vec::with_capacity(64 + pkt.payload.len() + max_pad);
     pt.push(pkt.direction);
@@ -856,14 +1221,12 @@ pub fn encode_udp_datagram(
     let available = max_wire_size.saturating_sub(overhead + pt.len());
     let pad_cap = available.min(max_pad);
     let pad_len = if pad_cap > 0 {
-        random_range_usize(0, pad_cap)?
+        ((pad_seed as u32 * (pad_cap as u32 + 1)) >> 16) as usize
     } else {
         0
     };
     if pad_len > 0 {
-        let start = pt.len();
-        pt.resize(start + pad_len, 0u8);
-        fill_random(&mut pt[start..])?;
+        pt.resize(pt.len() + pad_len, 0u8);
     }
 
     let ct = xaead_encrypt(&key, &nonce, b"", &pt)?;
@@ -906,41 +1269,7 @@ pub fn decode_udp_datagram(
         }
     }
     let pt = decrypted.ok_or(MirageError::AuthFailed)?;
-    if pt.len() < 28 {
-        return Err(MirageError::AuthFailed);
-    }
-    let direction = pt[0];
-    if direction != UDP_DIR_C2S && direction != UDP_DIR_S2C && direction != UDP_DIR_CHAFF {
-        return Err(MirageError::AuthFailed);
-    }
-    let session_id = u64::from_be_bytes(pt[1..9].try_into().expect("8 bytes"));
-    let seq = u64::from_be_bytes(pt[9..17].try_into().expect("8 bytes"));
-    let timestamp = u64::from_be_bytes(pt[17..25].try_into().expect("8 bytes"));
-    if !verify_timestamp(timestamp, now, max_skew) {
-        return Err(MirageError::AuthFailed);
-    }
-    let (addr, consumed) = TargetAddr::decode(&pt[25..])?;
-    let len_off = 25 + consumed;
-    if pt.len() < len_off + 2 {
-        return Err(MirageError::AuthFailed);
-    }
-    let payload_len = u16::from_be_bytes([pt[len_off], pt[len_off + 1]]) as usize;
-    let payload_start = len_off + 2;
-    if pt.len() < payload_start + payload_len {
-        return Err(MirageError::AuthFailed);
-    }
-    let payload = pt[payload_start..payload_start + payload_len].to_vec();
-    Ok((
-        nonce,
-        UdpPacket {
-            direction,
-            session_id,
-            seq,
-            timestamp,
-            addr,
-            payload,
-        },
-    ))
+    parse_udp_plaintext(nonce, &pt, now, max_skew)
 }
 
 #[cfg(test)]
@@ -962,42 +1291,84 @@ mod tests {
             CamouflageMode::Printable,
             CamouflageMode::Tls,
         ] {
-            let replay = ReplayCache::with_window_secs(60);
-            let (wire, c_state) =
-                build_client_init(&psk, FLAG_TCP_STREAM, &target, mode, "www.example.com").unwrap();
-            let (inner, aad) = unwrap_client_init(mode, &wire).unwrap();
-            let parsed = parse_client_init(&inner, &aad, &psk, unix_now(), 60, &replay).unwrap();
-            assert_eq!(parsed.target, target);
-            assert!(parse_client_init(&inner, &aad, &psk, unix_now(), 60, &replay).is_err());
+            for pref in [
+                CipherPreference::Auto,
+                CipherPreference::Aes256Gcm,
+                CipherPreference::ChaCha20Poly1305,
+            ] {
+                let replay = ReplayCache::with_window_secs(60);
+                let (wire, c_state) =
+                    build_client_init(&psk, FLAG_TCP_STREAM, &target, mode, "www.example.com", pref)
+                        .unwrap();
+                let (inner, aad) = unwrap_client_init(mode, &wire).unwrap();
+                let parsed = parse_client_init(&inner, &aad, &psk, unix_now(), 60, &replay).unwrap();
+                assert_eq!(parsed.target, target);
+                assert!(parse_client_init(&inner, &aad, &psk, unix_now(), 60, &replay).is_err());
 
-            let (srv_wire, s_keys) = build_server_init(&parsed, &psk, mode).unwrap();
-            let mut cursor = std::io::Cursor::new(srv_wire);
-            let c_keys = read_server_init(&mut cursor, c_state, &psk, mode)
-                .await
-                .unwrap();
-            assert_eq!(c_keys.c2s_data.as_bytes(), s_keys.c2s_data.as_bytes());
-            assert_eq!(c_keys.s2c_data.as_bytes(), s_keys.s2c_data.as_bytes());
-
-            let mut buf = Vec::new();
-            let mut writer =
-                MirageWriter::new(&mut buf, c_keys.c2s_data, c_keys.c2s_len, mode, &shaping)
+                let (srv_wire, s_keys) =
+                    build_server_init(&parsed, &psk, mode, CipherPreference::Auto).unwrap();
+                let mut cursor = std::io::Cursor::new(srv_wire);
+                let c_keys = read_server_init(&mut cursor, c_state, &psk, mode)
+                    .await
                     .unwrap();
-            writer.write_data_shaped(b"hello mirage protocol").await.unwrap();
-            writer.write_close().await.unwrap();
+                assert_eq!(c_keys.cipher, s_keys.cipher);
+                assert_eq!(c_keys.c2s_data.as_bytes(), s_keys.c2s_data.as_bytes());
+                assert_eq!(c_keys.s2c_data.as_bytes(), s_keys.s2c_data.as_bytes());
 
-            let mut reader = MirageReader::new(
-                std::io::Cursor::new(buf),
-                s_keys.c2s_data,
-                s_keys.c2s_len,
-                mode,
-            );
-            let mut received = Vec::new();
-            while let Some((ftype, data)) = reader.read_frame().await.unwrap() {
-                assert_eq!(ftype, FrameType::Data);
-                received.extend_from_slice(&data);
+                let mut buf = Vec::new();
+                let mut writer = MirageWriter::new(
+                    &mut buf,
+                    c_keys.cipher,
+                    c_keys.c2s_data,
+                    c_keys.c2s_len,
+                    mode,
+                    &shaping,
+                )
+                .unwrap();
+                writer.write_data_shaped(b"hello mirage protocol").await.unwrap();
+                writer.write_close().await.unwrap();
+
+                let mut reader = MirageReader::new(
+                    std::io::Cursor::new(buf),
+                    s_keys.cipher,
+                    s_keys.c2s_data,
+                    s_keys.c2s_len,
+                    mode,
+                );
+                let mut received = Vec::new();
+                while let Some((ftype, data)) = reader.read_frame().await.unwrap() {
+                    assert_eq!(ftype, FrameType::Data);
+                    received.extend_from_slice(&data);
+                }
+                assert_eq!(received, b"hello mirage protocol");
             }
-            assert_eq!(received, b"hello mirage protocol");
         }
+
+        // Reject legacy v1 (0x01) ClientInit handshakes cleanly.
+        let salt: [u8; 16] = random_bytes().unwrap();
+        let mut body = vec![0u8; 64];
+        body[32] = 0x00;
+        let mut hdr = [0u8; CLIENT_HDR_PT_LEN];
+        hdr[0] = 0x01; // legacy v1
+        hdr[1] = FLAG_TCP_STREAM;
+        hdr[2..10].copy_from_slice(&unix_now().to_be_bytes());
+        hdr[10..12].copy_from_slice(&(body.len() as u16).to_be_bytes());
+        hdr[12..14].copy_from_slice(&31u16.to_be_bytes());
+        hdr[14] = 0x01;
+        hdr[15] = 0x01;
+        let hk = derive_tcp_client_hdr_key(&psk, &salt);
+        let bk = derive_tcp_client_body_key(&psk, &salt);
+        let enc_hdr = aead_encrypt(&hk, &seq_to_nonce(0), b"", &hdr).unwrap();
+        let mut baad = Vec::new();
+        baad.extend_from_slice(&salt);
+        baad.extend_from_slice(&enc_hdr);
+        let enc_body = aead_encrypt(&bk, &seq_to_nonce(1), &baad, &body).unwrap();
+        let mut inner = Vec::new();
+        inner.extend_from_slice(&salt);
+        inner.extend_from_slice(&enc_hdr);
+        inner.extend_from_slice(&enc_body);
+        let replay = ReplayCache::with_window_secs(60);
+        assert!(parse_client_init(&inner, b"", &psk, unix_now(), 60, &replay).is_err());
     }
 
     #[test]
@@ -1033,29 +1404,33 @@ mod tests {
             ..Default::default()
         };
         for mode in [CamouflageMode::None, CamouflageMode::Tls] {
-            let dk = SecretKey::from_bytes(random_bytes().unwrap());
-            let lk = SecretKey::from_bytes(random_bytes().unwrap());
-            let mut wire = Vec::new();
-            let mut writer =
-                MirageWriter::new(&mut wire, dk.clone(), lk.clone(), mode, &shaping).unwrap();
-            writer.set_rekey_interval(3);
-            for i in 0u8..20 {
-                writer
-                    .write_frame(FrameType::Data, &vec![i; (i as usize) + 1])
-                    .await
-                    .unwrap();
-            }
-            writer.write_close().await.unwrap();
+            for suite in [CipherSuite::Aes256Gcm, CipherSuite::ChaCha20Poly1305] {
+                let dk = SecretKey::from_bytes(random_bytes().unwrap());
+                let lk = SecretKey::from_bytes(random_bytes().unwrap());
+                let mut wire = Vec::new();
+                let mut writer =
+                    MirageWriter::new(&mut wire, suite, dk.clone(), lk.clone(), mode, &shaping)
+                        .unwrap();
+                writer.set_rekey_interval(3);
+                for i in 0u8..20 {
+                    writer
+                        .write_frame(FrameType::Data, &vec![i; (i as usize) + 1])
+                        .await
+                        .unwrap();
+                }
+                writer.write_close().await.unwrap();
 
-            let mut reader = MirageReader::new(std::io::Cursor::new(wire), dk, lk, mode);
-            reader.set_rekey_interval(3);
-            let mut count = 0u8;
-            while let Some((ftype, data)) = reader.read_frame().await.unwrap() {
-                assert_eq!(ftype, FrameType::Data);
-                assert_eq!(data, vec![count; (count as usize) + 1]);
-                count += 1;
+                let mut reader =
+                    MirageReader::new(std::io::Cursor::new(wire), suite, dk, lk, mode);
+                reader.set_rekey_interval(3);
+                let mut count = 0u8;
+                while let Some((ftype, data)) = reader.read_frame().await.unwrap() {
+                    assert_eq!(ftype, FrameType::Data);
+                    assert_eq!(data, vec![count; (count as usize) + 1]);
+                    count += 1;
+                }
+                assert_eq!(count, 20);
             }
-            assert_eq!(count, 20);
         }
     }
 
@@ -1069,24 +1444,36 @@ mod tests {
         for mode in [CamouflageMode::None, CamouflageMode::Tls] {
             let dk = SecretKey::from_bytes(random_bytes().unwrap());
             let lk = SecretKey::from_bytes(random_bytes().unwrap());
+            let suite = CipherSuite::Aes256Gcm;
             // Clean 0-byte EOF at boundary is Ok(None).
-            let mut empty_reader =
-                MirageReader::new(std::io::Cursor::new(Vec::<u8>::new()), dk.clone(), lk.clone(), mode);
+            let mut empty_reader = MirageReader::new(
+                std::io::Cursor::new(Vec::<u8>::new()),
+                suite,
+                dk.clone(),
+                lk.clone(),
+                mode,
+            );
             assert!(empty_reader.read_frame().await.unwrap().is_none());
 
             let mut wire = Vec::new();
             let mut writer =
-                MirageWriter::new(&mut wire, dk.clone(), lk.clone(), mode, &shaping).unwrap();
+                MirageWriter::new(&mut wire, suite, dk.clone(), lk.clone(), mode, &shaping).unwrap();
             writer.write_frame(FrameType::Data, b"hello truncation test").await.unwrap();
 
             // Truncated header.
-            let mut r_hdr =
-                MirageReader::new(std::io::Cursor::new(wire[..3].to_vec()), dk.clone(), lk.clone(), mode);
+            let mut r_hdr = MirageReader::new(
+                std::io::Cursor::new(wire[..3].to_vec()),
+                suite,
+                dk.clone(),
+                lk.clone(),
+                mode,
+            );
             assert!(r_hdr.read_frame().await.is_err());
 
             // Truncated body.
             let mut r_body = MirageReader::new(
                 std::io::Cursor::new(wire[..wire.len() - 5].to_vec()),
+                suite,
                 dk,
                 lk,
                 mode,
@@ -1101,5 +1488,121 @@ mod tests {
         let mut out = Vec::new();
         r.read_to_end(&mut out).await.unwrap();
         assert_eq!(out, b"abcdefgh");
+    }
+
+    #[tokio::test]
+    async fn read_frame_into_and_cached_udp_epoch_rollover() {
+        let shaping = ShapingConfig {
+            jitter_max_ms: 0,
+            chaff_prob: 0.0,
+            ..Default::default()
+        };
+        for mode in [
+            CamouflageMode::None,
+            CamouflageMode::Printable,
+            CamouflageMode::Tls,
+        ] {
+            for suite in [CipherSuite::Aes256Gcm, CipherSuite::ChaCha20Poly1305] {
+                let dk = SecretKey::from_bytes(random_bytes().unwrap());
+                let lk = SecretKey::from_bytes(random_bytes().unwrap());
+                let mut wire = Vec::new();
+                let mut writer =
+                    MirageWriter::new(&mut wire, suite, dk.clone(), lk.clone(), mode, &shaping)
+                        .unwrap();
+                writer.set_rekey_interval(2);
+                writer
+                    .write_connect(&TargetAddr::Domain("example.com".into(), 443))
+                    .await
+                    .unwrap();
+                writer.write_frame(FrameType::Data, b"alpha").await.unwrap();
+                writer.write_frame(FrameType::Data, b"beta").await.unwrap();
+                writer.write_frame(FrameType::Data, b"gamma").await.unwrap();
+                writer.write_close().await.unwrap();
+
+                let mut reader = MirageReader::new(
+                    std::io::Cursor::new(wire.clone()),
+                    suite,
+                    dk.clone(),
+                    lk.clone(),
+                    mode,
+                );
+                reader.set_rekey_interval(2);
+                let mut buf = Vec::new();
+                assert_eq!(reader.read_frame_into(&mut buf).await.unwrap(), Some(FrameType::Connect));
+                assert_eq!(
+                    TargetAddr::decode(&buf).unwrap().0,
+                    TargetAddr::Domain("example.com".into(), 443)
+                );
+                assert_eq!(reader.read_frame_into(&mut buf).await.unwrap(), Some(FrameType::Data));
+                assert_eq!(buf, b"alpha");
+                assert_eq!(reader.read_frame_into(&mut buf).await.unwrap(), Some(FrameType::Data));
+                assert_eq!(buf, b"beta");
+                assert_eq!(reader.read_frame_into(&mut buf).await.unwrap(), Some(FrameType::Data));
+                assert_eq!(buf, b"gamma");
+                assert_eq!(reader.read_frame_into(&mut buf).await.unwrap(), None);
+
+                // Tampered TLS record header byte (AAD mismatch) must fail decrypt.
+                if mode == CamouflageMode::Tls {
+                    let mut bad_hdr = wire.clone();
+                    bad_hdr[2] ^= 0x01;
+                    let mut r_hdr = MirageReader::new(
+                        std::io::Cursor::new(bad_hdr),
+                        suite,
+                        dk.clone(),
+                        lk.clone(),
+                        mode,
+                    );
+                    assert!(r_hdr.read_frame_into(&mut buf).await.is_err());
+                }
+
+                // Tampered byte must be rejected by in-place AEAD decrypt.
+                let mut bad = wire;
+                let idx = bad.len() - 1;
+                bad[idx] ^= 0x55;
+                let mut r_bad = MirageReader::new(std::io::Cursor::new(bad), suite, dk, lk, mode);
+                r_bad.set_rekey_interval(2);
+                let _ = r_bad.read_frame_into(&mut buf).await.unwrap(); // Connect intact
+                let mut saw_err = false;
+                for _ in 0..5 {
+                    match r_bad.read_frame_into(&mut buf).await {
+                        Ok(Some(_)) => continue,
+                        Ok(None) => break,
+                        Err(_) => {
+                            saw_err = true;
+                            break;
+                        }
+                    }
+                }
+                assert!(saw_err, "tampered frame must fail in-place AEAD decrypt in {mode:?}");
+            }
+        }
+
+        // UdpEpochCipherCache boundary rollover across epoch, epoch-1, and epoch+1.
+        let psk = SecretKey::from_bytes(random_bytes().unwrap());
+        let cache = UdpEpochCipherCache::new(psk.clone());
+        let boundary = UDP_EPOCH_SECS * 1000;
+        let pkt_prev = UdpPacket {
+            direction: UDP_DIR_C2S,
+            session_id: 99,
+            seq: 1,
+            timestamp: boundary - 5,
+            addr: TargetAddr::V4(Ipv4Addr::new(1, 1, 1, 1), 53),
+            payload: b"prev-epoch".to_vec(),
+        };
+        let wire_prev = encode_udp_datagram_cached(&cache, &pkt_prev, boundary - 5, 1280, 32).unwrap();
+        let (_, dec_prev) = decode_udp_datagram_cached(&cache, &wire_prev, boundary + 5, 60).unwrap();
+        assert_eq!(dec_prev.payload, b"prev-epoch");
+
+        let pkt_next = UdpPacket {
+            timestamp: boundary + 5,
+            payload: b"next-epoch".to_vec(),
+            ..pkt_prev
+        };
+        let wire_next = encode_udp_datagram_cached(&cache, &pkt_next, boundary + 5, 1280, 32).unwrap();
+        let (_, dec_next) = decode_udp_datagram_cached(&cache, &wire_next, boundary - 5, 60).unwrap();
+        assert_eq!(dec_next.payload, b"next-epoch");
+        // Verify wire compatibility with uncached decoder.
+        let (_, dec_uncached) = decode_udp_datagram(&psk, &wire_next, boundary - 5, 60).unwrap();
+        assert_eq!(dec_uncached.payload, b"next-epoch");
     }
 }

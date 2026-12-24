@@ -1,14 +1,124 @@
-use chacha20poly1305::aead::{Aead, KeyInit, Payload};
-use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce, XChaCha20Poly1305, XNonce};
+use std::sync::{Arc, Mutex};
+
+use aes_gcm::{Aes256Gcm, Key as AesKey, Nonce as AesNonce, Tag as AesTag};
+use chacha20poly1305::aead::{Aead, AeadInOut, KeyInit, Payload};
+use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce, Tag};
 use x25519_dalek::{EphemeralSecret, PublicKey};
+use xaes_256_gcm::{Key as XaesKey, Nonce as XaesNonce, Xaes256Gcm};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
+use crate::config::CipherPreference;
 use crate::{MirageError, Result};
 
 pub const AEAD_TAG_LEN: usize = 16;
 pub const NONCE12_LEN: usize = 12;
 pub const NONCE24_LEN: usize = 24;
 pub const SALT16_LEN: usize = 16;
+
+pub const CIPHER_BIT_AES_256_GCM: u8 = 1 << 0; // 0x01
+pub const CIPHER_BIT_CHACHA20_POLY1305: u8 = 1 << 1; // 0x02
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum CipherSuite {
+    Aes256Gcm = 0x01,
+    ChaCha20Poly1305 = 0x02,
+}
+
+impl CipherSuite {
+    pub fn from_u8(v: u8) -> Result<Self> {
+        match v {
+            0x01 => Ok(CipherSuite::Aes256Gcm),
+            0x02 => Ok(CipherSuite::ChaCha20Poly1305),
+            other => Err(MirageError::Protocol(format!(
+                "unknown cipher suite: {other:#x}"
+            ))),
+        }
+    }
+
+    pub fn bit(self) -> u8 {
+        match self {
+            CipherSuite::Aes256Gcm => CIPHER_BIT_AES_256_GCM,
+            CipherSuite::ChaCha20Poly1305 => CIPHER_BIT_CHACHA20_POLY1305,
+        }
+    }
+}
+
+pub fn has_hardware_aes() -> bool {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        return std::arch::is_x86_feature_detected!("aes")
+            && std::arch::is_x86_feature_detected!("pclmulqdq");
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        return std::arch::is_aarch64_feature_detected!("aes")
+            && std::arch::is_aarch64_feature_detected!("pmull");
+    }
+    #[allow(unreachable_code)]
+    false
+}
+
+pub fn client_cipher_offer(pref: CipherPreference) -> (u8, CipherSuite) {
+    match pref {
+        CipherPreference::Auto => {
+            let prefer = if has_hardware_aes() {
+                CipherSuite::Aes256Gcm
+            } else {
+                CipherSuite::ChaCha20Poly1305
+            };
+            (
+                CIPHER_BIT_AES_256_GCM | CIPHER_BIT_CHACHA20_POLY1305,
+                prefer,
+            )
+        }
+        CipherPreference::Aes256Gcm => (CIPHER_BIT_AES_256_GCM, CipherSuite::Aes256Gcm),
+        CipherPreference::ChaCha20Poly1305 => {
+            (CIPHER_BIT_CHACHA20_POLY1305, CipherSuite::ChaCha20Poly1305)
+        }
+    }
+}
+
+pub fn select_server_cipher(
+    pref: CipherPreference,
+    offer_mask: u8,
+    client_prefer: CipherSuite,
+) -> Result<CipherSuite> {
+    if (offer_mask & client_prefer.bit()) == 0 {
+        return Err(MirageError::AuthFailed);
+    }
+    match pref {
+        CipherPreference::Aes256Gcm => {
+            if (offer_mask & CIPHER_BIT_AES_256_GCM) != 0 {
+                Ok(CipherSuite::Aes256Gcm)
+            } else {
+                Err(MirageError::AuthFailed)
+            }
+        }
+        CipherPreference::ChaCha20Poly1305 => {
+            if (offer_mask & CIPHER_BIT_CHACHA20_POLY1305) != 0 {
+                Ok(CipherSuite::ChaCha20Poly1305)
+            } else {
+                Err(MirageError::AuthFailed)
+            }
+        }
+        CipherPreference::Auto => {
+            let known = offer_mask & (CIPHER_BIT_AES_256_GCM | CIPHER_BIT_CHACHA20_POLY1305);
+            match known {
+                CIPHER_BIT_AES_256_GCM => Ok(CipherSuite::Aes256Gcm),
+                CIPHER_BIT_CHACHA20_POLY1305 => Ok(CipherSuite::ChaCha20Poly1305),
+                x if x == (CIPHER_BIT_AES_256_GCM | CIPHER_BIT_CHACHA20_POLY1305) => {
+                    if client_prefer == CipherSuite::Aes256Gcm && has_hardware_aes() {
+                        Ok(CipherSuite::Aes256Gcm)
+                    } else {
+                        Ok(CipherSuite::ChaCha20Poly1305)
+                    }
+                }
+                _ => Err(MirageError::AuthFailed),
+            }
+        }
+    }
+}
 
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct SecretKey([u8; 32]);
@@ -24,6 +134,7 @@ impl SecretKey {
 }
 
 pub struct SessionKeys {
+    pub cipher: CipherSuite,
     pub c2s_data: SecretKey,
     pub s2c_data: SecretKey,
     pub c2s_len: SecretKey,
@@ -81,14 +192,14 @@ pub fn derive_tcp_client_hdr_key(psk: &SecretKey, client_salt: &[u8; SALT16_LEN]
     let mut ikm = Zeroizing::new([0u8; 48]);
     ikm[..32].copy_from_slice(psk.as_bytes());
     ikm[32..].copy_from_slice(client_salt);
-    SecretKey(blake3::derive_key("mirage-v1-tcp-client-hdr", &*ikm))
+    SecretKey(blake3::derive_key("mirage-v2-tcp-client-hdr", &*ikm))
 }
 
 pub fn derive_tcp_client_body_key(psk: &SecretKey, client_salt: &[u8; SALT16_LEN]) -> SecretKey {
     let mut ikm = Zeroizing::new([0u8; 48]);
     ikm[..32].copy_from_slice(psk.as_bytes());
     ikm[32..].copy_from_slice(client_salt);
-    SecretKey(blake3::derive_key("mirage-v1-tcp-client-body", &*ikm))
+    SecretKey(blake3::derive_key("mirage-v2-tcp-client-body", &*ikm))
 }
 
 pub fn derive_tcp_server_key(
@@ -100,9 +211,10 @@ pub fn derive_tcp_server_key(
     ikm[..32].copy_from_slice(psk.as_bytes());
     ikm[32..48].copy_from_slice(client_salt);
     ikm[48..64].copy_from_slice(server_salt);
-    SecretKey(blake3::derive_key("mirage-v1-tcp-server-hdr", &*ikm))
+    SecretKey(blake3::derive_key("mirage-v2-tcp-server-hdr", &*ikm))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn derive_session_keys(
     psk: &SecretKey,
     shared_secret: &[u8; 32],
@@ -110,12 +222,15 @@ pub fn derive_session_keys(
     server_salt: &[u8; SALT16_LEN],
     client_eph_pub: &[u8; 32],
     server_eph_pub: &[u8; 32],
+    protocol_version: u8,
+    chosen_cipher: CipherSuite,
 ) -> SessionKeys {
     let mut hasher = blake3::Hasher::new();
     hasher.update(client_salt);
     hasher.update(server_salt);
     hasher.update(client_eph_pub);
     hasher.update(server_eph_pub);
+    hasher.update(&[protocol_version, chosen_cipher as u8]);
     let transcript = hasher.finalize();
 
     let mut ikm = Zeroizing::new([0u8; 96]);
@@ -123,19 +238,20 @@ pub fn derive_session_keys(
     ikm[32..64].copy_from_slice(shared_secret);
     ikm[64..96].copy_from_slice(transcript.as_bytes());
 
-    let master = Zeroizing::new(blake3::derive_key("mirage-v1-session-master", &*ikm));
+    let master = Zeroizing::new(blake3::derive_key("mirage-v2-session-master", &*ikm));
 
     SessionKeys {
-        c2s_data: SecretKey(blake3::derive_key("mirage-v1-c2s-data", &*master)),
-        s2c_data: SecretKey(blake3::derive_key("mirage-v1-s2c-data", &*master)),
-        c2s_len: SecretKey(blake3::derive_key("mirage-v1-c2s-len", &*master)),
-        s2c_len: SecretKey(blake3::derive_key("mirage-v1-s2c-len", &*master)),
+        cipher: chosen_cipher,
+        c2s_data: SecretKey(blake3::derive_key("mirage-v2-c2s-data", &*master)),
+        s2c_data: SecretKey(blake3::derive_key("mirage-v2-s2c-data", &*master)),
+        c2s_len: SecretKey(blake3::derive_key("mirage-v2-c2s-len", &*master)),
+        s2c_len: SecretKey(blake3::derive_key("mirage-v2-s2c-len", &*master)),
     }
 }
 
 pub fn rekey_direction(data_key: &mut SecretKey, len_key: &mut SecretKey) {
-    let new_data = blake3::derive_key("mirage-v1-rekey-data", data_key.as_bytes());
-    let new_len = blake3::derive_key("mirage-v1-rekey-len", len_key.as_bytes());
+    let new_data = blake3::derive_key("mirage-v2-rekey-data", data_key.as_bytes());
+    let new_len = blake3::derive_key("mirage-v2-rekey-len", len_key.as_bytes());
     data_key.0 = new_data;
     len_key.0 = new_len;
 }
@@ -144,13 +260,132 @@ pub fn derive_udp_epoch_key(psk: &SecretKey, epoch: u64) -> SecretKey {
     let mut ikm = Zeroizing::new([0u8; 40]);
     ikm[..32].copy_from_slice(psk.as_bytes());
     ikm[32..40].copy_from_slice(&epoch.to_be_bytes());
-    SecretKey(blake3::derive_key("mirage-v1-udp-epoch", &*ikm))
+    SecretKey(blake3::derive_key("mirage-v2-udp-epoch", &*ikm))
 }
 
 pub fn seq_to_nonce(seq: u64) -> [u8; NONCE12_LEN] {
     let mut nonce = [0u8; NONCE12_LEN];
     nonce[4..12].copy_from_slice(&seq.to_be_bytes());
     nonce
+}
+
+pub enum DataCipher {
+    Aes256Gcm(Box<Aes256Gcm>),
+    ChaCha20Poly1305(Box<ChaCha20Poly1305>),
+}
+
+impl DataCipher {
+    pub fn new(suite: CipherSuite, key: &SecretKey) -> Self {
+        match suite {
+            CipherSuite::Aes256Gcm => {
+                DataCipher::Aes256Gcm(Box::new(Aes256Gcm::new(&AesKey::<Aes256Gcm>::from(*key.as_bytes()))))
+            }
+            CipherSuite::ChaCha20Poly1305 => DataCipher::ChaCha20Poly1305(Box::new(
+                ChaCha20Poly1305::new(&Key::from(*key.as_bytes())),
+            )),
+        }
+    }
+
+    pub fn encrypt_in_place_detached(
+        &self,
+        nonce: &[u8; NONCE12_LEN],
+        aad: &[u8],
+        buf: &mut [u8],
+    ) -> Result<[u8; AEAD_TAG_LEN]> {
+        let tag: [u8; AEAD_TAG_LEN] = match self {
+            DataCipher::Aes256Gcm(c) => c
+                .encrypt_inout_detached(&AesNonce::from(*nonce), aad, buf.into())
+                .map_err(|_| MirageError::Crypto("AEAD encryption failed".into()))?
+                .into(),
+            DataCipher::ChaCha20Poly1305(c) => c
+                .encrypt_inout_detached(&Nonce::from(*nonce), aad, buf.into())
+                .map_err(|_| MirageError::Crypto("AEAD encryption failed".into()))?
+                .into(),
+        };
+        Ok(tag)
+    }
+
+    pub fn decrypt_in_place_detached(
+        &self,
+        nonce: &[u8; NONCE12_LEN],
+        aad: &[u8],
+        buf: &mut [u8],
+        tag: &[u8; AEAD_TAG_LEN],
+    ) -> Result<()> {
+        match self {
+            DataCipher::Aes256Gcm(c) => c
+                .decrypt_inout_detached(&AesNonce::from(*nonce), aad, buf.into(), &AesTag::from(*tag))
+                .map_err(|_| MirageError::AuthFailed),
+            DataCipher::ChaCha20Poly1305(c) => c
+                .decrypt_inout_detached(&Nonce::from(*nonce), aad, buf.into(), &Tag::from(*tag))
+                .map_err(|_| MirageError::AuthFailed),
+        }
+    }
+}
+
+/// Two-slot cache of hourly `XAES-256-GCM` UDP epoch ciphers so BLAKE3
+/// key derivation and AES key schedule setup run once per hour rather than per datagram.
+pub struct UdpEpochCipherCache {
+    psk: SecretKey,
+    slots: Mutex<[(u64, Option<Arc<Xaes256Gcm>>); 2]>,
+}
+
+impl UdpEpochCipherCache {
+    pub fn new(psk: SecretKey) -> Self {
+        Self {
+            psk,
+            slots: Mutex::new([(0, None), (0, None)]),
+        }
+    }
+
+    fn get_or_init(&self, epoch: u64) -> Arc<Xaes256Gcm> {
+        let mut guard = match self.slots.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        for (cached_epoch, cipher_opt) in guard.iter() {
+            if *cached_epoch == epoch
+                && let Some(cipher) = cipher_opt
+            {
+                return Arc::clone(cipher);
+            }
+        }
+        let key = derive_udp_epoch_key(&self.psk, epoch);
+        let cipher = Arc::new(Xaes256Gcm::new(&XaesKey::<Xaes256Gcm>::from(*key.as_bytes())));
+        // Evict slot 0 by shifting slot 1 -> slot 0 and storing the newest epoch in slot 1.
+        let prev = guard[1].clone();
+        guard[0] = prev;
+        guard[1] = (epoch, Some(Arc::clone(&cipher)));
+        cipher
+    }
+
+    pub fn encrypt_detached(
+        &self,
+        epoch: u64,
+        nonce: &[u8; NONCE24_LEN],
+        aad: &[u8],
+        buf: &mut [u8],
+    ) -> Result<[u8; AEAD_TAG_LEN]> {
+        let cipher = self.get_or_init(epoch);
+        let tag = cipher
+            .encrypt_inout_detached(&XaesNonce::from(*nonce), aad, buf.into())
+            .map_err(|_| MirageError::Crypto("XAEAD encryption failed".into()))?;
+        Ok(tag.into())
+    }
+
+    pub fn decrypt_detached(
+        &self,
+        epoch: u64,
+        nonce: &[u8; NONCE24_LEN],
+        aad: &[u8],
+        buf: &mut [u8],
+        tag: &[u8; AEAD_TAG_LEN],
+    ) -> Result<()> {
+        let cipher = self.get_or_init(epoch);
+        cipher
+            .decrypt_inout_detached(&XaesNonce::from(*nonce), aad, buf.into(), &AesTag::from(*tag))
+            .map_err(|_| MirageError::AuthFailed)
+    }
 }
 
 pub fn aead_encrypt(
@@ -197,8 +432,8 @@ pub fn xaead_encrypt(
     aad: &[u8],
     plaintext: &[u8],
 ) -> Result<Vec<u8>> {
-    let cipher = XChaCha20Poly1305::new(&Key::from(*key.as_bytes()));
-    let nonce = XNonce::from(*nonce);
+    let cipher = Xaes256Gcm::new(&XaesKey::<Xaes256Gcm>::from(*key.as_bytes()));
+    let nonce = XaesNonce::from(*nonce);
     cipher
         .encrypt(
             &nonce,
@@ -216,8 +451,8 @@ pub fn xaead_decrypt(
     aad: &[u8],
     ciphertext: &[u8],
 ) -> Result<Vec<u8>> {
-    let cipher = XChaCha20Poly1305::new(&Key::from(*key.as_bytes()));
-    let nonce = XNonce::from(*nonce);
+    let cipher = Xaes256Gcm::new(&XaesKey::<Xaes256Gcm>::from(*key.as_bytes()));
+    let nonce = XaesNonce::from(*nonce);
     cipher
         .decrypt(
             &nonce,
@@ -300,9 +535,177 @@ mod tests {
         assert_eq!(l1.as_bytes(), l2.as_bytes());
         assert_ne!(d1.as_bytes(), k_hdr.as_bytes());
 
-        let keys = derive_session_keys(&psk, &[7u8; 32], &s1, &s2, &[1u8; 32], &[2u8; 32]);
+        let keys = derive_session_keys(
+            &psk,
+            &[7u8; 32],
+            &s1,
+            &s2,
+            &[1u8; 32],
+            &[2u8; 32],
+            0x02,
+            CipherSuite::Aes256Gcm,
+        );
+        let keys_chacha = derive_session_keys(
+            &psk,
+            &[7u8; 32],
+            &s1,
+            &s2,
+            &[1u8; 32],
+            &[2u8; 32],
+            0x02,
+            CipherSuite::ChaCha20Poly1305,
+        );
         assert_ne!(keys.c2s_data.as_bytes(), keys.s2c_data.as_bytes());
         assert_ne!(keys.c2s_data.as_bytes(), keys.c2s_len.as_bytes());
+        assert_ne!(keys.c2s_data.as_bytes(), keys_chacha.c2s_data.as_bytes());
+    }
+
+    #[test]
+    fn xaes_256_gcm_c2sp_test_vectors() {
+        fn decode_hex(s: &str) -> Vec<u8> {
+            (0..s.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+                .collect()
+        }
+
+        let k1 = SecretKey::from_bytes([0x01; 32]);
+        let nonce: [u8; 24] = *b"ABCDEFGHIJKLMNOPQRSTUVWX";
+        let pt = b"XAES-256-GCM";
+        let expected1 =
+            decode_hex("ce546ef63c9cc60765923609b33a9a1974e96e52daf2fcf7075e2271");
+        let ct1 = xaead_encrypt(&k1, &nonce, b"", pt).unwrap();
+        assert_eq!(ct1, expected1);
+        assert_eq!(xaead_decrypt(&k1, &nonce, b"", &ct1).unwrap(), pt);
+
+        let k2 = SecretKey::from_bytes([0x03; 32]);
+        let aad2 = b"c2sp.org/XAES-256-GCM";
+        let expected2 =
+            decode_hex("986ec1832593df5443a179437fd083bf3fdb41abd740a21f71eb769d");
+        let ct2 = xaead_encrypt(&k2, &nonce, aad2, pt).unwrap();
+        assert_eq!(ct2, expected2);
+        assert_eq!(xaead_decrypt(&k2, &nonce, aad2, &ct2).unwrap(), pt);
+        assert!(xaead_decrypt(&k2, &nonce, b"wrong", &ct2).is_err());
+    }
+
+    #[test]
+    fn data_cipher_round_trip_and_tamper_both_suites() {
+        let key = SecretKey::from_bytes(random_bytes().unwrap());
+        let nonce = seq_to_nonce(9);
+        for suite in [CipherSuite::Aes256Gcm, CipherSuite::ChaCha20Poly1305] {
+            let cipher = DataCipher::new(suite, &key);
+            let mut buf = b"mirage v2 data frame".to_vec();
+            let orig = buf.clone();
+            let tag = cipher
+                .encrypt_in_place_detached(&nonce, b"\x17\x03\x03\x00\x24", &mut buf)
+                .unwrap();
+            assert_ne!(buf, orig);
+            let mut bad_tag = tag;
+            bad_tag[0] ^= 1;
+            assert!(
+                cipher
+                    .decrypt_in_place_detached(
+                        &nonce,
+                        b"\x17\x03\x03\x00\x24",
+                        &mut buf.clone(),
+                        &bad_tag
+                    )
+                    .is_err()
+            );
+            assert!(
+                cipher
+                    .decrypt_in_place_detached(
+                        &nonce,
+                        b"\x17\x03\x03\x00\x25",
+                        &mut buf.clone(),
+                        &tag
+                    )
+                    .is_err()
+            );
+            cipher
+                .decrypt_in_place_detached(&nonce, b"\x17\x03\x03\x00\x24", &mut buf, &tag)
+                .unwrap();
+            assert_eq!(buf, orig);
+        }
+    }
+
+    #[test]
+    fn cipher_negotiation_matrix() {
+        let both = CIPHER_BIT_AES_256_GCM | CIPHER_BIT_CHACHA20_POLY1305;
+        let expected_auto_aes = if has_hardware_aes() {
+            CipherSuite::Aes256Gcm
+        } else {
+            CipherSuite::ChaCha20Poly1305
+        };
+
+        assert_eq!(
+            select_server_cipher(CipherPreference::Auto, both, CipherSuite::Aes256Gcm).unwrap(),
+            expected_auto_aes
+        );
+        assert_eq!(
+            select_server_cipher(CipherPreference::Auto, both, CipherSuite::ChaCha20Poly1305)
+                .unwrap(),
+            CipherSuite::ChaCha20Poly1305
+        );
+        assert_eq!(
+            select_server_cipher(
+                CipherPreference::Auto,
+                CIPHER_BIT_AES_256_GCM,
+                CipherSuite::Aes256Gcm
+            )
+            .unwrap(),
+            CipherSuite::Aes256Gcm
+        );
+        assert_eq!(
+            select_server_cipher(
+                CipherPreference::Auto,
+                CIPHER_BIT_CHACHA20_POLY1305,
+                CipherSuite::ChaCha20Poly1305
+            )
+            .unwrap(),
+            CipherSuite::ChaCha20Poly1305
+        );
+        assert_eq!(
+            select_server_cipher(CipherPreference::Aes256Gcm, both, CipherSuite::ChaCha20Poly1305)
+                .unwrap(),
+            CipherSuite::Aes256Gcm
+        );
+        assert_eq!(
+            select_server_cipher(
+                CipherPreference::ChaCha20Poly1305,
+                both,
+                CipherSuite::Aes256Gcm
+            )
+            .unwrap(),
+            CipherSuite::ChaCha20Poly1305
+        );
+
+        // Incompatible pinned preferences & inconsistent offer/prefer must fail.
+        assert!(
+            select_server_cipher(
+                CipherPreference::Aes256Gcm,
+                CIPHER_BIT_CHACHA20_POLY1305,
+                CipherSuite::ChaCha20Poly1305
+            )
+            .is_err()
+        );
+        assert!(
+            select_server_cipher(
+                CipherPreference::ChaCha20Poly1305,
+                CIPHER_BIT_AES_256_GCM,
+                CipherSuite::Aes256Gcm
+            )
+            .is_err()
+        );
+        assert!(
+            select_server_cipher(
+                CipherPreference::Auto,
+                CIPHER_BIT_CHACHA20_POLY1305,
+                CipherSuite::Aes256Gcm
+            )
+            .is_err()
+        );
+        assert!(select_server_cipher(CipherPreference::Auto, 0, CipherSuite::Aes256Gcm).is_err());
     }
 
     #[test]

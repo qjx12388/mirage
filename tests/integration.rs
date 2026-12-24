@@ -11,7 +11,8 @@ use tokio_util::sync::CancellationToken;
 use mirage::client::tcp::MirageTcpClient;
 use mirage::client::udp::{ActiveUdpTransport, MirageUdpClient, UdpReply};
 use mirage::config::{
-    CamouflageMode, ClientConfig, ServerConfig, ShapingConfig, UdpMode, decode_psk, generate_psk,
+    CamouflageMode, CipherPreference, ClientConfig, PoolConfig, ServerConfig, ShapingConfig,
+    UdpMode, decode_psk, generate_psk,
 };
 use mirage::crypto::{
     aead_encrypt, derive_tcp_client_body_key, derive_tcp_client_hdr_key, fill_random,
@@ -127,6 +128,9 @@ async fn tcp_proxy_all_modes_multimb_and_half_close() {
             max_clock_skew_secs: 60,
             allow_private_targets: true,
             max_probe_tasks: 32,
+            max_idle_pool_sessions: 32,
+            pool_idle_timeout_secs: 60,
+            cipher: CipherPreference::Auto,
             shaping: fast_shaping(),
         };
         let srv = start_server(cfg, CancellationToken::new()).await.unwrap();
@@ -176,6 +180,9 @@ async fn native_udp_ooo_nat_rebinding_and_silent_drop() {
         max_clock_skew_secs: 60,
         allow_private_targets: true,
         max_probe_tasks: 32,
+        max_idle_pool_sessions: 32,
+        pool_idle_timeout_secs: 60,
+        cipher: CipherPreference::Auto,
         shaping: fast_shaping(),
     };
     let srv = start_server(cfg, CancellationToken::new()).await.unwrap();
@@ -272,6 +279,9 @@ async fn udp_over_tcp_and_auto_blackhole_failover() {
         max_clock_skew_secs: 60,
         allow_private_targets: true,
         max_probe_tasks: 32,
+        max_idle_pool_sessions: 32,
+        pool_idle_timeout_secs: 60,
+        cipher: CipherPreference::Auto,
         shaping: fast_shaping(),
     };
     let srv = start_server(cfg, CancellationToken::new()).await.unwrap();
@@ -379,6 +389,9 @@ async fn active_probe_decoy_replay_expired_and_ssrf_guard() {
             max_clock_skew_secs: 60,
             allow_private_targets: true,
             max_probe_tasks: 32,
+            max_idle_pool_sessions: 32,
+            pool_idle_timeout_secs: 60,
+            cipher: CipherPreference::Auto,
             shaping: fast_shaping(),
         },
         CancellationToken::new(),
@@ -408,6 +421,7 @@ async fn active_probe_decoy_replay_expired_and_ssrf_guard() {
         &TargetAddr::from_socket_addr(echo_addr),
         CamouflageMode::Tls,
         "www.example.com",
+        CipherPreference::Auto,
     )
     .unwrap();
     let mut legit = TcpStream::connect(srv_tls.tcp_addr).await.unwrap();
@@ -434,6 +448,9 @@ async fn active_probe_decoy_replay_expired_and_ssrf_guard() {
             max_clock_skew_secs: 60,
             allow_private_targets: true,
             max_probe_tasks: 32,
+            max_idle_pool_sessions: 32,
+            pool_idle_timeout_secs: 60,
+            cipher: CipherPreference::Auto,
             shaping: fast_shaping(),
         },
         CancellationToken::new(),
@@ -448,6 +465,7 @@ async fn active_probe_decoy_replay_expired_and_ssrf_guard() {
         &TargetAddr::from_socket_addr(echo_addr),
         CamouflageMode::Tls,
         "www.example.com",
+        CipherPreference::Auto,
     )
     .unwrap();
     let mut legit2 = TcpStream::connect(srv_cap.tcp_addr).await.unwrap();
@@ -497,6 +515,9 @@ async fn active_probe_decoy_replay_expired_and_ssrf_guard() {
             max_clock_skew_secs: 60,
             allow_private_targets: true,
             max_probe_tasks: 32,
+            max_idle_pool_sessions: 32,
+            pool_idle_timeout_secs: 60,
+            cipher: CipherPreference::Auto,
             shaping: fast_shaping(),
         },
         CancellationToken::new(),
@@ -526,6 +547,9 @@ async fn active_probe_decoy_replay_expired_and_ssrf_guard() {
             max_clock_skew_secs: 60,
             allow_private_targets: false,
             max_probe_tasks: 32,
+            max_idle_pool_sessions: 32,
+            pool_idle_timeout_secs: 60,
+            cipher: CipherPreference::Auto,
             shaping: fast_shaping(),
         },
         CancellationToken::new(),
@@ -572,7 +596,9 @@ fn build_expired_client_init(
     hdr[2..10].copy_from_slice(&old_ts.to_be_bytes());
     hdr[10..12].copy_from_slice(&(body.len() as u16).to_be_bytes());
     hdr[12..14].copy_from_slice(&31u16.to_be_bytes());
-    fill_random(&mut hdr[14..]).unwrap();
+    hdr[14] = mirage::crypto::CIPHER_BIT_AES_256_GCM | mirage::crypto::CIPHER_BIT_CHACHA20_POLY1305;
+    hdr[15] = mirage::crypto::CipherSuite::Aes256Gcm as u8;
+    fill_random(&mut hdr[16..]).unwrap();
 
     let (prefix, aad) = prepare_client_camouflage_aad(mode, sni).unwrap();
     let hk = derive_tcp_client_hdr_key(psk, &salt);
@@ -600,8 +626,10 @@ fn mirage_uri_export_and_import_round_trip() {
         tls_sni: "cdn.example.com".into(),
         udp_mode: UdpMode::Auto,
         max_clock_skew_secs: 60,
+        cipher: CipherPreference::Auto,
         shaping: fast_shaping(),
         tun: Default::default(),
+        pool: PoolConfig::default(),
     };
 
     let uri = export_uri(&cfg).unwrap();
@@ -660,6 +688,9 @@ async fn tcp_abrupt_reset_does_not_hang() {
             max_clock_skew_secs: 60,
             allow_private_targets: true,
             max_probe_tasks: 16,
+            max_idle_pool_sessions: 16,
+            pool_idle_timeout_secs: 60,
+            cipher: CipherPreference::Auto,
             shaping: fast_shaping(),
         },
         CancellationToken::new(),
@@ -717,6 +748,9 @@ async fn udp_auto_failover_resists_replayed_s2c_packets() {
             max_clock_skew_secs: 60,
             allow_private_targets: true,
             max_probe_tasks: 16,
+            max_idle_pool_sessions: 16,
+            pool_idle_timeout_secs: 60,
+            cipher: CipherPreference::Auto,
             shaping: fast_shaping(),
         },
         CancellationToken::new(),
@@ -852,6 +886,9 @@ async fn concurrent_tcp_and_udp_stress() {
             max_clock_skew_secs: 60,
             allow_private_targets: true,
             max_probe_tasks: 64,
+            max_idle_pool_sessions: 64,
+            pool_idle_timeout_secs: 60,
+            cipher: CipherPreference::Auto,
             shaping: fast_shaping(),
         },
         CancellationToken::new(),
@@ -954,6 +991,9 @@ async fn udp_large_datagram_oversized_uot_isolation_and_dns_override() {
             max_clock_skew_secs: 60,
             allow_private_targets: true,
             max_probe_tasks: 16,
+            max_idle_pool_sessions: 16,
+            pool_idle_timeout_secs: 60,
+            cipher: CipherPreference::Auto,
             shaping: fast_shaping(),
         },
         CancellationToken::new(),
@@ -1113,4 +1153,564 @@ async fn udp_large_datagram_oversized_uot_isolation_and_dns_override() {
 
     shutdown.cancel();
     srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn cipher_negotiation_and_mismatch_rejection() {
+    let (echo_addr, echo_conns) = spawn_tcp_echo_server().await;
+    let psk = generate_psk().unwrap();
+    let psk_key = Arc::new(decode_psk(&psk).unwrap());
+
+    let srv_auto = start_server(
+        ServerConfig {
+            tcp_listen: "127.0.0.1:0".parse().unwrap(),
+            udp_listen: Some("127.0.0.1:0".parse().unwrap()),
+            psk: psk.clone(),
+            camouflage: CamouflageMode::Tls,
+            tls_sni: "www.example.com".into(),
+            fallback_addr: None,
+            max_clock_skew_secs: 60,
+            allow_private_targets: true,
+            max_probe_tasks: 16,
+            max_idle_pool_sessions: 16,
+            pool_idle_timeout_secs: 60,
+            cipher: CipherPreference::Auto,
+            shaping: fast_shaping(),
+        },
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+
+    // Auto <-> Auto selects Aes256Gcm when hardware AES is present.
+    let expected_auto = if mirage::crypto::has_hardware_aes() {
+        mirage::crypto::CipherSuite::Aes256Gcm
+    } else {
+        mirage::crypto::CipherSuite::ChaCha20Poly1305
+    };
+    let c_auto = MirageTcpClient::new(
+        srv_auto.tcp_addr,
+        Arc::clone(&psk_key),
+        CamouflageMode::Tls,
+        "www.example.com".into(),
+        fast_shaping(),
+        None,
+    );
+    let (mut r, mut w) = c_auto
+        .open_stream(FLAG_TCP_STREAM, TargetAddr::from_socket_addr(echo_addr))
+        .await
+        .unwrap();
+    assert_eq!(r.cipher(), expected_auto);
+    assert_eq!(w.cipher(), expected_auto);
+    w.write_data_shaped(b"auto-cipher").await.unwrap();
+    w.write_close().await.unwrap();
+    let mut got = Vec::new();
+    while let Some((_, chunk)) = r.read_frame().await.unwrap() {
+        got.extend_from_slice(&chunk);
+    }
+    assert_eq!(got, b"auto-cipher");
+
+    // Pinned ChaCha20Poly1305 client <-> Auto server negotiates ChaCha20Poly1305.
+    let c_chacha = MirageTcpClient::new(
+        srv_auto.tcp_addr,
+        Arc::clone(&psk_key),
+        CamouflageMode::Tls,
+        "www.example.com".into(),
+        fast_shaping(),
+        None,
+    )
+    .with_cipher(CipherPreference::ChaCha20Poly1305);
+    let (mut r2, mut w2) = c_chacha
+        .open_stream(FLAG_TCP_STREAM, TargetAddr::from_socket_addr(echo_addr))
+        .await
+        .unwrap();
+    assert_eq!(r2.cipher(), mirage::crypto::CipherSuite::ChaCha20Poly1305);
+    w2.write_data_shaped(b"chacha-cipher").await.unwrap();
+    w2.write_close().await.unwrap();
+    got.clear();
+    while let Some((_, chunk)) = r2.read_frame().await.unwrap() {
+        got.extend_from_slice(&chunk);
+    }
+    assert_eq!(got, b"chacha-cipher");
+    srv_auto.shutdown().await;
+
+    // Incompatible pinned Aes256Gcm client <-> pinned ChaCha20Poly1305 server fails cleanly.
+    let srv_chacha = start_server(
+        ServerConfig {
+            tcp_listen: "127.0.0.1:0".parse().unwrap(),
+            udp_listen: Some("127.0.0.1:0".parse().unwrap()),
+            psk,
+            camouflage: CamouflageMode::Tls,
+            tls_sni: "www.example.com".into(),
+            fallback_addr: None,
+            max_clock_skew_secs: 60,
+            allow_private_targets: true,
+            max_probe_tasks: 16,
+            max_idle_pool_sessions: 16,
+            pool_idle_timeout_secs: 60,
+            cipher: CipherPreference::ChaCha20Poly1305,
+            shaping: fast_shaping(),
+        },
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    let before_mismatch = echo_conns.load(Ordering::Relaxed);
+    let c_aes = MirageTcpClient::new(
+        srv_chacha.tcp_addr,
+        psk_key,
+        CamouflageMode::Tls,
+        "www.example.com".into(),
+        fast_shaping(),
+        None,
+    )
+    .with_cipher(CipherPreference::Aes256Gcm);
+    assert!(
+        c_aes
+            .open_stream(FLAG_TCP_STREAM, TargetAddr::from_socket_addr(echo_addr))
+            .await
+            .is_err()
+    );
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        echo_conns.load(Ordering::Relaxed),
+        before_mismatch,
+        "cipher mismatch must fail before dialing upstream target"
+    );
+    srv_chacha.shutdown().await;
+}
+
+#[tokio::test]
+async fn udp_closed_port_econnrefused_does_not_fail_send() {
+    let udp_echo = spawn_udp_echo_server().await;
+    let closed_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let closed_addr = closed_sock.local_addr().unwrap();
+    drop(closed_sock);
+
+    let psk = generate_psk().unwrap();
+    let psk_key = Arc::new(decode_psk(&psk).unwrap());
+    let srv = start_server(
+        ServerConfig {
+            tcp_listen: "127.0.0.1:0".parse().unwrap(),
+            udp_listen: Some("127.0.0.1:0".parse().unwrap()),
+            psk,
+            camouflage: CamouflageMode::Tls,
+            tls_sni: "www.example.com".into(),
+            fallback_addr: None,
+            max_clock_skew_secs: 60,
+            allow_private_targets: true,
+            max_probe_tasks: 16,
+            max_idle_pool_sessions: 16,
+            pool_idle_timeout_secs: 60,
+            cipher: CipherPreference::Auto,
+            shaping: fast_shaping(),
+        },
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    let tcp_client = Arc::new(MirageTcpClient::new(
+        srv.tcp_addr,
+        Arc::clone(&psk_key),
+        CamouflageMode::Tls,
+        "www.example.com".into(),
+        fast_shaping(),
+        None,
+    ));
+
+    // Native mode must swallow repeated ECONNREFUSED on connected UDP sends.
+    let s1 = CancellationToken::new();
+    let udp_native = MirageUdpClient::new(
+        closed_addr,
+        Arc::clone(&psk_key),
+        UdpMode::Native,
+        60,
+        fast_shaping(),
+        None,
+        Arc::clone(&tcp_client),
+        None,
+        None,
+        s1.clone(),
+    )
+    .unwrap();
+    let (tx1, _rx1) = mpsc::channel::<UdpReply>(8);
+    let local1: SocketAddr = "127.0.0.1:47000".parse().unwrap();
+    for i in 0..5 {
+        udp_native
+            .send_datagram(
+                1,
+                local1,
+                TargetAddr::from_socket_addr(udp_echo),
+                format!("closed-native-{i}").as_bytes(),
+                &tx1,
+            )
+            .await
+            .expect("Native send must not fail with ECONNREFUSED");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    s1.cancel();
+
+    // Auto mode must not abort before failing over to UDP-over-TCP.
+    let s2 = CancellationToken::new();
+    let udp_auto = MirageUdpClient::with_failover(
+        closed_addr,
+        psk_key,
+        UdpMode::Auto,
+        60,
+        fast_shaping(),
+        None,
+        tcp_client,
+        None,
+        None,
+        2,
+        Duration::from_millis(50),
+        Duration::from_secs(60),
+        s2.clone(),
+    )
+    .unwrap();
+    let (tx2, mut rx2) = mpsc::channel::<UdpReply>(8);
+    let local2: SocketAddr = "127.0.0.1:47001".parse().unwrap();
+    for i in 0..3 {
+        udp_auto
+            .send_datagram(
+                2,
+                local2,
+                TargetAddr::from_socket_addr(udp_echo),
+                format!("closed-auto-{i}").as_bytes(),
+                &tx2,
+            )
+            .await
+            .expect("Auto send must not fail with ECONNREFUSED");
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    let reply = tokio::time::timeout(Duration::from_secs(3), rx2.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reply.payload, b"closed-auto-2");
+    assert_eq!(udp_auto.active_transport().await, ActiveUdpTransport::OverTcp);
+    s2.cancel();
+    srv.shutdown().await;
+}
+
+#[tokio::test]
+#[ignore = "local throughput micro-benchmark"]
+async fn bench_framing_throughput() {
+    const TOTAL_BYTES: usize = 64 * 1024 * 1024;
+    const CHUNK_SIZE: usize = 64 * 1024;
+
+    let shaping = ShapingConfig {
+        jitter_max_ms: 0,
+        chaff_prob: 0.0,
+        ..Default::default()
+    };
+    let chunk = vec![0x5au8; CHUNK_SIZE];
+    for suite in [
+        mirage::crypto::CipherSuite::Aes256Gcm,
+        mirage::crypto::CipherSuite::ChaCha20Poly1305,
+    ] {
+        let data_key = mirage::crypto::SecretKey::from_bytes(random_bytes().unwrap());
+        let len_key = mirage::crypto::SecretKey::from_bytes(random_bytes().unwrap());
+        let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+
+        let mut writer = mirage::protocol::MirageWriter::new(
+            client_io,
+            suite,
+            data_key.clone(),
+            len_key.clone(),
+            CamouflageMode::Tls,
+            &shaping,
+        )
+        .unwrap();
+        let mut reader = mirage::protocol::MirageReader::new(
+            server_io,
+            suite,
+            data_key,
+            len_key,
+            CamouflageMode::Tls,
+        );
+
+        let send_chunk = chunk.clone();
+        let t0 = Instant::now();
+        let wt = tokio::spawn(async move {
+            let mut remaining = TOTAL_BYTES;
+            while remaining > 0 {
+                let n = remaining.min(CHUNK_SIZE);
+                writer.write_data_shaped(&send_chunk[..n]).await.unwrap();
+                remaining -= n;
+            }
+            writer.write_close().await.unwrap();
+        });
+
+        let mut received = 0usize;
+        let mut frame_buf = Vec::new();
+        while let Some(ftype) = reader.read_frame_into(&mut frame_buf).await.unwrap() {
+            assert_eq!(ftype, FrameType::Data);
+            received += frame_buf.len();
+        }
+        wt.await.unwrap();
+        let elapsed = t0.elapsed();
+        assert_eq!(received, TOTAL_BYTES);
+        let mib = TOTAL_BYTES as f64 / (1024.0 * 1024.0);
+        let mib_per_sec = mib / elapsed.as_secs_f64();
+        eprintln!(
+            "bench_framing_throughput [{suite:?}]: {mib:.1} MiB in {:.2} ms ({mib_per_sec:.1} MiB/s)",
+            elapsed.as_secs_f64() * 1000.0
+        );
+    }
+}
+
+#[tokio::test]
+async fn udp_auto_recovery_rotates_ephemeral_port() {
+    let udp_echo = spawn_udp_echo_server().await;
+    let psk = generate_psk().unwrap();
+    let psk_key = Arc::new(decode_psk(&psk).unwrap());
+
+    let srv = start_server(
+        ServerConfig {
+            tcp_listen: "127.0.0.1:0".parse().unwrap(),
+            udp_listen: Some("127.0.0.1:0".parse().unwrap()),
+            psk,
+            camouflage: CamouflageMode::Tls,
+            tls_sni: "www.example.com".into(),
+            fallback_addr: None,
+            max_clock_skew_secs: 60,
+            allow_private_targets: true,
+            max_probe_tasks: 16,
+            max_idle_pool_sessions: 16,
+            pool_idle_timeout_secs: 60,
+            cipher: CipherPreference::Auto,
+            shaping: fast_shaping(),
+        },
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+
+    let relay = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let relay_addr = relay.local_addr().unwrap();
+    let drop_mode = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let seen_ports = Arc::new(tokio::sync::Mutex::new(Vec::<u16>::new()));
+    let client_outer = Arc::new(tokio::sync::RwLock::new(None::<SocketAddr>));
+    let upstream = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+
+    let r_in = Arc::clone(&relay);
+    let r_drop = Arc::clone(&drop_mode);
+    let r_ports = Arc::clone(&seen_ports);
+    let co_w = Arc::clone(&client_outer);
+    let u_send = Arc::clone(&upstream);
+    let srv_udp = srv.udp_addr;
+    tokio::spawn(async move {
+        let mut buf = [0u8; 4096];
+        while let Ok((n, peer)) = r_in.recv_from(&mut buf).await {
+            *co_w.write().await = Some(peer);
+            r_ports.lock().await.push(peer.port());
+            if !r_drop.load(Ordering::Relaxed) {
+                let _ = u_send.send_to(&buf[..n], srv_udp).await;
+            }
+        }
+    });
+    let r_out = Arc::clone(&relay);
+    let u_recv = Arc::clone(&upstream);
+    let co_r = Arc::clone(&client_outer);
+    tokio::spawn(async move {
+        let mut buf = [0u8; 4096];
+        while let Ok((n, _)) = u_recv.recv_from(&mut buf).await {
+            if let Some(peer) = *co_r.read().await {
+                let _ = r_out.send_to(&buf[..n], peer).await;
+            }
+        }
+    });
+
+    let tcp_client = Arc::new(MirageTcpClient::new(
+        srv.tcp_addr,
+        Arc::clone(&psk_key),
+        CamouflageMode::Tls,
+        "www.example.com".into(),
+        fast_shaping(),
+        None,
+    ));
+    let shutdown = CancellationToken::new();
+    let udp_auto = MirageUdpClient::with_failover(
+        relay_addr,
+        psk_key,
+        UdpMode::Auto,
+        60,
+        fast_shaping(),
+        None,
+        tcp_client,
+        None,
+        None,
+        2,
+        Duration::from_millis(80),
+        Duration::from_millis(120),
+        shutdown.clone(),
+    )
+    .unwrap();
+    let initial_port = udp_auto.native_local_addr().await.unwrap().port();
+    let (tx, mut rx) = mpsc::channel::<UdpReply>(16);
+    let local_ep: SocketAddr = "127.0.0.1:46000".parse().unwrap();
+
+    // Fail over to OverTcp while relay drops native UDP.
+    for i in 0..2 {
+        udp_auto
+            .send_datagram(1, local_ep, TargetAddr::from_socket_addr(udp_echo), format!("fail-{i}").as_bytes(), &tx)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let _ = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await.unwrap().unwrap();
+    assert_eq!(udp_auto.active_transport().await, ActiveUdpTransport::OverTcp);
+
+    // Re-enable native UDP and wait past recovery interval so the probe rotates the source port.
+    drop_mode.store(false, Ordering::Relaxed);
+    tokio::time::sleep(Duration::from_millis(160)).await;
+    udp_auto
+        .send_datagram(1, local_ep, TargetAddr::from_socket_addr(udp_echo), b"recover-probe", &tx)
+        .await
+        .unwrap();
+    let rep = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await.unwrap().unwrap();
+    assert_eq!(rep.payload, b"recover-probe");
+    let rotated_port = udp_auto.native_local_addr().await.unwrap().port();
+    assert_ne!(
+        rotated_port, initial_port,
+        "native recovery probe must rotate ephemeral UDP source port"
+    );
+    let ports = seen_ports.lock().await;
+    assert!(ports.contains(&initial_port) && ports.contains(&rotated_port));
+
+    // Allow native reply to switch active transport back to Native.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(udp_auto.active_transport().await, ActiveUdpTransport::Native);
+
+    shutdown.cancel();
+    srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn pooled_tcp_warm_sessions_ssrf_and_idle_timeout() {
+    let (echo_addr, echo_conns) = spawn_tcp_echo_server().await;
+    let psk = generate_psk().unwrap();
+    let psk_key = Arc::new(decode_psk(&psk).unwrap());
+
+    // 1. Pooled warm session reuse + multiple sequential flows.
+    let srv = start_server(
+        ServerConfig {
+            tcp_listen: "127.0.0.1:0".parse().unwrap(),
+            udp_listen: Some("127.0.0.1:0".parse().unwrap()),
+            psk: psk.clone(),
+            camouflage: CamouflageMode::Tls,
+            tls_sni: "www.example.com".into(),
+            fallback_addr: None,
+            max_clock_skew_secs: 60,
+            allow_private_targets: true,
+            max_probe_tasks: 16,
+            max_idle_pool_sessions: 8,
+            pool_idle_timeout_secs: 5,
+            cipher: CipherPreference::Auto,
+            shaping: fast_shaping(),
+        },
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    let shutdown = CancellationToken::new();
+    let client = MirageTcpClient::with_pool(
+        srv.tcp_addr,
+        Arc::clone(&psk_key),
+        CamouflageMode::Tls,
+        "www.example.com".into(),
+        fast_shaping(),
+        None,
+        PoolConfig {
+            min_idle: 2,
+            idle_ttl_secs: 30,
+        },
+        shutdown.clone(),
+    );
+    // First call triggers fallback direct stream + lazy async pool pre-warm.
+    for i in 0..4 {
+        let msg = format!("pooled-msg-{i}").into_bytes();
+        let (mut r, mut w) = client
+            .open_stream(FLAG_TCP_STREAM, TargetAddr::from_socket_addr(echo_addr))
+            .await
+            .unwrap();
+        w.write_data_shaped(&msg).await.unwrap();
+        w.write_close().await.unwrap();
+        let mut got = Vec::new();
+        while let Some((ft, data)) = r.read_frame().await.unwrap() {
+            assert_eq!(ft, FrameType::Data);
+            got.extend_from_slice(&data);
+        }
+        assert_eq!(got, msg);
+        if i == 0 {
+            // Wait for lazy jittered refill (100..=600 ms) to warm 2 idle sessions.
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while client.pool_idle_len().await < 2 && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            assert!(client.pool_idle_len().await >= 1, "pool should pre-warm after first flow");
+        }
+    }
+    assert_eq!(echo_conns.load(Ordering::Relaxed), 4);
+
+    // 2. Verify server enforces SSRF guard on FrameType::Connect for pooled sessions.
+    let srv_strict = start_server(
+        ServerConfig {
+            tcp_listen: "127.0.0.1:0".parse().unwrap(),
+            udp_listen: Some("127.0.0.1:0".parse().unwrap()),
+            psk,
+            camouflage: CamouflageMode::Tls,
+            tls_sni: "www.example.com".into(),
+            fallback_addr: None,
+            max_clock_skew_secs: 60,
+            allow_private_targets: false,
+            max_probe_tasks: 16,
+            max_idle_pool_sessions: 4,
+            pool_idle_timeout_secs: 5,
+            cipher: CipherPreference::Auto,
+            shaping: fast_shaping(),
+        },
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    let strict_client = MirageTcpClient::new(
+        srv_strict.tcp_addr,
+        psk_key,
+        CamouflageMode::Tls,
+        "www.example.com".into(),
+        fast_shaping(),
+        None,
+    );
+    let (mut sr, mut sw) = strict_client
+        .open_stream(mirage::protocol::FLAG_POOLED_TCP, TargetAddr::None)
+        .await
+        .unwrap();
+    sw.write_connect(&TargetAddr::from_socket_addr(echo_addr))
+        .await
+        .unwrap();
+    sw.write_data_shaped(b"blocked").await.unwrap();
+    // Server must refuse dialing loopback and close stream without echoing data.
+    let ssrf_res = tokio::time::timeout(Duration::from_secs(2), sr.read_frame())
+        .await
+        .expect("SSRF guard must close pooled stream promptly");
+    assert!(
+        !matches!(ssrf_res, Ok(Some(_))),
+        "SSRF guard must not return any data frame on pooled stream targeting loopback: {ssrf_res:?}"
+    );
+
+    // 3. Idle pooled session receives Close after pool_idle_timeout_secs (5s).
+    let (mut ir, _iw) = strict_client
+        .open_stream(mirage::protocol::FLAG_POOLED_TCP, TargetAddr::None)
+        .await
+        .unwrap();
+    let idle_res = tokio::time::timeout(Duration::from_secs(7), ir.read_frame())
+        .await
+        .expect("server must close idle pooled session");
+    assert!(idle_res.unwrap().is_none());
+
+    shutdown.cancel();
+    srv.shutdown().await;
+    srv_strict.shutdown().await;
 }

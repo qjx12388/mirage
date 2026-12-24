@@ -47,6 +47,17 @@ pub enum UdpMode {
     OverTcp,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CipherPreference {
+    #[default]
+    Auto,
+    #[serde(rename = "aes256gcm")]
+    Aes256Gcm,
+    #[serde(rename = "chacha20poly1305")]
+    ChaCha20Poly1305,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ShapingConfig {
@@ -154,6 +165,12 @@ pub struct ServerConfig {
     pub allow_private_targets: bool,
     #[serde(default = "default_max_probe_tasks")]
     pub max_probe_tasks: usize,
+    #[serde(default = "default_max_idle_pool_sessions")]
+    pub max_idle_pool_sessions: usize,
+    #[serde(default = "default_pool_idle_timeout_secs")]
+    pub pool_idle_timeout_secs: u64,
+    #[serde(default)]
+    pub cipher: CipherPreference,
     #[serde(default)]
     pub shaping: ShapingConfig,
 }
@@ -181,6 +198,16 @@ impl ServerConfig {
         if self.max_probe_tasks == 0 {
             return Err(MirageError::Config("max_probe_tasks must be >= 1".into()));
         }
+        if self.max_idle_pool_sessions == 0 {
+            return Err(MirageError::Config(
+                "max_idle_pool_sessions must be >= 1".into(),
+            ));
+        }
+        if !(5..=600).contains(&self.pool_idle_timeout_secs) {
+            return Err(MirageError::Config(
+                "pool_idle_timeout_secs must be in [5, 600]".into(),
+            ));
+        }
         validate_sni(&self.tls_sni)?;
         self.shaping.validate()?;
         Ok(())
@@ -200,6 +227,8 @@ pub struct TunConfig {
     pub outbound_interface: Option<String>,
     pub dns_override: Option<SocketAddr>,
     pub bypass_cidrs: Vec<String>,
+    pub tcp_window_bytes: u32,
+    pub offload: bool,
 }
 
 impl Default for TunConfig {
@@ -215,7 +244,40 @@ impl Default for TunConfig {
             outbound_interface: None,
             dns_override: None,
             bypass_cidrs: Vec::new(),
+            tcp_window_bytes: 1_048_576,
+            offload: false,
         }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PoolConfig {
+    /// Minimum warm 1-to-1 `FLAG_POOLED_TCP` sessions (0 disables pooling).
+    pub min_idle: usize,
+    pub idle_ttl_secs: u64,
+}
+
+impl Default for PoolConfig {
+    fn default() -> Self {
+        Self {
+            min_idle: 0,
+            idle_ttl_secs: 35,
+        }
+    }
+}
+
+impl PoolConfig {
+    pub fn validate(&self) -> Result<()> {
+        if self.min_idle > 8 {
+            return Err(MirageError::Config("pool.min_idle must be <= 8".into()));
+        }
+        if !(5..=300).contains(&self.idle_ttl_secs) {
+            return Err(MirageError::Config(
+                "pool.idle_ttl_secs must be in [5, 300]".into(),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -234,9 +296,13 @@ pub struct ClientConfig {
     #[serde(default = "default_max_clock_skew")]
     pub max_clock_skew_secs: u64,
     #[serde(default)]
+    pub cipher: CipherPreference,
+    #[serde(default)]
     pub shaping: ShapingConfig,
     #[serde(default)]
     pub tun: TunConfig,
+    #[serde(default)]
+    pub pool: PoolConfig,
 }
 
 impl ClientConfig {
@@ -272,9 +338,15 @@ impl ClientConfig {
                 "tun.prefix_len must be in [1, 32]".into(),
             ));
         }
+        if !(65_536..=8_388_608).contains(&self.tun.tcp_window_bytes) {
+            return Err(MirageError::Config(
+                "tun.tcp_window_bytes must be in [65536, 8388608]".into(),
+            ));
+        }
         for cidr in &self.tun.bypass_cidrs {
             let _ = parse_ipv4_cidr(cidr)?;
         }
+        self.pool.validate()?;
         self.shaping.validate()?;
         Ok(())
     }
@@ -290,6 +362,14 @@ fn default_max_clock_skew() -> u64 {
 
 fn default_max_probe_tasks() -> usize {
     256
+}
+
+fn default_max_idle_pool_sessions() -> usize {
+    128
+}
+
+fn default_pool_idle_timeout_secs() -> u64 {
+    60
 }
 
 pub fn validate_sni(sni: &str) -> Result<()> {
@@ -504,8 +584,10 @@ mod tests {
             tls_sni: "www.example.com".into(),
             udp_mode: UdpMode::Auto,
             max_clock_skew_secs: 60,
+            cipher: CipherPreference::Auto,
             shaping: ShapingConfig::default(),
             tun: TunConfig::default(),
+            pool: PoolConfig::default(),
         };
         assert!(base.validate().is_ok());
 
@@ -513,8 +595,16 @@ mod tests {
         bad_tcp.server_tcp = "not-an-endpoint".into();
         assert!(bad_tcp.validate().is_err());
 
-        let mut bad_udp = base;
+        let mut bad_udp = base.clone();
         bad_udp.server_udp = Some("2001:db8::1:443".into());
         assert!(bad_udp.validate().is_err());
+
+        let mut bad_win = base.clone();
+        bad_win.tun.tcp_window_bytes = 32_768;
+        assert!(bad_win.validate().is_err());
+
+        let mut bad_pool = base;
+        bad_pool.pool.min_idle = 9;
+        assert!(bad_pool.validate().is_err());
     }
 }

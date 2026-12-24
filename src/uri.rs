@@ -2,7 +2,8 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
 use crate::config::{
-    CamouflageMode, ClientConfig, ShapingConfig, TunConfig, UdpMode, decode_psk, validate_sni,
+    CamouflageMode, CipherPreference, ClientConfig, PoolConfig, ShapingConfig, TunConfig, UdpMode,
+    decode_psk, validate_sni,
 };
 use crate::{MirageError, Result};
 
@@ -179,8 +180,10 @@ impl MirageUri {
             tls_sni: self.tls_sni.clone(),
             udp_mode: self.udp_mode,
             max_clock_skew_secs: 60,
+            cipher: CipherPreference::default(),
             shaping: ShapingConfig::default(),
             tun: TunConfig::default(),
+            pool: PoolConfig::default(),
         }
     }
 }
@@ -345,8 +348,10 @@ mod tests {
             tls_sni: "www.example.com".into(),
             udp_mode: UdpMode::Auto,
             max_clock_skew_secs: 60,
+            cipher: CipherPreference::default(),
             shaping: ShapingConfig::default(),
             tun: TunConfig::default(),
+            pool: PoolConfig::default(),
         };
         let uri = MirageUri::from_client_config(&cfg, None)
             .unwrap()
@@ -376,8 +381,10 @@ mod tests {
             tls_sni: "www.example.com".into(),
             udp_mode: UdpMode::Auto,
             max_clock_skew_secs: 60,
+            cipher: CipherPreference::default(),
             shaping: ShapingConfig::default(),
             tun: TunConfig::default(),
+            pool: PoolConfig::default(),
         };
         assert!(MirageUri::from_client_config(&cfg, None).is_err());
         assert!(split_endpoint("2001:db8::1:443").is_err());

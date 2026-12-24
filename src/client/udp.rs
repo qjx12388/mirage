@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use tokio::net::UdpSocket;
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, Notify, RwLock, mpsc};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, trace, warn};
 
@@ -13,10 +13,10 @@ use crate::Result;
 use crate::client::protect::bind_protected_udp;
 use crate::client::tcp::MirageTcpClient;
 use crate::config::{ShapingConfig, UdpMode};
-use crate::crypto::{SecretKey, random_bytes};
+use crate::crypto::{SecretKey, UdpEpochCipherCache, random_bytes};
 use crate::protocol::{
     FLAG_UDP_OVER_TCP, FrameType, MirageWriter, TargetAddr, UDP_DIR_C2S, UDP_DIR_S2C,
-    UdpOverTcpPacket, UdpPacket, decode_udp_datagram, encode_udp_datagram,
+    UdpOverTcpPacket, UdpPacket, decode_udp_datagram_cached, encode_udp_datagram_cached,
 };
 use crate::replay::{SlidingWindow, unix_now};
 
@@ -61,12 +61,14 @@ struct NatTables {
 
 pub struct MirageUdpClient {
     server_udp: SocketAddr,
-    psk: Arc<SecretKey>,
+    udp_cache: Arc<UdpEpochCipherCache>,
     udp_mode: UdpMode,
     max_clock_skew_secs: u64,
     shaping: ShapingConfig,
+    outbound_iface: Option<String>,
     tcp_client: Arc<MirageTcpClient>,
-    native_socket: Arc<UdpSocket>,
+    native_socket: Arc<RwLock<Arc<UdpSocket>>>,
+    socket_rotated: Arc<Notify>,
     tun_peer: Option<Ipv4Addr>,
     dns_override: Option<SocketAddr>,
     failover_threshold: u32,
@@ -125,7 +127,12 @@ impl MirageUdpClient {
         native_recovery_interval: Duration,
         shutdown: CancellationToken,
     ) -> Result<Arc<Self>> {
-        let native_socket = Arc::new(bind_protected_udp(server_udp, outbound_iface)?);
+        let native_socket = Arc::new(RwLock::new(Arc::new(bind_protected_udp(
+            server_udp,
+            outbound_iface,
+        )?)));
+        let udp_cache = Arc::new(UdpEpochCipherCache::new((*psk).clone()));
+        let socket_rotated = Arc::new(Notify::new());
         let initial_active = match udp_mode {
             UdpMode::OverTcp => ActiveUdpTransport::OverTcp,
             UdpMode::Native | UdpMode::Auto => ActiveUdpTransport::Native,
@@ -134,12 +141,14 @@ impl MirageUdpClient {
 
         let client = Arc::new(Self {
             server_udp,
-            psk,
+            udp_cache,
             udp_mode,
             max_clock_skew_secs,
             shaping,
+            outbound_iface: outbound_iface.map(str::to_string),
             tcp_client,
             native_socket,
+            socket_rotated,
             tun_peer,
             dns_override,
             failover_threshold,
@@ -185,6 +194,11 @@ impl MirageUdpClient {
 
     pub async fn active_transport(&self) -> ActiveUdpTransport {
         self.failover.lock().await.active
+    }
+
+    pub async fn native_local_addr(&self) -> std::io::Result<SocketAddr> {
+        let sock = Arc::clone(&*self.native_socket.read().await);
+        sock.local_addr()
     }
 
     pub async fn clear_scope(&self, scope_id: u64) {
@@ -264,7 +278,7 @@ impl MirageUdpClient {
             }
             UdpMode::OverTcp => self.send_over_tcp(session_id, effective_dst, payload).await,
             UdpMode::Auto => {
-                let (send_native, send_tcp) = {
+                let (send_native, send_tcp, rotate_socket) = {
                     let mut st = self.failover.lock().await;
                     let now = Instant::now();
                     match st.active {
@@ -281,22 +295,34 @@ impl MirageUdpClient {
                                 );
                                 st.active = ActiveUdpTransport::OverTcp;
                                 st.next_native_probe = now + self.native_recovery_interval;
-                                (false, true)
+                                (false, true, false)
                             } else {
-                                (true, false)
+                                (true, false, false)
                             }
                         }
                         ActiveUdpTransport::OverTcp => {
                             if now >= st.next_native_probe {
                                 st.next_native_probe = now + self.native_recovery_interval;
-                                (true, true)
+                                (true, true, true)
                             } else {
-                                (false, true)
+                                (false, true, false)
                             }
                         }
                     }
                 };
 
+                if rotate_socket {
+                    // Rotate ephemeral local port to escape 3-tuple residual UDP blocks (USENIX '25).
+                    match bind_protected_udp(self.server_udp, self.outbound_iface.as_deref()) {
+                        Ok(new_sock) => {
+                            *self.native_socket.write().await = Arc::new(new_sock);
+                            self.socket_rotated.notify_one();
+                        }
+                        Err(e) => {
+                            debug!("failed to rotate native UDP socket: {e}");
+                        }
+                    }
+                }
                 if send_native {
                     let _ = self
                         .send_native(session_id, seq, effective_dst.clone(), payload)
@@ -327,15 +353,26 @@ impl MirageUdpClient {
             addr: dst,
             payload: payload.to_vec(),
         };
-        let wire = encode_udp_datagram(
-            &self.psk,
+        let wire = encode_udp_datagram_cached(
+            &self.udp_cache,
             &pkt,
             now,
             self.shaping.udp_max_wire_size,
             self.shaping.udp_pad_max,
         )?;
-        self.native_socket.send_to(&wire, self.server_udp).await?;
-        Ok(())
+        let sock = Arc::clone(&*self.native_socket.read().await);
+        match sock.send(&wire).await {
+            Ok(_) => Ok(()),
+            // Retry once to clear a queued ICMP Port Unreachable error; treat repeated ECONNREFUSED as silent drop.
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+                match sock.send(&wire).await {
+                    Ok(_) => Ok(()),
+                    Err(e2) if e2.kind() == std::io::ErrorKind::ConnectionRefused => Ok(()),
+                    Err(e2) => Err(e2.into()),
+                }
+            }
+            Err(e) => Err(e.into()),
+        }
     }
 
     async fn send_over_tcp(&self, session_id: u64, dst: TargetAddr, payload: &[u8]) -> Result<()> {
@@ -392,19 +429,29 @@ impl MirageUdpClient {
 
     async fn native_recv_loop(&self, shutdown: CancellationToken) {
         let mut buf = vec![0u8; 65535];
+        let mut sock = Arc::clone(&*self.native_socket.read().await);
         loop {
             tokio::select! {
                 _ = shutdown.cancelled() => break,
-                res = self.native_socket.recv_from(&mut buf) => {
-                    let (n, _from) = match res {
-                        Ok(v) => v,
+                _ = self.socket_rotated.notified() => {
+                    sock = Arc::clone(&*self.native_socket.read().await);
+                    continue;
+                }
+                res = sock.recv(&mut buf) => {
+                    let n = match res {
+                        Ok(n) => n,
+                        // Treat ICMP Port Unreachable as silent drop so spoofed ICMP cannot trigger TCP downgrade.
+                        Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+                            debug!("client native UDP ICMP unreachable ignored: {e}");
+                            continue;
+                        }
                         Err(e) => {
                             warn!("client native UDP recv error: {e}");
                             continue;
                         }
                     };
                     let now = unix_now();
-                    let Ok((_nonce, pkt)) = decode_udp_datagram(&self.psk, &buf[..n], now, self.max_clock_skew_secs) else {
+                    let Ok((_nonce, pkt)) = decode_udp_datagram_cached(&self.udp_cache, &buf[..n], now, self.max_clock_skew_secs) else {
                         continue;
                     };
                     if pkt.direction != UDP_DIR_S2C {

@@ -13,9 +13,10 @@ use crate::config::{CamouflageMode, ServerConfig, is_target_ip_allowed};
 use crate::crypto::{AEAD_TAG_LEN, SecretKey, random_range_u64};
 use crate::obfs::{PRINTABLE_PREFIX_LEN, TLS_RECORD_HEADER_LEN, unwrap_client_init};
 use crate::protocol::{
-    CLIENT_FIXED_INNER_LEN, FLAG_TCP_STREAM, FLAG_UDP_OVER_TCP, FrameType, MAX_BODY_LEN,
-    MAX_HANDSHAKE_WIRE, MirageReader, MirageWriter, ParsedClientInit, PrefixedReader, TargetAddr,
-    UdpOverTcpPacket, build_server_init, parse_client_init, peek_client_hdr, pump_mirage_stream,
+    CLIENT_FIXED_INNER_LEN, FLAG_POOLED_TCP, FLAG_TCP_STREAM, FLAG_UDP_OVER_TCP, FrameType,
+    MAX_BODY_LEN, MAX_HANDSHAKE_WIRE, MirageReader, MirageWriter, ParsedClientInit,
+    PrefixedReader, TargetAddr, UdpOverTcpPacket, build_server_init, parse_client_init,
+    peek_client_hdr, pump_mirage_stream,
 };
 use crate::replay::{ReplayCache, unix_now};
 use crate::server::fallback::handle_probe_fallback;
@@ -38,6 +39,7 @@ pub async fn run_tcp_server(
     shutdown: CancellationToken,
 ) {
     let probe_sem = Arc::new(Semaphore::new(cfg.max_probe_tasks));
+    let pool_sem = Arc::new(Semaphore::new(cfg.max_idle_pool_sessions));
     loop {
         tokio::select! {
             _ = shutdown.cancelled() => break,
@@ -49,9 +51,10 @@ pub async fn run_tcp_server(
                         let psk = Arc::clone(&psk);
                         let replay = Arc::clone(&replay_cache);
                         let sem = Arc::clone(&probe_sem);
+                        let pool_sem = Arc::clone(&pool_sem);
                         let shutdown = shutdown.clone();
                         tokio::spawn(async move {
-                            handle_client(stream, peer, cfg, psk, replay, sem, shutdown).await;
+                            handle_client(stream, peer, cfg, psk, replay, sem, pool_sem, shutdown).await;
                         });
                     }
                     Err(e) => {
@@ -64,6 +67,7 @@ pub async fn run_tcp_server(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_client(
     mut stream: TcpStream,
     peer: SocketAddr,
@@ -71,6 +75,7 @@ async fn handle_client(
     psk: Arc<SecretKey>,
     replay_cache: Arc<ReplayCache>,
     probe_sem: Arc<Semaphore>,
+    pool_sem: Arc<Semaphore>,
     shutdown: CancellationToken,
 ) {
     let (parsed, leftover) = match read_and_auth(&mut stream, &cfg, &psk, &replay_cache).await {
@@ -95,6 +100,13 @@ async fn handle_client(
                 handle_udp_over_tcp(stream, leftover, parsed, &cfg, &psk, shutdown).await
             {
                 debug!("UDP-over-TCP tunnel from {peer} ended: {e}");
+            }
+        }
+        FLAG_POOLED_TCP => {
+            if let Err(e) =
+                handle_pooled_tcp(stream, leftover, parsed, &cfg, &psk, pool_sem, shutdown).await
+            {
+                debug!("pooled TCP session from {peer} ended: {e}");
             }
         }
         _ => {}
@@ -288,6 +300,11 @@ async fn handle_tcp_tunnel(
     psk: &SecretKey,
     shutdown: CancellationToken,
 ) -> Result<()> {
+    let _ = crate::crypto::select_server_cipher(
+        cfg.cipher,
+        parsed.cipher_offer,
+        parsed.cipher_prefer,
+    )?;
     let target_addrs = resolve_and_check_targets(&parsed.target, cfg.allow_private_targets).await?;
     let target =
         tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(target_addrs.as_slice()))
@@ -295,24 +312,126 @@ async fn handle_tcp_tunnel(
             .map_err(|_| MirageError::Protocol("target connect timeout".into()))??;
     let _ = target.set_nodelay(true);
 
-    let (srv_wire, keys) = build_server_init(&parsed, psk, cfg.camouflage)?;
+    let (srv_wire, keys) = build_server_init(&parsed, psk, cfg.camouflage, cfg.cipher)?;
     stream.write_all(&srv_wire).await?;
     stream.flush().await?;
 
     let (c_read, c_write) = stream.into_split();
     let m_reader = MirageReader::new(
         PrefixedReader::new(leftover, c_read),
+        keys.cipher,
         keys.c2s_data,
         keys.c2s_len,
         cfg.camouflage,
     );
     let m_writer = MirageWriter::new(
         c_write,
+        keys.cipher,
         keys.s2c_data,
         keys.s2c_len,
         cfg.camouflage,
         &cfg.shaping,
     )?;
+
+    pump_mirage_stream(target, m_reader, m_writer, Some(shutdown)).await
+}
+
+async fn handle_pooled_tcp(
+    mut stream: TcpStream,
+    leftover: Vec<u8>,
+    parsed: ParsedClientInit,
+    cfg: &ServerConfig,
+    psk: &SecretKey,
+    pool_sem: Arc<Semaphore>,
+    shutdown: CancellationToken,
+) -> Result<()> {
+    if parsed.target != TargetAddr::None {
+        return Err(MirageError::Protocol(
+            "FLAG_POOLED_TCP requires TargetAddr::None in ClientInit".into(),
+        ));
+    }
+    let Ok(permit) = pool_sem.try_acquire_owned() else {
+        debug!("idle pooled TCP semaphore saturated; dropping connection");
+        return Ok(());
+    };
+
+    let (srv_wire, keys) = build_server_init(&parsed, psk, cfg.camouflage, cfg.cipher)?;
+    stream.write_all(&srv_wire).await?;
+    stream.flush().await?;
+
+    let (c_read, c_write) = stream.into_split();
+    let mut m_reader = MirageReader::new(
+        PrefixedReader::new(leftover, c_read),
+        keys.cipher,
+        keys.c2s_data,
+        keys.c2s_len,
+        cfg.camouflage,
+    );
+    let mut m_writer = MirageWriter::new(
+        c_write,
+        keys.cipher,
+        keys.s2c_data,
+        keys.s2c_len,
+        cfg.camouflage,
+        &cfg.shaping,
+    )?;
+
+    let mut connect_buf = Vec::new();
+    let idle_dur = Duration::from_secs(cfg.pool_idle_timeout_secs);
+    let frame = tokio::select! {
+        _ = shutdown.cancelled() => {
+            let _ = m_writer.write_close().await;
+            return Ok(());
+        }
+        res = tokio::time::timeout(idle_dur, m_reader.read_frame_into(&mut connect_buf)) => {
+            match res {
+                Ok(r) => r?,
+                Err(_) => {
+                    let _ = m_writer.write_close().await;
+                    return Ok(());
+                }
+            }
+        }
+    };
+    let Some(FrameType::Connect) = frame else {
+        let _ = m_writer.write_close().await;
+        return Err(MirageError::Protocol(
+            "expected FrameType::Connect on pooled TCP session".into(),
+        ));
+    };
+    let (target_addr, consumed) = TargetAddr::decode(&connect_buf)?;
+    if consumed != connect_buf.len() || target_addr == TargetAddr::None {
+        let _ = m_writer.write_close().await;
+        return Err(MirageError::Protocol(
+            "invalid target address in FrameType::Connect".into(),
+        ));
+    }
+    drop(permit);
+
+    let target_addrs = match resolve_and_check_targets(&target_addr, cfg.allow_private_targets).await {
+        Ok(addrs) => addrs,
+        Err(e) => {
+            let _ = m_writer.write_close().await;
+            return Err(e);
+        }
+    };
+    let target = match tokio::time::timeout(
+        Duration::from_secs(10),
+        TcpStream::connect(target_addrs.as_slice()),
+    )
+    .await
+    {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => {
+            let _ = m_writer.write_close().await;
+            return Err(e.into());
+        }
+        Err(_) => {
+            let _ = m_writer.write_close().await;
+            return Err(MirageError::Protocol("target connect timeout".into()));
+        }
+    };
+    let _ = target.set_nodelay(true);
 
     pump_mirage_stream(target, m_reader, m_writer, Some(shutdown)).await
 }
@@ -331,19 +450,21 @@ async fn handle_udp_over_tcp(
     psk: &SecretKey,
     shutdown: CancellationToken,
 ) -> Result<()> {
-    let (srv_wire, keys) = build_server_init(&parsed, psk, cfg.camouflage)?;
+    let (srv_wire, keys) = build_server_init(&parsed, psk, cfg.camouflage, cfg.cipher)?;
     stream.write_all(&srv_wire).await?;
     stream.flush().await?;
 
     let (c_read, c_write) = stream.into_split();
     let mut m_reader = MirageReader::new(
         PrefixedReader::new(leftover, c_read),
+        keys.cipher,
         keys.c2s_data,
         keys.c2s_len,
         cfg.camouflage,
     );
     let mut m_writer = MirageWriter::new(
         c_write,
+        keys.cipher,
         keys.s2c_data,
         keys.s2c_len,
         cfg.camouflage,

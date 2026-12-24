@@ -10,10 +10,10 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, trace, warn};
 
 use crate::config::ServerConfig;
-use crate::crypto::SecretKey;
+use crate::crypto::{SecretKey, UdpEpochCipherCache};
 use crate::protocol::{
-    TargetAddr, UDP_DIR_C2S, UDP_DIR_CHAFF, UDP_DIR_S2C, UdpPacket, decode_udp_datagram,
-    encode_udp_datagram,
+    TargetAddr, UDP_DIR_C2S, UDP_DIR_CHAFF, UDP_DIR_S2C, UdpPacket, decode_udp_datagram_cached,
+    encode_udp_datagram_cached,
 };
 use crate::replay::{ReplayCache, SlidingWindow, unix_now};
 use crate::server::tcp::resolve_and_check_target;
@@ -49,7 +49,7 @@ fn spawn_udp_reply_task(
     c_addr_ref: Arc<RwLock<SocketAddr>>,
     active_ref: Arc<AtomicU64>,
     seq_ref: Arc<AtomicU64>,
-    psk_ref: Arc<SecretKey>,
+    udp_cache: Arc<UdpEpochCipherCache>,
     max_wire: usize,
     max_pad: usize,
     sid: u64,
@@ -68,7 +68,7 @@ fn spawn_udp_reply_task(
                 addr: TargetAddr::from_socket_addr(src),
                 payload: rbuf[..rn].to_vec(),
             };
-            if let Ok(wire) = encode_udp_datagram(&psk_ref, &reply, rnow, max_wire, max_pad) {
+            if let Ok(wire) = encode_udp_datagram_cached(&udp_cache, &reply, rnow, max_wire, max_pad) {
                 let dest = *c_addr_ref.read().await;
                 let _ = srv_sock.send_to(&wire, dest).await;
             }
@@ -84,7 +84,7 @@ async fn forward_udp_packet(
     socket: Arc<UdpSocket>,
     sessions: Arc<Mutex<HashMap<u64, ServerUdpSession>>>,
     cfg: Arc<ServerConfig>,
-    psk: Arc<SecretKey>,
+    udp_cache: Arc<UdpEpochCipherCache>,
 ) {
     let Ok(dst) = resolve_and_check_target(&pkt.addr, cfg.allow_private_targets).await else {
         debug!("UDP target denied for session {}", pkt.session_id);
@@ -116,7 +116,7 @@ async fn forward_udp_packet(
                     Arc::clone(&sess.client_addr),
                     Arc::clone(&sess.last_active),
                     Arc::clone(&sess.send_seq),
-                    Arc::clone(&psk),
+                    Arc::clone(&udp_cache),
                     cfg.shaping.udp_max_wire_size,
                     cfg.shaping.udp_pad_max,
                     pkt.session_id,
@@ -142,7 +142,7 @@ async fn forward_udp_packet(
                 Arc::clone(&client_addr),
                 Arc::clone(&last_active),
                 Arc::clone(&send_seq),
-                Arc::clone(&psk),
+                Arc::clone(&udp_cache),
                 cfg.shaping.udp_max_wire_size,
                 cfg.shaping.udp_pad_max,
                 pkt.session_id,
@@ -179,6 +179,7 @@ pub async fn run_udp_server(
     shutdown: CancellationToken,
 ) {
     let sessions: Arc<Mutex<HashMap<u64, ServerUdpSession>>> = Arc::new(Mutex::new(HashMap::new()));
+    let udp_cache = Arc::new(UdpEpochCipherCache::new((*psk).clone()));
     let dns_sem = Arc::new(Semaphore::new(MAX_UDP_DNS_TASKS));
     let mut buf = vec![0u8; 65535];
     let mut evict_tick = tokio::time::interval(Duration::from_secs(15));
@@ -206,7 +207,7 @@ pub async fn run_udp_server(
                     }
                 };
                 let now = unix_now();
-                let Ok((nonce, pkt)) = decode_udp_datagram(&psk, &buf[..n], now, cfg.max_clock_skew_secs) else {
+                let Ok((nonce, pkt)) = decode_udp_datagram_cached(&udp_cache, &buf[..n], now, cfg.max_clock_skew_secs) else {
                     // Silent drop on any auth or format error.
                     continue;
                 };
@@ -228,10 +229,10 @@ pub async fn run_udp_server(
                     let socket = Arc::clone(&socket);
                     let sessions = Arc::clone(&sessions);
                     let cfg = Arc::clone(&cfg);
-                    let psk = Arc::clone(&psk);
+                    let cache = Arc::clone(&udp_cache);
                     tokio::spawn(async move {
                         let _permit = permit;
-                        forward_udp_packet(pkt, peer, now, socket, sessions, cfg, psk).await;
+                        forward_udp_packet(pkt, peer, now, socket, sessions, cfg, cache).await;
                     });
                 } else {
                     forward_udp_packet(
@@ -241,7 +242,7 @@ pub async fn run_udp_server(
                         Arc::clone(&socket),
                         Arc::clone(&sessions),
                         Arc::clone(&cfg),
-                        Arc::clone(&psk),
+                        Arc::clone(&udp_cache),
                     )
                     .await;
                 }

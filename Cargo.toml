@@ -3,7 +3,7 @@ name = "mirage"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.91"
-description = "Mirage v1: high-randomness anti-DPI TCP/UDP proxy protocol with TUN client, Go SDK, and C-ABI"
+description = "Mirage v2: high-randomness anti-DPI TCP/UDP proxy protocol with TUN client, Go SDK, and C-ABI"
 
 [lib]
 name = "mirage"
@@ -16,7 +16,9 @@ pure-blake3 = ["blake3/pure"]
 [dependencies]
 tokio = { version = "1", features = ["full"] }
 tokio-util = "0.7"
+aes-gcm = { version = "0.11", features = ["aes", "alloc", "getrandom", "zeroize"] }
 chacha20poly1305 = { version = "0.11", features = ["alloc", "getrandom", "zeroize"] }
+xaes-256-gcm = { version = "0.1", features = ["alloc", "getrandom", "zeroize"] }
 x25519-dalek = { version = "3.0", features = ["getrandom", "zeroize"] }
 blake3 = "1.8"
 getrandom = "0.4"

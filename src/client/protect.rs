@@ -227,9 +227,57 @@ pub fn bind_protected_udp(
         "0.0.0.0:0".parse().expect("valid v4")
     };
     socket.bind(&bind_addr.into())?;
+    set_udp_dont_fragment(&socket, is_v6);
+    // Connect to the peer so macOS/Linux avoid per-packet route lookups and enforce stable path state.
+    socket.connect(&target_addr.into())?;
     socket.set_nonblocking(true)?;
     let std_sock: std::net::UdpSocket = socket.into();
     Ok(UdpSocket::from_std(std_sock)?)
+}
+
+fn set_udp_dont_fragment(socket: &Socket, is_v6: bool) {
+    use std::os::fd::AsRawFd;
+    let fd = socket.as_raw_fd();
+    #[cfg(target_os = "macos")]
+    if !is_v6 {
+        let val: libc::c_int = 1;
+        // SAFETY: `val` is a valid c_int matching IP_DONTFRAG.
+        unsafe {
+            let _ = libc::setsockopt(
+                fd,
+                libc::IPPROTO_IP,
+                libc::IP_DONTFRAG,
+                (&val as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+    }
+    #[cfg(target_os = "linux")]
+    unsafe {
+        if is_v6 {
+            let val: libc::c_int = 1;
+            let _ = libc::setsockopt(
+                fd,
+                libc::IPPROTO_IPV6,
+                libc::IPV6_DONTFRAG,
+                (&val as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        } else {
+            let val: libc::c_int = libc::IP_PMTUDISC_DO;
+            let _ = libc::setsockopt(
+                fd,
+                libc::IPPROTO_IP,
+                libc::IP_MTU_DISCOVER,
+                (&val as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (fd, is_v6);
+    }
 }
 
 #[cfg(test)]
