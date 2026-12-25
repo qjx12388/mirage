@@ -1,12 +1,14 @@
 package mirage
 
 import (
+	"bufio"
 	"crypto/cipher"
 	"crypto/ecdh"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net"
 	"strconv"
 	"sync"
@@ -89,36 +91,45 @@ func (t TargetAddr) String() string {
 	return net.JoinHostPort(t.Domain, strconv.Itoa(int(t.Port)))
 }
 
-func (t TargetAddr) encode() ([]byte, error) {
+func (t TargetAddr) encodeInto(dst []byte) (int, error) {
 	if t.None {
-		return []byte{0x00}, nil
+		dst[0] = 0x00
+		return 1, nil
 	}
 	if t.IP != nil {
 		if v4 := t.IP.To4(); v4 != nil {
-			out := make([]byte, 7)
-			out[0] = 0x01
-			copy(out[1:5], v4)
-			binary.BigEndian.PutUint16(out[5:7], t.Port)
-			return out, nil
+			dst[0] = 0x01
+			copy(dst[1:5], v4)
+			binary.BigEndian.PutUint16(dst[5:7], t.Port)
+			return 7, nil
 		}
 		v6 := t.IP.To16()
 		if v6 == nil {
-			return nil, errors.New("mirage: invalid IP address")
+			return 0, errors.New("mirage: invalid IP address")
 		}
-		out := make([]byte, 19)
-		out[0] = 0x04
-		copy(out[1:17], v6)
-		binary.BigEndian.PutUint16(out[17:19], t.Port)
-		return out, nil
+		dst[0] = 0x04
+		copy(dst[1:17], v6)
+		binary.BigEndian.PutUint16(dst[17:19], t.Port)
+		return 19, nil
 	}
 	if len(t.Domain) == 0 || len(t.Domain) > 255 {
-		return nil, errors.New("mirage: invalid domain length")
+		return 0, errors.New("mirage: invalid domain length")
 	}
-	out := make([]byte, 4+len(t.Domain))
-	out[0] = 0x03
-	out[1] = byte(len(t.Domain))
-	copy(out[2:2+len(t.Domain)], t.Domain)
-	binary.BigEndian.PutUint16(out[2+len(t.Domain):], t.Port)
+	dst[0] = 0x03
+	dst[1] = byte(len(t.Domain))
+	copy(dst[2:2+len(t.Domain)], t.Domain)
+	binary.BigEndian.PutUint16(dst[2+len(t.Domain):4+len(t.Domain)], t.Port)
+	return 4 + len(t.Domain), nil
+}
+
+func (t TargetAddr) encode() ([]byte, error) {
+	var buf [260]byte
+	n, err := t.encodeInto(buf[:])
+	if err != nil {
+		return nil, err
+	}
+	out := make([]byte, n)
+	copy(out, buf[:n])
 	return out, nil
 }
 
@@ -334,6 +345,7 @@ type Conn struct {
 	rLenAE    cipher.AEAD
 	rSeq      uint64
 	rStage    uint8 // 0 = header, 1 = body
+	rBuf      *bufio.Reader
 	rHdr      [frameLenCTLen]byte
 	rHdrN     int
 	rWire     []byte
@@ -404,20 +416,21 @@ func (c *Conn) reserveWire(extra int) int {
 	return start
 }
 
-func (c *Conn) encodeFrameLocked(ftype byte, payload []byte) error {
-	if len(payload) > maxFramePayload {
+func (c *Conn) encodeFramePartsLocked(ftype byte, prefix, payload []byte) error {
+	totalPayload := len(prefix) + len(payload)
+	if totalPayload > maxFramePayload {
 		return errors.New("mirage: frame payload exceeds max")
 	}
 	var padLen int
 	if ftype == frameClose {
 		padLen = c.shaper.nextClosePadLen()
 	} else {
-		padLen = c.shaper.nextPadLen(len(payload))
+		padLen = c.shaper.nextPadLen(totalPayload)
 	}
 	nonce := seqToNonce(c.wSeq)
 
 	if c.mode == ModeTLS {
-		ptLen := frameLenPTLen + len(payload) + padLen
+		ptLen := frameLenPTLen + totalPayload + padLen
 		recLen := ptLen + aeadTagLen
 		if recLen > 0xffff {
 			return errors.New("mirage: TLS AppData record too large")
@@ -427,25 +440,37 @@ func (c *Conn) encodeFrameLocked(ftype byte, payload []byte) error {
 		hdr[0], hdr[1], hdr[2], hdr[3], hdr[4] = 0x17, 0x03, 0x03, byte(recLen>>8), byte(recLen)
 		pt := c.wWire[start+tlsRecordHeaderLen : start+tlsRecordHeaderLen+ptLen]
 		pt[0] = ftype
-		binary.BigEndian.PutUint16(pt[1:3], uint16(len(payload)))
+		binary.BigEndian.PutUint16(pt[1:3], uint16(totalPayload))
 		binary.BigEndian.PutUint16(pt[3:5], uint16(padLen))
-		copy(pt[frameLenPTLen:], payload)
+		off := frameLenPTLen
+		if len(prefix) > 0 {
+			off += copy(pt[off:], prefix)
+		}
+		if len(payload) > 0 {
+			off += copy(pt[off:], payload)
+		}
 		if padLen > 0 {
-			clear(pt[frameLenPTLen+len(payload):])
+			clear(pt[off:])
 		}
 		c.wDataAE.Seal(pt[:0], nonce[:], pt, hdr)
 	} else {
-		bodyLen := len(payload) + padLen
+		bodyLen := totalPayload + padLen
 		start := c.reserveWire(frameLenCTLen + bodyLen + aeadTagLen)
 		var lenPT [frameLenPTLen]byte
 		lenPT[0] = ftype
-		binary.BigEndian.PutUint16(lenPT[1:3], uint16(len(payload)))
+		binary.BigEndian.PutUint16(lenPT[1:3], uint16(totalPayload))
 		binary.BigEndian.PutUint16(lenPT[3:5], uint16(padLen))
 		encLen := c.wLenAE.Seal(c.wWire[start:start], nonce[:], lenPT[:], nil)
 		body := c.wWire[start+frameLenCTLen : start+frameLenCTLen+bodyLen]
-		copy(body, payload)
+		off := 0
+		if len(prefix) > 0 {
+			off += copy(body[off:], prefix)
+		}
+		if len(payload) > 0 {
+			off += copy(body[off:], payload)
+		}
 		if padLen > 0 {
-			clear(body[len(payload):])
+			clear(body[off:])
 		}
 		c.wDataAE.Seal(body[:0], nonce[:], body, encLen)
 	}
@@ -470,8 +495,81 @@ func (c *Conn) encodeFrameLocked(ftype byte, payload []byte) error {
 	if ftype != frameConnect {
 		c.shaper.framesSent++
 	}
-	if ftype == frameData {
+	if ftype == frameData || ftype == frameMuxData {
 		c.shaper.dataFramesSent++
+	}
+	return nil
+}
+
+func (c *Conn) encodeFrameLocked(ftype byte, payload []byte) error {
+	return c.encodeFramePartsLocked(ftype, nil, payload)
+}
+
+type muxOutFrame struct {
+	ftype     byte
+	prefix    [8]byte
+	prefixLen uint8
+	payload   []byte
+	poolBuf   *[]byte
+}
+
+func (c *Conn) writeMuxFramesBatched(frames []muxOutFrame) error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	if c.wClosed {
+		return net.ErrClosed
+	}
+	if err := c.flushPendingLocked(); err != nil {
+		return err
+	}
+	c.wWire = c.wWire[:0]
+	for _, f := range frames {
+		if c.shaper.isEarly() {
+			if len(c.wWire) > 0 {
+				c.wPending = c.wWire
+				if err := c.flushPendingLocked(); err != nil {
+					return err
+				}
+				c.wWire = c.wWire[:0]
+			}
+			if f.ftype == frameMuxData && c.shaper.shouldEmitChaff() {
+				chaff := make([]byte, c.shaper.nextChaffLen())
+				if err := c.writeFrameLocked(frameChaff, chaff); err != nil {
+					return err
+				}
+			}
+			if f.ftype == frameMuxData {
+				c.shaper.maybeJitter()
+			}
+			c.wWire = c.wWire[:0]
+			if err := c.encodeFramePartsLocked(f.ftype, f.prefix[:f.prefixLen], f.payload); err != nil {
+				return err
+			}
+			c.wPending = c.wWire
+			if err := c.flushPendingLocked(); err != nil {
+				return err
+			}
+			c.wWire = c.wWire[:0]
+		} else {
+			if err := c.encodeFramePartsLocked(f.ftype, f.prefix[:f.prefixLen], f.payload); err != nil {
+				if len(c.wWire) > 0 {
+					c.wPending = c.wWire
+					_ = c.flushPendingLocked()
+				}
+				return err
+			}
+			if len(c.wWire) >= bulkBatchBytes {
+				c.wPending = c.wWire
+				if err := c.flushPendingLocked(); err != nil {
+					return err
+				}
+				c.wWire = c.wWire[:0]
+			}
+		}
+	}
+	if len(c.wWire) > 0 {
+		c.wPending = c.wWire
+		return c.flushPendingLocked()
 	}
 	return nil
 }
@@ -582,8 +680,12 @@ func (c *Conn) Write(p []byte) (int, error) {
 }
 
 func (c *Conn) readExactResumableLocked(dst []byte, pos *int, atBoundary bool) (bool, error) {
+	var r io.Reader = c.raw
+	if c.rBuf != nil {
+		r = c.rBuf
+	}
 	for *pos < len(dst) {
-		n, err := c.raw.Read(dst[*pos:])
+		n, err := r.Read(dst[*pos:])
 		if n > 0 {
 			*pos += n
 		}
@@ -607,6 +709,9 @@ func (c *Conn) readFrame() (byte, []byte, bool, error) {
 }
 
 func (c *Conn) readFrameLocked() (byte, []byte, bool, error) {
+	if c.rBuf == nil {
+		c.rBuf = bufio.NewReaderSize(c.raw, 64*1024)
+	}
 	for {
 		if c.rStage == 0 {
 			hdrLen := frameLenCTLen
@@ -884,21 +989,54 @@ type udpPacket struct {
 	payload   []byte
 }
 
-func encodeUDPDatagramCached(cache *udpEpochCache, pkt udpPacket, now uint64, maxWire, maxPad int) ([]byte, error) {
+type udpNonceGen struct {
+	mu  sync.Mutex
+	rng *rand.Rand
+}
+
+func newUDPNonceGen() (*udpNonceGen, error) {
+	var seed [32]byte
+	if err := fillRandom(seed[:]); err != nil {
+		return nil, err
+	}
+	g := &udpNonceGen{rng: rand.New(rand.NewChaCha8(seed))}
+	clear(seed[:])
+	return g, nil
+}
+
+func (g *udpNonceGen) next26() [nonce24Len + 2]byte {
+	var raw [32]byte
+	g.mu.Lock()
+	binary.LittleEndian.PutUint64(raw[0:8], g.rng.Uint64())
+	binary.LittleEndian.PutUint64(raw[8:16], g.rng.Uint64())
+	binary.LittleEndian.PutUint64(raw[16:24], g.rng.Uint64())
+	binary.LittleEndian.PutUint64(raw[24:32], g.rng.Uint64())
+	g.mu.Unlock()
+	var out [nonce24Len + 2]byte
+	copy(out[:], raw[:nonce24Len+2])
+	return out
+}
+
+var udpScratchPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 0, 1536)
+		return &b
+	},
+}
+
+func encodeUDPDatagramWithRandom(cache *udpEpochCache, pkt udpPacket, now uint64, maxWire, maxPad int, rnd [nonce24Len + 2]byte) ([]byte, error) {
 	xa, err := cache.getOrInit(now / udpEpochSecs)
 	if err != nil {
 		return nil, err
 	}
-	var rnd [nonce24Len + 2]byte
-	if err := fillRandom(rnd[:]); err != nil {
-		return nil, err
-	}
 	nonce := rnd[:nonce24Len]
 	padSeed := binary.LittleEndian.Uint16(rnd[nonce24Len:])
-	ab, err := pkt.addr.encode()
+	var abBuf [260]byte
+	abLen, err := pkt.addr.encodeInto(abBuf[:])
 	if err != nil {
 		return nil, err
 	}
+	ab := abBuf[:abLen]
 	if len(pkt.payload) > 0xffff {
 		return nil, errors.New("mirage: UDP payload too large")
 	}
@@ -915,8 +1053,15 @@ func encodeUDPDatagramCached(cache *udpEpochCache, pkt udpPacket, now uint64, ma
 	if padCap > 0 {
 		padLen = int((uint32(padSeed) * uint32(padCap+1)) >> 16)
 	}
-	// Zero-filled padding is indistinguishable from random once encrypted.
-	pt := make([]byte, ptLen+padLen)
+	// Reuse pooled plaintext buffer; zero-filled padding is indistinguishable from random once encrypted.
+	ptPtr := udpScratchPool.Get().(*[]byte)
+	pt := *ptPtr
+	need := ptLen + padLen
+	if cap(pt) < need {
+		pt = make([]byte, need)
+	} else {
+		pt = pt[:need]
+	}
 	pt[0] = pkt.direction
 	binary.BigEndian.PutUint64(pt[1:9], pkt.sessionID)
 	binary.BigEndian.PutUint64(pt[9:17], pkt.seq)
@@ -925,10 +1070,24 @@ func encodeUDPDatagramCached(cache *udpEpochCache, pkt udpPacket, now uint64, ma
 	lenOff := 25 + len(ab)
 	binary.BigEndian.PutUint16(pt[lenOff:lenOff+2], uint16(len(pkt.payload)))
 	copy(pt[lenOff+2:], pkt.payload)
+	if padLen > 0 {
+		clear(pt[lenOff+2+len(pkt.payload):])
+	}
 
 	wire := make([]byte, nonce24Len, nonce24Len+len(pt)+aeadTagLen)
 	copy(wire, nonce)
-	return xa.Seal(wire, nonce, pt, nil)
+	out, err := xa.Seal(wire, nonce, pt, nil)
+	*ptPtr = pt
+	udpScratchPool.Put(ptPtr)
+	return out, err
+}
+
+func encodeUDPDatagramCached(cache *udpEpochCache, pkt udpPacket, now uint64, maxWire, maxPad int) ([]byte, error) {
+	var rnd [nonce24Len + 2]byte
+	if err := fillRandom(rnd[:]); err != nil {
+		return nil, err
+	}
+	return encodeUDPDatagramWithRandom(cache, pkt, now, maxWire, maxPad, rnd)
 }
 
 func decodeUDPDatagramCached(cache *udpEpochCache, wire []byte, now, maxSkew uint64) (udpPacket, error) {
@@ -939,20 +1098,27 @@ func decodeUDPDatagramCached(cache *udpEpochCache, wire []byte, now, maxSkew uin
 	ct := wire[nonce24Len:]
 	epoch := now / udpEpochSecs
 	rem := now % udpEpochSecs
-	epochs := []uint64{epoch}
+	var epochs [2]uint64
+	epochs[0] = epoch
+	nEpochs := 1
 	if rem <= maxSkew && epoch > 0 {
-		epochs = append(epochs, epoch-1)
+		epochs[1] = epoch - 1
+		nEpochs = 2
 	} else if udpEpochSecs-rem <= maxSkew {
-		epochs = append(epochs, epoch+1)
+		epochs[1] = epoch + 1
+		nEpochs = 2
 	}
+	ptPtr := udpScratchPool.Get().(*[]byte)
+	defer udpScratchPool.Put(ptPtr)
 	var pt []byte
-	for _, ep := range epochs {
+	for _, ep := range epochs[:nEpochs] {
 		xa, err := cache.getOrInit(ep)
 		if err != nil {
 			continue
 		}
-		if dec, err := xa.Open(nil, nonce, ct, nil); err == nil {
+		if dec, err := xa.Open((*ptPtr)[:0], nonce, ct, nil); err == nil {
 			pt = dec
+			*ptPtr = dec
 			break
 		}
 	}

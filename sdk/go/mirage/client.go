@@ -77,10 +77,10 @@ func NewClient(cfg *Config) (*Client, error) {
 			cp.Mux.MaxStreams = 32
 		}
 		if cp.Mux.MaxLifetime == 0 {
-			cp.Mux.MaxLifetime = 240 * time.Second
+			cp.Mux.MaxLifetime = 600 * time.Second
 		}
 		if cp.Mux.IdleTimeout == 0 {
-			cp.Mux.IdleTimeout = 90 * time.Second
+			cp.Mux.IdleTimeout = 180 * time.Second
 		}
 	}
 	if err := cp.Validate(); err != nil {
@@ -185,6 +185,17 @@ func jitteredHop(interval time.Duration) time.Duration {
 		return interval
 	}
 	return time.Duration(ms) * time.Millisecond
+}
+
+// Warmup asynchronously pre-warms 1 mux session and/or triggers pool refill.
+// Safe to call repeatedly; never blocks or fails NewClient.
+func (c *Client) Warmup() {
+	if c.mux != nil {
+		c.mux.warmupOne()
+	}
+	if c.cfg.Pool.MinIdle > 0 {
+		c.schedulePoolRefill()
+	}
 }
 
 // Close stops background pool refills and closes mux and idle pooled connections.
@@ -494,6 +505,7 @@ type udpReply struct {
 type PacketConn struct {
 	client    *Client
 	sessionID uint64
+	rng       *udpNonceGen
 	mu        sync.Mutex
 	seq       uint64
 	window    slidingWindow
@@ -523,9 +535,14 @@ func (c *Client) DialUDP(ctx context.Context) (*PacketConn, error) {
 	if sid == 0 {
 		sid = 1
 	}
+	rng, err := newUDPNonceGen()
+	if err != nil {
+		return nil, err
+	}
 	pc := &PacketConn{
 		client:    c,
 		sessionID: sid,
+		rng:       rng,
 		draining:  make(map[net.Conn]struct{}),
 		replyCh:   make(chan udpReply, 512),
 		done:      make(chan struct{}),
@@ -771,7 +788,7 @@ func (p *PacketConn) WriteToTarget(payload []byte, target TargetAddr) (int, erro
 	}
 
 	if sendNative && nativeConn != nil {
-		wire, err := encodeUDPDatagramCached(
+		wire, err := encodeUDPDatagramWithRandom(
 			p.client.udpCache,
 			udpPacket{
 				direction: udpDirC2S,
@@ -784,6 +801,7 @@ func (p *PacketConn) WriteToTarget(payload []byte, target TargetAddr) (int, erro
 			uint64(now.Unix()),
 			p.client.cfg.Shaping.UDPMaxWireSize,
 			p.client.cfg.Shaping.UDPPadMax,
+			p.rng.next26(),
 		)
 		if err != nil {
 			if !sendTCP {

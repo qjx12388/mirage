@@ -119,7 +119,7 @@ func TestMuxConfigBoundsAndDefaults(t *testing.T) {
 		t.Fatalf("NewClient(mux defaults): %v", err)
 	}
 	defer c.Close()
-	if c.cfg.Mux.MaxStreams != 32 || c.cfg.Mux.MaxLifetime != 240*time.Second || c.cfg.Mux.IdleTimeout != 90*time.Second {
+	if c.cfg.Mux.MaxStreams != 32 || c.cfg.Mux.MaxLifetime != 600*time.Second || c.cfg.Mux.IdleTimeout != 180*time.Second {
 		t.Fatalf("unexpected mux defaults: %+v", c.cfg.Mux)
 	}
 
@@ -1556,5 +1556,345 @@ func TestRustInteropMuxPoolShaping(t *testing.T) {
 	gotMux, err := io.ReadAll(mc)
 	if err != nil || !bytes.Equal(gotMux, muxMsg) {
 		t.Fatalf("mux echo mismatch: got=%q err=%v", gotMux, err)
+	}
+}
+
+func TestMuxOpenCoalescingAndServerSpeaksFirst(t *testing.T) {
+	psk := newTestPSK()
+	srv := newMockMirageServer(psk)
+	var firstWriteLen atomic.Int64
+	var openSeen atomic.Int32
+	srv.onMuxStream = func(id uint32, target TargetAddr, send func(byte, []byte) error, recvCh <-chan muxSrvEvt) {
+		openSeen.Add(1)
+		switch target.Domain {
+		case "banner.example":
+			// Server-speaks-first: emit banner immediately without waiting for client write.
+			p, _ := encodeMuxData(id, []byte("SSH-2.0-Mirage\r\n"))
+			_ = send(frameMuxData, p)
+			fin := encodeMuxStreamID(id)
+			_ = send(frameMuxFin, fin[:])
+		case "coalesce.example":
+			for evt := range recvCh {
+				if evt.ftype == frameMuxData {
+					p, _ := encodeMuxData(id, evt.payload)
+					_ = send(frameMuxData, p)
+				} else if evt.ftype == frameMuxFin {
+					fin := encodeMuxStreamID(id)
+					_ = send(frameMuxFin, fin[:])
+					return
+				}
+			}
+		}
+	}
+	baseDial := makeMockDialer(t, srv, nil, nil)
+	client, err := NewClient(&Config{
+		ServerHost:     "127.0.0.1",
+		TCPPort:        30443,
+		PSK:            psk,
+		Camouflage:     ModeNone,
+		ShapingProfile: "fast",
+		Mux:            MuxConfig{MaxConns: 1, MaxStreams: 32, MaxLifetime: 600 * time.Second, IdleTimeout: 180 * time.Second},
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			raw, err := baseDial(ctx, network, addr)
+			if err != nil {
+				return nil, err
+			}
+			return &writeSpyConn{Conn: raw, firstDataWriteLen: &firstWriteLen}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer client.Close()
+
+	// 1. Client-speaks-first: MuxOpen + first MuxData coalesce into 1 underlying Write.
+	s1, err := client.DialTCP(context.Background(), "coalesce.example:443")
+	if err != nil {
+		t.Fatalf("s1 DialTCP: %v", err)
+	}
+	msg := []byte("hello-coalesced-open-and-data")
+	if _, err := s1.Write(msg); err != nil {
+		t.Fatalf("s1 Write: %v", err)
+	}
+	_ = s1.CloseWrite()
+	got, err := io.ReadAll(s1)
+	if err != nil || !bytes.Equal(got, msg) {
+		t.Fatalf("s1 echo mismatch: got=%q err=%v", got, err)
+	}
+	// Coalesced MuxOpen (22 B payload) + MuxData (33 B payload) + 2*37 B ModeNone framing > 100 B in a single Write.
+	if n := firstWriteLen.Load(); n < 100 {
+		t.Fatalf("expected coalesced MuxOpen+MuxData in single Write (>=100B), got %dB", n)
+	}
+
+	// 2. Server-speaks-first: MuxOpen flushes via ~2 ms timer without client Write.
+	s2, err := client.DialTCP(context.Background(), "banner.example:22")
+	if err != nil {
+		t.Fatalf("s2 DialTCP: %v", err)
+	}
+	_ = s2.SetReadDeadline(time.Now().Add(2 * time.Second))
+	banner, err := io.ReadAll(s2)
+	if err != nil || string(banner) != "SSH-2.0-Mirage\r\n" {
+		t.Fatalf("banner mismatch: got=%q err=%v", banner, err)
+	}
+
+	// 3. Immediate Close() before 2 ms suppresses MuxOpen completely.
+	before := openSeen.Load()
+	s3, err := client.DialTCP(context.Background(), "drop.example:443")
+	if err != nil {
+		t.Fatalf("s3 DialTCP: %v", err)
+	}
+	_ = s3.Close()
+	time.Sleep(30 * time.Millisecond)
+	if after := openSeen.Load(); after != before {
+		t.Fatalf("expected immediate Close() to suppress MuxOpen (before=%d after=%d)", before, after)
+	}
+}
+
+type writeSpyConn struct {
+	net.Conn
+	mu                sync.Mutex
+	writes            int
+	firstDataWriteLen *atomic.Int64
+}
+
+func (w *writeSpyConn) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	w.writes++
+	// Skip the initial ClientInit handshake write (#1).
+	if w.writes == 2 {
+		w.firstDataWriteLen.Store(int64(len(p)))
+	}
+	w.mu.Unlock()
+	return w.Conn.Write(p)
+}
+
+func TestClientWarmupPreWarmsMuxSession(t *testing.T) {
+	psk := newTestPSK()
+	srv := newMockMirageServer(psk)
+	client, err := NewClient(&Config{
+		ServerHost:     "127.0.0.1",
+		TCPPort:        30443,
+		PSK:            psk,
+		Camouflage:     ModeNone,
+		ShapingProfile: "fast",
+		Mux:            MuxConfig{MaxConns: 2, MaxStreams: 32},
+		DialContext:    makeMockDialer(t, srv, nil, nil),
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer client.Close()
+
+	if srv.muxConns.Load() != 0 {
+		t.Fatalf("NewClient must not dial eagerly")
+	}
+	client.Warmup()
+	client.Warmup() // idempotent
+	deadline := time.Now().Add(2 * time.Second)
+	for client.mux.sessionCount() == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if client.mux.sessionCount() != 1 {
+		t.Fatalf("expected Warmup to pre-warm 1 mux session, got %d", client.mux.sessionCount())
+	}
+	s, err := client.DialTCP(context.Background(), "prewarm.example:443")
+	if err != nil {
+		t.Fatalf("DialTCP after Warmup: %v", err)
+	}
+	defer s.Close()
+	if s.mux == nil || srv.muxConns.Load() != 1 {
+		t.Fatalf("expected DialTCP to reuse pre-warmed mux session (muxConns=%d)", srv.muxConns.Load())
+	}
+}
+
+func BenchmarkMuxThroughput(b *testing.B) {
+	psk := newTestPSK()
+	srv := newMockMirageServer(psk)
+	srv.onMuxStream = func(id uint32, _ TargetAddr, send func(byte, []byte) error, recvCh <-chan muxSrvEvt) {
+		for evt := range recvCh {
+			if evt.ftype == frameMuxData {
+				var wu [8]byte
+				binary.BigEndian.PutUint32(wu[:4], id)
+				binary.BigEndian.PutUint32(wu[4:8], uint32(len(evt.payload)))
+				_ = send(frameMuxWindowUpdate, wu[:])
+			} else if evt.ftype == frameMuxFin {
+				fin := encodeMuxStreamID(id)
+				_ = send(frameMuxFin, fin[:])
+				return
+			}
+		}
+	}
+	var dialer net.Dialer
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go srv.serveConn(conn)
+		}
+	}()
+	client, err := NewClient(&Config{
+		ServerHost:     "127.0.0.1",
+		TCPPort:        30443,
+		PSK:            psk,
+		Camouflage:     ModeNone,
+		ShapingProfile: "fast",
+		Mux:            MuxConfig{MaxConns: 1, MaxStreams: 32},
+		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			return dialer.DialContext(ctx, network, ln.Addr().String())
+		},
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer client.Close()
+
+	s, err := client.DialTCP(context.Background(), "bench.example:443")
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer s.Close()
+	chunk := make([]byte, 32*1024)
+	b.SetBytes(int64(len(chunk)))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := s.Write(chunk); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkUDPDatagram(b *testing.B) {
+	psk := newTestPSK()
+	cache := newUDPEpochCache(psk)
+	rng, err := newUDPNonceGen()
+	if err != nil {
+		b.Fatal(err)
+	}
+	now := uint64(time.Now().Unix())
+	pkt := udpPacket{
+		direction: udpDirC2S,
+		sessionID: 1,
+		seq:       1,
+		timestamp: now,
+		addr:      TargetAddr{IP: net.IPv4(1, 1, 1, 1).To4(), Port: 53},
+		payload:   make([]byte, 128),
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		pkt.seq = uint64(i + 1)
+		wire, err := encodeUDPDatagramWithRandom(cache, pkt, now, 1280, 32, rng.next26())
+		if err != nil {
+			b.Fatal(err)
+		}
+		if _, err := decodeUDPDatagramCached(cache, wire, now, 60); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func TestMuxGracefulCloseSendsFrameCloseAndExitsPromptly(t *testing.T) {
+	psk := newTestPSK()
+	srv := newMockMirageServer(psk)
+	client, err := NewClient(&Config{
+		ServerHost:     "127.0.0.1",
+		TCPPort:        30443,
+		PSK:            psk,
+		Camouflage:     ModeNone,
+		ShapingProfile: "fast",
+		Mux:            MuxConfig{MaxConns: 1, MaxStreams: 32},
+		DialContext:    makeMockDialer(t, srv, nil, nil),
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer client.Close()
+
+	s, err := client.DialTCP(context.Background(), "close.example:443")
+	if err != nil {
+		t.Fatalf("DialTCP: %v", err)
+	}
+	sess := s.mux.sess
+	t0 := time.Now()
+	sess.gracefulClose()
+	elapsed := time.Since(t0)
+	if elapsed >= 150*time.Millisecond {
+		t.Fatalf("gracefulClose took %v (expected <150ms; writeLoop must not deadlock on writeMu)", elapsed)
+	}
+	select {
+	case <-sess.writeDone:
+	default:
+		t.Fatalf("expected sess.writeDone to be closed when gracefulClose returned")
+	}
+	deadline := time.Now().Add(time.Second)
+	for srv.closeSeen.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if srv.closeSeen.Load() == 0 {
+		t.Fatalf("expected server to observe graceful Close")
+	}
+}
+
+func TestMuxOpenTimerRaceWithConcurrentWrite(t *testing.T) {
+	psk := newTestPSK()
+	srv := newMockMirageServer(psk)
+	client, err := NewClient(&Config{
+		ServerHost:     "127.0.0.1",
+		TCPPort:        30443,
+		PSK:            psk,
+		Camouflage:     ModeNone,
+		ShapingProfile: "fast",
+		Mux:            MuxConfig{MaxConns: 1, MaxStreams: 64},
+		DialContext:    makeMockDialer(t, srv, nil, nil),
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer client.Close()
+
+	const streams = 32
+	var wg sync.WaitGroup
+	errCh := make(chan error, streams)
+	for i := 0; i < streams; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			s, err := client.DialTCP(context.Background(), fmt.Sprintf("race-%d.example:443", idx))
+			if err != nil {
+				errCh <- fmt.Errorf("stream %d dial: %w", idx, err)
+				return
+			}
+			defer s.Close()
+			// Stagger writes across the 2 ms openTimer window (0..4 ms).
+			delay := time.Duration(idx%9) * 500 * time.Microsecond
+			time.Sleep(delay)
+			msg := []byte(fmt.Sprintf("stream-payload-%02d", idx))
+			if _, err := s.Write(msg); err != nil {
+				errCh <- fmt.Errorf("stream %d write: %w", idx, err)
+				return
+			}
+			if err := s.CloseWrite(); err != nil {
+				errCh <- fmt.Errorf("stream %d closeWrite: %w", idx, err)
+				return
+			}
+			_ = s.SetReadDeadline(time.Now().Add(3 * time.Second))
+			got, err := io.ReadAll(s)
+			if err != nil || !bytes.Equal(got, msg) {
+				errCh <- fmt.Errorf("stream %d echo mismatch: got=%q err=%v", idx, got, err)
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Error(err)
 	}
 }

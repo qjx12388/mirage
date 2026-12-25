@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -23,13 +24,29 @@ const (
 	muxMaxKeepaliveEvery  = 25 * time.Second
 	muxMinKeepaliveEvery  = 5 * time.Second
 	muxGracefulCloseLimit = 250 * time.Millisecond
+	muxOpenCoalesceDelay  = 2 * time.Millisecond
+	muxDataQueueCapacity  = 256
+	muxPreRotateWindow    = 15 * time.Second
 )
 
 var (
 	errMuxClosed      = errors.New("mirage: mux pool closed")
 	errMuxAtCapacity  = errors.New("mirage: mux pool at stream capacity")
 	errMuxStreamReset = fmt.Errorf("mirage: mux stream reset: %w", syscall.ECONNRESET)
+
+	muxChunkPool = sync.Pool{
+		New: func() any {
+			b := make([]byte, muxMaxDataPayload)
+			return &b
+		},
+	}
 )
+
+func putMuxChunk(ptr *[]byte) {
+	if ptr != nil {
+		muxChunkPool.Put(ptr)
+	}
+}
 
 func muxOpError(op string, err error) error {
 	return &net.OpError{Op: op, Net: "mirage-mux", Err: err}
@@ -67,6 +84,18 @@ func encodeMuxWindowUpdate(id uint32, inc uint32) [8]byte {
 	binary.BigEndian.PutUint32(out[:4], id)
 	binary.BigEndian.PutUint32(out[4:8], inc)
 	return out
+}
+
+type muxDataItem struct {
+	first     muxOutFrame
+	second    muxOutFrame
+	hasSecond bool
+}
+
+type pooledChunk struct {
+	ptr  *[]byte
+	data []byte
+	off  int
 }
 
 type muxPool struct {
@@ -128,7 +157,7 @@ func (p *muxPool) pruneLocked(now time.Time) (toClose []*muxSession, activeCount
 			s.draining = true
 		}
 		activeStreams := len(s.streams)
-		if !s.draining && activeStreams == 0 && now.Sub(s.lastActive) >= s.idleTimeout {
+		if !s.draining && activeStreams == 0 && now.Sub(s.lastActivity()) >= s.idleTimeout {
 			s.draining = true
 		}
 		closed := s.closed
@@ -174,6 +203,42 @@ func (p *muxPool) pruneLocked(now time.Time) (toClose []*muxSession, activeCount
 	return toClose, activeCount, best
 }
 
+func (p *muxPool) warmupOne() {
+	now := time.Now()
+	p.mu.Lock()
+	if p.closed || p.dialing > 0 || len(p.sessions) > 0 || now.Before(p.bgNext) {
+		p.mu.Unlock()
+		return
+	}
+	p.dialing++
+	p.mu.Unlock()
+	go p.dialBackground()
+}
+
+func (p *muxPool) triggerBgDial() {
+	now := time.Now()
+	p.mu.Lock()
+	_, activeCount, _ := p.pruneLocked(now)
+	// Allow one overlap replacement dial even when MaxConns == 1.
+	if p.closed || p.dialing > 0 || activeCount > p.cfg.MaxConns || now.Before(p.bgNext) {
+		p.mu.Unlock()
+		return
+	}
+	p.dialing++
+	p.mu.Unlock()
+	go p.dialBackground()
+}
+
+func (p *muxPool) startSessionLocked(conn *Conn) *muxSession {
+	sess := newMuxSession(p, conn)
+	p.sessions = append(p.sessions, sess)
+	p.bgBackoff = 0
+	p.bgNext = time.Time{}
+	p.lastDialErr = nil
+	p.notifyDialWaitLocked()
+	return sess
+}
+
 func (p *muxPool) dialBackground() {
 	dialCtx, cancel := context.WithTimeout(p.ctx, 10*time.Second)
 	conn, err := p.client.openStream(dialCtx, flagMux, TargetAddr{None: true})
@@ -205,15 +270,9 @@ func (p *muxPool) dialBackground() {
 		_ = conn.Close()
 		return
 	}
-	sess := newMuxSession(p, conn)
-	p.sessions = append(p.sessions, sess)
-	p.bgBackoff = 0
-	p.bgNext = time.Time{}
-	p.lastDialErr = nil
-	p.notifyDialWaitLocked()
+	sess := p.startSessionLocked(conn)
 	p.mu.Unlock()
-	go sess.readLoop()
-	go sess.keepaliveLoop()
+	sess.startLoops()
 }
 
 func (p *muxPool) openStream(ctx context.Context, target TargetAddr) (*muxStream, error) {
@@ -301,15 +360,9 @@ func (p *muxPool) openStream(ctx context.Context, target TargetAddr) (*muxStream
 				_ = conn.Close()
 				return nil, errMuxClosed
 			} else {
-				sess = newMuxSession(p, conn)
-				p.sessions = append(p.sessions, sess)
-				p.bgBackoff = 0
-				p.bgNext = time.Time{}
-				p.lastDialErr = nil
-				p.notifyDialWaitLocked()
+				sess = p.startSessionLocked(conn)
 				p.mu.Unlock()
-				go sess.readLoop()
-				go sess.keepaliveLoop()
+				sess.startLoops()
 			}
 		} else {
 			sess = best
@@ -377,16 +430,21 @@ type muxSession struct {
 	finDrain          time.Duration
 	keepaliveInterval time.Duration
 
-	writeMu sync.Mutex
-	wClosed bool
+	ctrlMu     sync.Mutex
+	ctrlQ      []muxOutFrame
+	ctrlClosed bool
+	writeWake  chan struct{}
+	dataCh     chan muxDataItem
+	writeDone  chan struct{}
 
-	mu           sync.Mutex
-	nextStreamID uint32
-	streams      map[uint32]*muxStream
-	draining     bool
-	closed       bool
-	lastActive   time.Time
-	done         chan struct{}
+	mu             sync.Mutex
+	nextStreamID   uint32
+	streams        map[uint32]*muxStream
+	draining       bool
+	preRotated     bool
+	closed         bool
+	lastActiveUnix atomic.Int64
+	done           chan struct{}
 }
 
 func newMuxSession(pool *muxPool, conn *Conn) *muxSession {
@@ -395,7 +453,7 @@ func newMuxSession(pool *muxPool, conn *Conn) *muxSession {
 		maxStreams = muxMaxHardStreams
 	}
 	now := time.Now()
-	return &muxSession{
+	s := &muxSession{
 		pool:              pool,
 		conn:              conn,
 		createdAt:         now,
@@ -404,28 +462,219 @@ func newMuxSession(pool *muxPool, conn *Conn) *muxSession {
 		idleTimeout:       pool.cfg.IdleTimeout,
 		finDrain:          pool.finDrain,
 		keepaliveInterval: pool.keepaliveInterval,
+		writeWake:         make(chan struct{}, 1),
+		dataCh:            make(chan muxDataItem, muxDataQueueCapacity),
+		writeDone:         make(chan struct{}),
 		nextStreamID:      1,
 		streams:           make(map[uint32]*muxStream),
-		lastActive:        now,
 		done:              make(chan struct{}),
+	}
+	s.touchActivity(now)
+	return s
+}
+
+func (s *muxSession) startLoops() {
+	go s.writeLoop()
+	go s.readLoop()
+	go s.keepaliveLoop()
+}
+
+func (s *muxSession) touchActivity(now time.Time) {
+	s.lastActiveUnix.Store(now.UnixNano())
+}
+
+func (s *muxSession) lastActivity() time.Time {
+	return time.Unix(0, s.lastActiveUnix.Load())
+}
+
+func (s *muxSession) signalWrite() {
+	select {
+	case s.writeWake <- struct{}{}:
+	default:
 	}
 }
 
-func (s *muxSession) writeMuxFrame(ftype byte, payload []byte, dl time.Time) error {
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
-	if s.wClosed {
-		return net.ErrClosed
+func (s *muxSession) sendCtrl(f muxOutFrame) bool {
+	s.ctrlMu.Lock()
+	if s.ctrlClosed {
+		s.ctrlMu.Unlock()
+		putMuxChunk(f.poolBuf)
+		return false
 	}
-	if !dl.IsZero() {
-		_ = s.conn.SetWriteDeadline(dl)
-		defer s.conn.SetWriteDeadline(time.Time{})
+	s.ctrlQ = append(s.ctrlQ, f)
+	s.ctrlMu.Unlock()
+	s.signalWrite()
+	return true
+}
+
+func (s *muxSession) sendCtrlID(ftype byte, id uint32) bool {
+	var f muxOutFrame
+	f.ftype = ftype
+	f.prefixLen = 4
+	binary.BigEndian.PutUint32(f.prefix[:4], id)
+	return s.sendCtrl(f)
+}
+
+func (s *muxSession) popCtrl() (muxOutFrame, bool) {
+	s.ctrlMu.Lock()
+	if len(s.ctrlQ) == 0 {
+		s.ctrlMu.Unlock()
+		return muxOutFrame{}, false
 	}
-	return s.conn.writeFrame(ftype, payload)
+	f := s.ctrlQ[0]
+	s.ctrlQ[0] = muxOutFrame{}
+	s.ctrlQ = s.ctrlQ[1:]
+	if len(s.ctrlQ) == 0 {
+		s.ctrlQ = s.ctrlQ[:0]
+	}
+	s.ctrlMu.Unlock()
+	return f, true
+}
+
+func (s *muxSession) drainQueuedBuffers() {
+	s.ctrlMu.Lock()
+	s.ctrlClosed = true
+	for i := range s.ctrlQ {
+		putMuxChunk(s.ctrlQ[i].poolBuf)
+		s.ctrlQ[i] = muxOutFrame{}
+	}
+	s.ctrlQ = nil
+	s.ctrlMu.Unlock()
+
+	for {
+		select {
+		case item := <-s.dataCh:
+			putMuxChunk(item.first.poolBuf)
+			if item.hasSecond {
+				putMuxChunk(item.second.poolBuf)
+			}
+		default:
+			return
+		}
+	}
+}
+
+func (s *muxSession) writeLoop() {
+	defer func() {
+		s.drainQueuedBuffers()
+		close(s.writeDone)
+	}()
+
+	batch := make([]muxOutFrame, 0, 16)
+	appendItem := func(item muxDataItem, est *int) {
+		batch = append(batch, item.first)
+		*est += int(item.first.prefixLen) + len(item.first.payload)
+		if item.hasSecond {
+			batch = append(batch, item.second)
+			*est += int(item.second.prefixLen) + len(item.second.payload)
+		}
+	}
+	flushBatch := func() bool {
+		if len(batch) == 0 {
+			return true
+		}
+		err := s.conn.writeMuxFramesBatched(batch)
+		for i := range batch {
+			putMuxChunk(batch[i].poolBuf)
+			batch[i] = muxOutFrame{}
+		}
+		batch = batch[:0]
+		if err != nil {
+			s.abort()
+			return false
+		}
+		return true
+	}
+
+	for {
+		batch = batch[:0]
+		est := 0
+		closeAfter := false
+
+		// Priority: control queue first, then data channel.
+		if f, ok := s.popCtrl(); ok {
+			if f.ftype == frameClose {
+				closeAfter = true
+			} else {
+				batch = append(batch, f)
+				est += int(f.prefixLen) + len(f.payload)
+			}
+		} else {
+			select {
+			case <-s.writeWake:
+				if f, ok := s.popCtrl(); ok {
+					if f.ftype == frameClose {
+						closeAfter = true
+					} else {
+						batch = append(batch, f)
+						est += int(f.prefixLen) + len(f.payload)
+					}
+				} else {
+					continue
+				}
+			case item := <-s.dataCh:
+				// Drain pending priority control frames (e.g., timer-flushed MuxOpen) before MuxData.
+				for {
+					f, ok := s.popCtrl()
+					if !ok {
+						break
+					}
+					if f.ftype == frameClose {
+						closeAfter = true
+						putMuxChunk(item.first.poolBuf)
+						if item.hasSecond {
+							putMuxChunk(item.second.poolBuf)
+						}
+						break
+					}
+					batch = append(batch, f)
+					est += int(f.prefixLen) + len(f.payload)
+				}
+				if !closeAfter {
+					appendItem(item, &est)
+				}
+			case <-s.done:
+				return
+			}
+		}
+
+		if !closeAfter {
+			for est < bulkBatchBytes {
+				if f, ok := s.popCtrl(); ok {
+					if f.ftype == frameClose {
+						closeAfter = true
+						break
+					}
+					batch = append(batch, f)
+					est += int(f.prefixLen) + len(f.payload)
+					continue
+				}
+				select {
+				case item := <-s.dataCh:
+					appendItem(item, &est)
+				default:
+					goto flush
+				}
+			}
+		}
+
+	flush:
+		if !flushBatch() {
+			return
+		}
+		if closeAfter {
+			s.ctrlMu.Lock()
+			s.ctrlClosed = true
+			s.ctrlMu.Unlock()
+			_ = s.conn.SetWriteDeadline(time.Now().Add(muxGracefulCloseLimit))
+			_ = s.conn.CloseWrite()
+			return
+		}
+	}
 }
 
 func (s *muxSession) openStream(ctx context.Context, target TargetAddr) (*muxStream, error) {
-	payload, err := encodeMuxOpen(0, target)
+	targetBytes, err := target.encode()
 	if err != nil {
 		return nil, err
 	}
@@ -447,21 +696,24 @@ func (s *muxSession) openStream(ctx context.Context, target TargetAddr) (*muxStr
 		return nil, errMuxAtCapacity
 	}
 	s.nextStreamID++
-	ms := newMuxStream(s, id)
+	ms := newMuxStream(s, id, targetBytes)
 	s.streams[id] = ms
-	s.lastActive = now
+	s.touchActivity(now)
 	s.mu.Unlock()
 
-	binary.BigEndian.PutUint32(payload[:4], id)
 	if err := ctx.Err(); err != nil {
+		ms.openMu.Lock()
+		ms.pendingOpen = nil
+		ms.openFlushed.Store(true)
+		ms.openMu.Unlock()
 		s.removeStream(id)
 		return nil, err
 	}
-	if err := s.writeMuxFrame(frameMuxOpen, payload, time.Time{}); err != nil {
-		s.removeStream(id)
-		s.abort()
-		return nil, err
+	ms.openMu.Lock()
+	if !ms.openFlushed.Load() {
+		ms.openTimer = time.AfterFunc(muxOpenCoalesceDelay, ms.flushOpenOnly)
 	}
+	ms.openMu.Unlock()
 	return ms, nil
 }
 
@@ -499,16 +751,12 @@ func (s *muxSession) gracefulClose() {
 	for _, ms := range streams {
 		ms.onSessionClosed()
 	}
-	close(s.done)
-
-	s.writeMu.Lock()
-	already := s.wClosed
-	s.wClosed = true
-	if !already {
-		_ = s.conn.SetWriteDeadline(time.Now().Add(muxGracefulCloseLimit))
-		_ = s.conn.CloseWrite()
+	s.sendCtrl(muxOutFrame{ftype: frameClose})
+	select {
+	case <-s.writeDone:
+	case <-time.After(muxGracefulCloseLimit + 100*time.Millisecond):
 	}
-	s.writeMu.Unlock()
+	close(s.done)
 	_ = s.conn.Close()
 }
 
@@ -532,9 +780,9 @@ func (s *muxSession) abort() {
 	}
 	close(s.done)
 
-	s.writeMu.Lock()
-	s.wClosed = true
-	s.writeMu.Unlock()
+	s.ctrlMu.Lock()
+	s.ctrlClosed = true
+	s.ctrlMu.Unlock()
 	_ = s.conn.Close()
 }
 
@@ -551,24 +799,31 @@ func (s *muxSession) keepaliveLoop() {
 				s.mu.Unlock()
 				return
 			}
-			if !s.draining && now.Sub(s.createdAt) >= s.maxLifetime {
+			age := now.Sub(s.createdAt)
+			if !s.draining && age >= s.maxLifetime {
 				s.draining = true
 			}
 			activeStreams := len(s.streams)
-			idleExpired := activeStreams == 0 && (s.draining || now.Sub(s.lastActive) >= s.idleTimeout)
-			sendChaff := activeStreams > 0 && now.Sub(s.lastActive) >= s.keepaliveInterval
+			idleExpired := activeStreams == 0 && (s.draining || now.Sub(s.lastActivity()) >= s.idleTimeout)
+			sendChaff := activeStreams > 0 && now.Sub(s.lastActivity()) >= s.keepaliveInterval
+			doPreRotate := false
+			if activeStreams > 0 && !s.draining && !s.preRotated && s.maxLifetime >= 30*time.Second && age >= s.maxLifetime-muxPreRotateWindow {
+				s.preRotated = true
+				doPreRotate = true
+			}
 			s.mu.Unlock()
 
+			if doPreRotate && s.pool != nil {
+				s.pool.triggerBgDial()
+			}
 			if idleExpired {
 				s.gracefulClose()
 				return
 			}
 			if sendChaff {
 				var chaff [16]byte
-				if err := s.writeMuxFrame(frameChaff, chaff[:], time.Time{}); err != nil {
-					s.abort()
-					return
-				}
+				payload := make([]byte, len(chaff))
+				s.sendCtrl(muxOutFrame{ftype: frameChaff, payload: payload})
 			}
 		}
 	}
@@ -586,6 +841,7 @@ func (s *muxSession) readLoop() {
 			return
 		}
 		now := time.Now()
+		s.touchActivity(now)
 		switch ftype {
 		case frameMuxData:
 			if len(payload) < 4 || len(payload)-4 > muxMaxDataPayload {
@@ -595,20 +851,17 @@ func (s *muxSession) readLoop() {
 			id := binary.BigEndian.Uint32(payload[:4])
 			data := payload[4:]
 			s.mu.Lock()
-			s.lastActive = now
 			ms := s.streams[id]
 			maxIssued := s.nextStreamID
 			s.mu.Unlock()
 			if ms == nil {
 				if id > 0 && id < maxIssued {
-					rst := encodeMuxStreamID(id)
-					_ = s.writeMuxFrame(frameMuxReset, rst[:], time.Time{})
+					s.sendCtrlID(frameMuxReset, id)
 				}
 				continue
 			}
 			if !ms.pushData(data) {
-				rst := encodeMuxStreamID(id)
-				_ = s.writeMuxFrame(frameMuxReset, rst[:], time.Time{})
+				s.sendCtrlID(frameMuxReset, id)
 				s.removeStream(id)
 			}
 
@@ -619,7 +872,6 @@ func (s *muxSession) readLoop() {
 			}
 			id := binary.BigEndian.Uint32(payload[:4])
 			s.mu.Lock()
-			s.lastActive = now
 			ms := s.streams[id]
 			s.mu.Unlock()
 			if ms != nil && ms.onPeerFin() {
@@ -633,7 +885,6 @@ func (s *muxSession) readLoop() {
 			}
 			id := binary.BigEndian.Uint32(payload[:4])
 			s.mu.Lock()
-			s.lastActive = now
 			ms := s.streams[id]
 			s.mu.Unlock()
 			if ms != nil {
@@ -653,7 +904,6 @@ func (s *muxSession) readLoop() {
 				return
 			}
 			s.mu.Lock()
-			s.lastActive = now
 			ms := s.streams[id]
 			s.mu.Unlock()
 			if ms != nil {
@@ -672,9 +922,14 @@ type muxStream struct {
 	sess *muxSession
 	id   uint32
 
+	// Lock ordering: openMu -> mu (never acquire openMu while holding mu).
+	openFlushed atomic.Bool
+	openMu      sync.Mutex
+	pendingOpen []byte
+	openTimer   *time.Timer
+
 	mu               sync.Mutex
-	recvBuf          []byte
-	recvOff          int
+	recvChunks       []pooledChunk
 	recvCredit       int64
 	consumed         int
 	sendWindow       int64
@@ -690,15 +945,58 @@ type muxStream struct {
 	finTimer         *time.Timer
 }
 
-func newMuxStream(sess *muxSession, id uint32) *muxStream {
+func newMuxStream(sess *muxSession, id uint32, targetBytes []byte) *muxStream {
 	return &muxStream{
-		sess:       sess,
-		id:         id,
-		recvCredit: muxInitWindow,
-		sendWindow: muxInitWindow,
-		readWake:   make(chan struct{}),
-		writeWake:  make(chan struct{}),
+		sess:        sess,
+		id:          id,
+		pendingOpen: targetBytes,
+		recvCredit:  muxInitWindow,
+		sendWindow:  muxInitWindow,
+		readWake:    make(chan struct{}),
+		writeWake:   make(chan struct{}),
 	}
+}
+
+func (ms *muxStream) makeOpenFrameLocked() muxOutFrame {
+	var f muxOutFrame
+	f.ftype = frameMuxOpen
+	f.prefixLen = 4
+	binary.BigEndian.PutUint32(f.prefix[:4], ms.id)
+	f.payload = ms.pendingOpen
+	ms.pendingOpen = nil
+	if ms.openTimer != nil {
+		ms.openTimer.Stop()
+		ms.openTimer = nil
+	}
+	return f
+}
+
+func (ms *muxStream) flushOpenOnly() {
+	ms.openMu.Lock()
+	defer ms.openMu.Unlock()
+	if ms.openFlushed.Load() {
+		return
+	}
+	ms.mu.Lock()
+	skip := ms.localClosed || ms.reset || ms.sessClosed
+	ms.mu.Unlock()
+	if skip {
+		ms.pendingOpen = nil
+		ms.openTimer = nil
+		ms.openFlushed.Store(true)
+		return
+	}
+	f := ms.makeOpenFrameLocked()
+	ms.openFlushed.Store(true)
+	ms.sess.sendCtrl(f)
+}
+
+func (ms *muxStream) freeRecvChunksLocked() {
+	for i := range ms.recvChunks {
+		putMuxChunk(ms.recvChunks[i].ptr)
+		ms.recvChunks[i] = pooledChunk{}
+	}
+	ms.recvChunks = nil
 }
 
 func (ms *muxStream) wakeReadLocked() {
@@ -738,6 +1036,7 @@ func (ms *muxStream) startOrResetFinTimerLocked() {
 		}
 		ms.finTimer = nil
 		ms.peerClosed = true
+		ms.freeRecvChunksLocked()
 		ms.wakeReadLocked()
 		ms.wakeWriteLocked()
 		ms.mu.Unlock()
@@ -757,12 +1056,16 @@ func (ms *muxStream) pushData(data []byte) bool {
 	if int64(len(data)) > ms.recvCredit {
 		ms.reset = true
 		ms.peerClosed = true
+		ms.freeRecvChunksLocked()
 		ms.wakeReadLocked()
 		ms.wakeWriteLocked()
 		return false
 	}
 	ms.recvCredit -= int64(len(data))
-	ms.recvBuf = append(ms.recvBuf, data...)
+	ptr := muxChunkPool.Get().(*[]byte)
+	buf := (*ptr)[:muxMaxDataPayload]
+	n := copy(buf, data)
+	ms.recvChunks = append(ms.recvChunks, pooledChunk{ptr: ptr, data: buf[:n]})
 	if ms.finTimer != nil {
 		ms.finTimer.Reset(ms.sess.finDrain)
 	}
@@ -783,10 +1086,25 @@ func (ms *muxStream) onPeerFin() bool {
 	return remove
 }
 
+func (ms *muxStream) cancelPendingOpen() {
+	ms.openMu.Lock()
+	if !ms.openFlushed.Load() {
+		if ms.openTimer != nil {
+			ms.openTimer.Stop()
+			ms.openTimer = nil
+		}
+		ms.pendingOpen = nil
+		ms.openFlushed.Store(true)
+	}
+	ms.openMu.Unlock()
+}
+
 func (ms *muxStream) onPeerReset() {
+	ms.cancelPendingOpen()
 	ms.mu.Lock()
 	ms.reset = true
 	ms.peerClosed = true
+	ms.freeRecvChunksLocked()
 	if ms.finTimer != nil {
 		ms.finTimer.Stop()
 		ms.finTimer = nil
@@ -797,9 +1115,11 @@ func (ms *muxStream) onPeerReset() {
 }
 
 func (ms *muxStream) onSessionClosed() {
+	ms.cancelPendingOpen()
 	ms.mu.Lock()
 	ms.sessClosed = true
 	ms.peerClosed = true
+	ms.freeRecvChunksLocked()
 	if ms.finTimer != nil {
 		ms.finTimer.Stop()
 		ms.finTimer = nil
@@ -827,20 +1147,28 @@ func (ms *muxStream) Read(p []byte) (int, error) {
 			ms.mu.Unlock()
 			return 0, net.ErrClosed
 		}
-		avail := len(ms.recvBuf) - ms.recvOff
-		if avail > 0 {
-			n := copy(p, ms.recvBuf[ms.recvOff:])
-			ms.recvOff += n
-			if ms.recvOff == len(ms.recvBuf) {
-				ms.recvBuf = nil
-				ms.recvOff = 0
-			} else if ms.recvOff >= 16384 && ms.recvOff*2 >= len(ms.recvBuf) {
-				rem := copy(ms.recvBuf, ms.recvBuf[ms.recvOff:])
-				ms.recvBuf = ms.recvBuf[:rem]
-				ms.recvOff = 0
+		if len(ms.recvChunks) > 0 {
+			total := 0
+			for total < len(p) && len(ms.recvChunks) > 0 {
+				c := &ms.recvChunks[0]
+				n := copy(p[total:], c.data[c.off:])
+				total += n
+				c.off += n
+				if c.off == len(c.data) {
+					putMuxChunk(c.ptr)
+					ms.recvChunks[0] = pooledChunk{}
+					ms.recvChunks = ms.recvChunks[1:]
+				}
+			}
+			if len(ms.recvChunks) == 0 {
+				if cap(ms.recvChunks) > 64 {
+					ms.recvChunks = nil
+				} else {
+					ms.recvChunks = ms.recvChunks[:0]
+				}
 			}
 			var winInc uint32
-			ms.consumed += n
+			ms.consumed += total
 			if ms.consumed >= muxWindowUpdateStep && !ms.peerClosed && !ms.reset && !ms.localClosed && !ms.sessClosed {
 				winInc = uint32(ms.consumed)
 				ms.consumed = 0
@@ -848,12 +1176,14 @@ func (ms *muxStream) Read(p []byte) (int, error) {
 			}
 			ms.mu.Unlock()
 			if winInc > 0 {
-				upd := encodeMuxWindowUpdate(ms.id, winInc)
-				if err := ms.sess.writeMuxFrame(frameMuxWindowUpdate, upd[:], time.Time{}); err != nil {
-					ms.sess.abort()
-				}
+				var f muxOutFrame
+				f.ftype = frameMuxWindowUpdate
+				f.prefixLen = 8
+				binary.BigEndian.PutUint32(f.prefix[:4], ms.id)
+				binary.BigEndian.PutUint32(f.prefix[4:8], winInc)
+				ms.sess.sendCtrl(f)
 			}
-			return n, nil
+			return total, nil
 		}
 		if ms.reset {
 			ms.mu.Unlock()
@@ -889,6 +1219,40 @@ func (ms *muxStream) Read(p []byte) (int, error) {
 				t.Stop()
 			}
 		}
+	}
+}
+
+func (ms *muxStream) enqueueData(item muxDataItem, dl time.Time) error {
+	var t *time.Timer
+	var timerCh <-chan time.Time
+	if !dl.IsZero() {
+		d := time.Until(dl)
+		if d <= 0 {
+			putMuxChunk(item.first.poolBuf)
+			if item.hasSecond {
+				putMuxChunk(item.second.poolBuf)
+			}
+			return muxOpError("write", os.ErrDeadlineExceeded)
+		}
+		t = time.NewTimer(d)
+		timerCh = t.C
+		defer t.Stop()
+	}
+	select {
+	case ms.sess.dataCh <- item:
+		return nil
+	case <-timerCh:
+		putMuxChunk(item.first.poolBuf)
+		if item.hasSecond {
+			putMuxChunk(item.second.poolBuf)
+		}
+		return muxOpError("write", os.ErrDeadlineExceeded)
+	case <-ms.sess.done:
+		putMuxChunk(item.first.poolBuf)
+		if item.hasSecond {
+			putMuxChunk(item.second.poolBuf)
+		}
+		return net.ErrClosed
 	}
 }
 
@@ -951,31 +1315,78 @@ func (ms *muxStream) Write(p []byte) (int, error) {
 		ms.sendWindow -= int64(chunk)
 		ms.mu.Unlock()
 
-		framePayload, err := encodeMuxData(ms.id, p[offset:offset+chunk])
-		if err != nil {
-			return offset, err
-		}
-		ms.sess.mu.Lock()
-		ms.sess.lastActive = time.Now()
-		ms.sess.mu.Unlock()
+		ptr := muxChunkPool.Get().(*[]byte)
+		buf := (*ptr)[:chunk]
+		copy(buf, p[offset:offset+chunk])
+		var dataFrame muxOutFrame
+		dataFrame.ftype = frameMuxData
+		dataFrame.prefixLen = 4
+		binary.BigEndian.PutUint32(dataFrame.prefix[:4], ms.id)
+		dataFrame.payload = buf
+		dataFrame.poolBuf = ptr
 
-		if err := ms.sess.writeMuxFrame(frameMuxData, framePayload, time.Time{}); err != nil {
-			ms.sess.abort()
+		var err error
+		if !ms.openFlushed.Load() {
+			ms.openMu.Lock()
+			if !ms.openFlushed.Load() {
+				savedOpen := ms.pendingOpen
+				if ms.openTimer != nil {
+					ms.openTimer.Stop()
+					ms.openTimer = nil
+				}
+				openFrame := ms.makeOpenFrameLocked()
+				err = ms.enqueueData(muxDataItem{first: openFrame, second: dataFrame, hasSecond: true}, dl)
+				if err != nil {
+					// Restore pendingOpen and timer if first write hit deadline before enqueueing.
+					ms.mu.Lock()
+					stillAlive := !ms.localClosed && !ms.reset && !ms.sessClosed
+					ms.mu.Unlock()
+					if stillAlive && !errors.Is(err, net.ErrClosed) {
+						ms.pendingOpen = savedOpen
+						ms.openTimer = time.AfterFunc(muxOpenCoalesceDelay, ms.flushOpenOnly)
+					} else {
+						ms.openFlushed.Store(true)
+					}
+					ms.mu.Lock()
+					ms.sendWindow += int64(chunk)
+					ms.wakeWriteLocked()
+					ms.mu.Unlock()
+					ms.openMu.Unlock()
+					return offset, err
+				}
+				ms.openFlushed.Store(true)
+				ms.openMu.Unlock()
+			} else {
+				ms.openMu.Unlock()
+				err = ms.enqueueData(muxDataItem{first: dataFrame}, dl)
+			}
+		} else {
+			err = ms.enqueueData(muxDataItem{first: dataFrame}, dl)
+		}
+		if err != nil {
+			ms.mu.Lock()
+			ms.sendWindow += int64(chunk)
+			ms.wakeWriteLocked()
+			ms.mu.Unlock()
 			return offset, err
 		}
+		ms.sess.touchActivity(time.Now())
 		offset += chunk
 	}
 	return len(p), nil
 }
 
 func (ms *muxStream) CloseWrite() error {
+	ms.openMu.Lock()
 	ms.mu.Lock()
 	if ms.localClosed {
 		ms.mu.Unlock()
+		ms.openMu.Unlock()
 		return net.ErrClosed
 	}
 	if ms.localClosedWrite {
 		ms.mu.Unlock()
+		ms.openMu.Unlock()
 		return nil
 	}
 	ms.localClosedWrite = true
@@ -988,11 +1399,32 @@ func (ms *muxStream) CloseWrite() error {
 	ms.mu.Unlock()
 
 	if !skipSend {
-		fin := encodeMuxStreamID(ms.id)
-		if err := ms.sess.writeMuxFrame(frameMuxFin, fin[:], time.Time{}); err != nil {
-			ms.sess.abort()
+		var finFrame muxOutFrame
+		finFrame.ftype = frameMuxFin
+		finFrame.prefixLen = 4
+		binary.BigEndian.PutUint32(finFrame.prefix[:4], ms.id)
+		var item muxDataItem
+		if !ms.openFlushed.Load() {
+			openFrame := ms.makeOpenFrameLocked()
+			item = muxDataItem{first: openFrame, second: finFrame, hasSecond: true}
+			ms.openFlushed.Store(true)
+		} else {
+			item = muxDataItem{first: finFrame}
+		}
+		ms.openMu.Unlock()
+		if err := ms.enqueueData(item, time.Time{}); err != nil && !errors.Is(err, net.ErrClosed) {
 			return err
 		}
+	} else {
+		if !ms.openFlushed.Load() {
+			if ms.openTimer != nil {
+				ms.openTimer.Stop()
+				ms.openTimer = nil
+			}
+			ms.pendingOpen = nil
+			ms.openFlushed.Store(true)
+		}
+		ms.openMu.Unlock()
 	}
 	if remove {
 		ms.sess.removeStream(ms.id)
@@ -1001,29 +1433,46 @@ func (ms *muxStream) CloseWrite() error {
 }
 
 func (ms *muxStream) Close() error {
+	ms.openMu.Lock()
 	ms.mu.Lock()
 	if ms.localClosed {
 		ms.mu.Unlock()
+		ms.openMu.Unlock()
 		return nil
 	}
 	alreadySentFin := ms.localClosedWrite
 	ms.localClosed = true
 	ms.localClosedWrite = true
-	ms.recvBuf = nil
-	ms.recvOff = 0
+	ms.freeRecvChunksLocked()
 	if ms.finTimer != nil {
 		ms.finTimer.Stop()
 		ms.finTimer = nil
 	}
-	skipSend := alreadySentFin || ms.reset || ms.sessClosed
+	neverOpened := !ms.openFlushed.Load()
+	if neverOpened {
+		if ms.openTimer != nil {
+			ms.openTimer.Stop()
+			ms.openTimer = nil
+		}
+		ms.pendingOpen = nil
+		ms.openFlushed.Store(true)
+	}
+	skipSend := neverOpened || alreadySentFin || ms.reset || ms.sessClosed
 	ms.wakeReadLocked()
 	ms.wakeWriteLocked()
 	ms.mu.Unlock()
+	ms.openMu.Unlock()
 
 	if !skipSend {
-		fin := encodeMuxStreamID(ms.id)
-		if err := ms.sess.writeMuxFrame(frameMuxFin, fin[:], time.Time{}); err != nil {
-			ms.sess.abort()
+		var finFrame muxOutFrame
+		finFrame.ftype = frameMuxFin
+		finFrame.prefixLen = 4
+		binary.BigEndian.PutUint32(finFrame.prefix[:4], ms.id)
+		select {
+		case ms.sess.dataCh <- muxDataItem{first: finFrame}:
+		default:
+			// Never block Close() or reorder MuxFin ahead of queued MuxData.
+			ms.sess.sendCtrlID(frameMuxReset, ms.id)
 		}
 	}
 	ms.sess.removeStream(ms.id)
