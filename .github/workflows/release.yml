@@ -15,6 +15,7 @@ permissions:
   contents: write
 
 env:
+  COPYFILE_DISABLE: "1"
   GOTOOLCHAIN: auto
   MIHOMO_COMMIT: d3dadabf36a8bc9b957f3b023e2b41d47cc17cd0
   SINGBOX_COMMIT: 744473e946427f6558e5c8a8422d51bc171f06a8
