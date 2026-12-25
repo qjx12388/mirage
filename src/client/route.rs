@@ -1,11 +1,14 @@
 use std::net::Ipv4Addr;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::process::Command;
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 use tracing::warn;
 use tracing::info;
 
-use crate::{MirageError, Result};
+use crate::Result;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use crate::MirageError;
 
 /// RAII route manager. Installs `<server_ip>/32 -> orig_gw` BEFORE adding
 /// split-default routes (`0.0.0.0/1` and `128.0.0.0/1`) via the TUN interface.

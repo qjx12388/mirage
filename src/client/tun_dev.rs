@@ -2,11 +2,14 @@ use std::sync::Arc;
 
 #[cfg(target_os = "linux")]
 use tracing::warn;
-use tun_rs::{AsyncDevice, DeviceBuilder};
+use tun_rs::AsyncDevice;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+use tun_rs::DeviceBuilder;
 
 use crate::Result;
 use crate::config::TunConfig;
 
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub fn create_tun_device(cfg: &TunConfig) -> Result<(Arc<AsyncDevice>, String, bool)> {
     let build = |offload: bool| {
         let mut builder = DeviceBuilder::new()
@@ -42,4 +45,11 @@ pub fn create_tun_device(cfg: &TunConfig) -> Result<(Arc<AsyncDevice>, String, b
 
     let actual_name = dev.name()?;
     Ok((Arc::new(dev), actual_name, offload_active))
+}
+
+#[cfg(any(target_os = "ios", target_os = "android"))]
+pub fn create_tun_device(_cfg: &TunConfig) -> Result<(Arc<AsyncDevice>, String, bool)> {
+    Err(crate::MirageError::Tun(
+        "direct TUN device creation is unsupported on iOS/Android; pass TUN fd via platform VPN API or use libmirage FFI".into(),
+    ))
 }
