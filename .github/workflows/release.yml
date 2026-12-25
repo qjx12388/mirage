@@ -435,7 +435,7 @@ jobs:
               cd /tmp/xray
               CGO_ENABLED=0 GOOS="$OS" GOARCH="$ARCH" go build \
                 -trimpath \
-                -ldflags="-s -w -buildid=" \
+                -ldflags="-s -w -buildid= -checklinkname=0" \
                 -o "$REPO/staging/${PKG}/${BIN}" ./main
             )
             if [[ "$OS" == "darwin" ]]; then
