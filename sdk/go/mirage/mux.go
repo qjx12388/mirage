@@ -561,6 +561,7 @@ func (s *muxSession) writeLoop() {
 	}()
 
 	batch := make([]muxOutFrame, 0, 16)
+	est := 0
 	appendItem := func(item muxDataItem, est *int) {
 		batch = append(batch, item.first)
 		*est += int(item.first.prefixLen) + len(item.first.payload)
@@ -586,9 +587,29 @@ func (s *muxSession) writeLoop() {
 		return true
 	}
 
+	drainCtrlBefore := func(item muxDataItem) bool {
+		for {
+			f, ok := s.popCtrl()
+			if !ok {
+				break
+			}
+			if f.ftype == frameClose {
+				putMuxChunk(item.first.poolBuf)
+				if item.hasSecond {
+					putMuxChunk(item.second.poolBuf)
+				}
+				return true
+			}
+			batch = append(batch, f)
+			est += int(f.prefixLen) + len(f.payload)
+		}
+		appendItem(item, &est)
+		return false
+	}
+
 	for {
 		batch = batch[:0]
-		est := 0
+		est = 0
 		closeAfter := false
 
 		// Priority: control queue first, then data channel.
@@ -614,25 +635,7 @@ func (s *muxSession) writeLoop() {
 				}
 			case item := <-s.dataCh:
 				// Drain pending priority control frames (e.g., timer-flushed MuxOpen) before MuxData.
-				for {
-					f, ok := s.popCtrl()
-					if !ok {
-						break
-					}
-					if f.ftype == frameClose {
-						closeAfter = true
-						putMuxChunk(item.first.poolBuf)
-						if item.hasSecond {
-							putMuxChunk(item.second.poolBuf)
-						}
-						break
-					}
-					batch = append(batch, f)
-					est += int(f.prefixLen) + len(f.payload)
-				}
-				if !closeAfter {
-					appendItem(item, &est)
-				}
+				closeAfter = drainCtrlBefore(item)
 			case <-s.done:
 				return
 			}
@@ -651,7 +654,10 @@ func (s *muxSession) writeLoop() {
 				}
 				select {
 				case item := <-s.dataCh:
-					appendItem(item, &est)
+					closeAfter = drainCtrlBefore(item)
+					if closeAfter {
+						goto flush
+					}
 				default:
 					goto flush
 				}
@@ -987,8 +993,9 @@ func (ms *muxStream) flushOpenOnly() {
 		return
 	}
 	f := ms.makeOpenFrameLocked()
-	ms.openFlushed.Store(true)
+	// Enqueue MuxOpen before publishing openFlushed so concurrent Write/CloseWrite never overtakes it.
 	ms.sess.sendCtrl(f)
+	ms.openFlushed.Store(true)
 }
 
 func (ms *muxStream) freeRecvChunksLocked() {

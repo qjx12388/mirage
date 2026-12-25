@@ -1356,7 +1356,6 @@ impl MuxStreamInner {
             .lock()
             .expect("pending_open poisoned")
             .take();
-        self.open_flushed.store(true, Ordering::Release);
         if !skip
             && let Some(p) = payload
         {
@@ -1369,6 +1368,8 @@ impl MuxStreamInner {
                 }
             }
         }
+        // Publish open_flushed only after MuxOpen is enqueued so concurrent write_all cannot overtake it.
+        self.open_flushed.store(true, Ordering::Release);
     }
 }
 
