@@ -1562,7 +1562,7 @@ func TestRustInteropMuxPoolShaping(t *testing.T) {
 func TestMuxOpenCoalescingAndServerSpeaksFirst(t *testing.T) {
 	psk := newTestPSK()
 	srv := newMockMirageServer(psk)
-	var firstWriteLen atomic.Int64
+	var spyPtr atomic.Pointer[writeSpyConn]
 	var openSeen atomic.Int32
 	srv.onMuxStream = func(id uint32, target TargetAddr, send func(byte, []byte) error, recvCh <-chan muxSrvEvt) {
 		openSeen.Add(1)
@@ -1573,7 +1573,7 @@ func TestMuxOpenCoalescingAndServerSpeaksFirst(t *testing.T) {
 			_ = send(frameMuxData, p)
 			fin := encodeMuxStreamID(id)
 			_ = send(frameMuxFin, fin[:])
-		case "coalesce.example":
+		case "coalesce.example", "warm.example":
 			for evt := range recvCh {
 				if evt.ftype == frameMuxData {
 					p, _ := encodeMuxData(id, evt.payload)
@@ -1599,7 +1599,9 @@ func TestMuxOpenCoalescingAndServerSpeaksFirst(t *testing.T) {
 			if err != nil {
 				return nil, err
 			}
-			return &writeSpyConn{Conn: raw, firstDataWriteLen: &firstWriteLen}, nil
+			spy := &writeSpyConn{Conn: raw}
+			spyPtr.Store(spy)
+			return spy, nil
 		},
 	})
 	if err != nil {
@@ -1607,23 +1609,41 @@ func TestMuxOpenCoalescingAndServerSpeaksFirst(t *testing.T) {
 	}
 	defer client.Close()
 
-	// 1. Client-speaks-first: MuxOpen + first MuxData coalesce into 1 underlying Write.
+	// Warm past fast-profile early flight (EarlyFramesMax = 4) where frames are intentionally flushed individually.
+	for i := 0; i < 2; i++ {
+		w, err := client.DialTCP(context.Background(), "warm.example:443")
+		if err != nil {
+			t.Fatalf("warm DialTCP: %v", err)
+		}
+		if _, err := w.Write([]byte("w")); err != nil {
+			t.Fatalf("warm Write: %v", err)
+		}
+		_ = w.CloseWrite()
+		if _, err := io.ReadAll(w); err != nil {
+			t.Fatalf("warm ReadAll: %v", err)
+		}
+	}
+	spy := spyPtr.Load()
+	spy.reset()
+
+	// 1. Client-speaks-first (bulk mode): MuxOpen + first MuxData coalesce into 1 underlying Write.
 	s1, err := client.DialTCP(context.Background(), "coalesce.example:443")
 	if err != nil {
 		t.Fatalf("s1 DialTCP: %v", err)
 	}
-	msg := []byte("hello-coalesced-open-and-data")
+	msg := bytes.Repeat([]byte("c"), 256)
 	if _, err := s1.Write(msg); err != nil {
 		t.Fatalf("s1 Write: %v", err)
 	}
-	_ = s1.CloseWrite()
-	got, err := io.ReadAll(s1)
-	if err != nil || !bytes.Equal(got, msg) {
-		t.Fatalf("s1 echo mismatch: got=%q err=%v", got, err)
+	got := make([]byte, len(msg))
+	if _, err := io.ReadFull(s1, got); err != nil || !bytes.Equal(got, msg) {
+		t.Fatalf("s1 echo mismatch: len=%d err=%v", len(got), err)
 	}
-	// Coalesced MuxOpen (22 B payload) + MuxData (33 B payload) + 2*37 B ModeNone framing > 100 B in a single Write.
-	if n := firstWriteLen.Load(); n < 100 {
-		t.Fatalf("expected coalesced MuxOpen+MuxData in single Write (>=100B), got %dB", n)
+	_ = s1.CloseWrite()
+	_, _ = io.ReadAll(s1)
+	// Single MuxOpen maxes out at 77 B in fast bulk mode; coalesced MuxOpen + 256 B MuxData >= 358 B.
+	if n := spy.firstWriteLen(); n < 350 {
+		t.Fatalf("expected coalesced MuxOpen+MuxData in single Write (>=350B), got %dB", n)
 	}
 
 	// 2. Server-speaks-first: MuxOpen flushes via ~2 ms timer without client Write.
@@ -1652,17 +1672,29 @@ func TestMuxOpenCoalescingAndServerSpeaksFirst(t *testing.T) {
 
 type writeSpyConn struct {
 	net.Conn
-	mu                sync.Mutex
-	writes            int
-	firstDataWriteLen *atomic.Int64
+	mu       sync.Mutex
+	recorded bool
+	firstLen int
+}
+
+func (w *writeSpyConn) reset() {
+	w.mu.Lock()
+	w.recorded = false
+	w.firstLen = 0
+	w.mu.Unlock()
+}
+
+func (w *writeSpyConn) firstWriteLen() int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.firstLen
 }
 
 func (w *writeSpyConn) Write(p []byte) (int, error) {
 	w.mu.Lock()
-	w.writes++
-	// Skip the initial ClientInit handshake write (#1).
-	if w.writes == 2 {
-		w.firstDataWriteLen.Store(int64(len(p)))
+	if !w.recorded {
+		w.recorded = true
+		w.firstLen = len(p)
 	}
 	w.mu.Unlock()
 	return w.Conn.Write(p)
