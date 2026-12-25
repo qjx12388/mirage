@@ -13,14 +13,14 @@ use crate::protocol::{
     FrameType, MUX_MAX_STREAMS_PER_CONN, MirageReader, MirageWriter, MuxRegistry, MuxStream,
     ParsedClientInit, PrefixedReader, TargetAddr, build_server_init, decode_mux_data,
     decode_mux_open, decode_mux_stream_id, decode_mux_window_update, encode_mux_stream_id,
-    pump_mux_stream,
+    pump_mux_stream, recycle_mux_chunk,
 };
-use crate::server::tcp::resolve_and_check_targets;
+use crate::server::tcp::{connect_happy_eyeballs, resolve_and_check_targets};
 use crate::{MirageError, Result};
 
 const MUX_DATA_QUEUE_CAPACITY: usize = 256;
 const MUX_BATCH_BYTES: usize = 64 * 1024;
-const MUX_SERVER_IDLE_MIN_SECS: u64 = 180;
+const MUX_SERVER_IDLE_MIN_SECS: u64 = 240;
 
 pub async fn handle_mux(
     mut stream: TcpStream,
@@ -110,7 +110,13 @@ pub async fn handle_mux(
                     }
                 }
             }
-            if m_writer.write_frames_batched(&batch).await.is_err() {
+            let write_res = m_writer.write_frames_batched(&batch).await;
+            for (ft, payload) in batch.drain(..) {
+                if ft == FrameType::MuxData {
+                    recycle_mux_chunk(payload);
+                }
+            }
+            if write_res.is_err() {
                 break;
             }
             writer_reg.touch_wire_tx();
@@ -170,20 +176,15 @@ pub async fn handle_mux(
                                     return;
                                 }
                             };
-                            let upstream = match tokio::time::timeout(
+                            let upstream = match connect_happy_eyeballs(
+                                &target_addrs,
                                 Duration::from_secs(10),
-                                TcpStream::connect(target_addrs.as_slice()),
                             )
                             .await
                             {
-                                Ok(Ok(s)) => s,
-                                Ok(Err(e)) => {
+                                Ok(s) => s,
+                                Err(e) => {
                                     debug!("mux stream {stream_id} connect failed: {e}");
-                                    reg_clone.reset_and_remove(stream_id);
-                                    return;
-                                }
-                                Err(_) => {
-                                    debug!("mux stream {stream_id} connect timed out");
                                     reg_clone.reset_and_remove(stream_id);
                                     return;
                                 }

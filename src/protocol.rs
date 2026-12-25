@@ -1,8 +1,9 @@
 use std::collections::{HashMap, VecDeque};
 use std::net::{Ipv4Addr, Ipv6Addr};
+use std::ops::{Deref, DerefMut};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -20,8 +21,8 @@ use crate::crypto::{
     select_server_cipher, seq_to_nonce, x25519_dh, x25519_keypair, xaead_decrypt, xaead_encrypt,
 };
 use crate::obfs::{
-    SessionMorphProfile, prepare_client_camouflage_aad, read_server_init_tls,
-    read_tls_app_record_into, wrap_client_init, wrap_server_init_tls,
+    SessionMorphProfile, SessionRng, TLS_RECORD_HEADER_LEN, prepare_client_camouflage_aad,
+    read_server_init_tls, wrap_client_init, wrap_server_init_tls,
 };
 use crate::replay::{ReplayCache, salt16_to_token, unix_now, verify_timestamp};
 use crate::{MirageError, Result};
@@ -58,6 +59,91 @@ pub const MAX_TLS_FRAME_WIRE: usize =
     FRAME_LEN_PT_LEN + MAX_FRAME_PAYLOAD + MAX_FRAME_PAD + AEAD_TAG_LEN;
 pub const MAX_FRAME_WIRE: usize = FRAME_LEN_CT_LEN + MAX_FRAME_PAYLOAD + MAX_FRAME_PAD + AEAD_TAG_LEN;
 const BULK_BATCH_BYTES: usize = 64 * 1024;
+const READ_BUF_BYTES: usize = 64 * 1024;
+const MUX_OPEN_COALESCE_DELAY: Duration = Duration::from_millis(2);
+
+struct VecPool {
+    bufs: StdMutex<Vec<Vec<u8>>>,
+    max_idle: usize,
+    init_cap: usize,
+}
+
+impl VecPool {
+    const fn new(max_idle: usize, init_cap: usize) -> Self {
+        Self {
+            bufs: StdMutex::new(Vec::new()),
+            max_idle,
+            init_cap,
+        }
+    }
+
+    fn get(&self) -> Vec<u8> {
+        self.bufs
+            .lock()
+            .expect("vec pool poisoned")
+            .pop()
+            .unwrap_or_else(|| Vec::with_capacity(self.init_cap))
+    }
+
+    fn put(&self, mut v: Vec<u8>) {
+        if v.capacity() < self.init_cap / 2 || v.capacity() > self.init_cap * 2 {
+            return;
+        }
+        v.clear();
+        let mut g = self.bufs.lock().expect("vec pool poisoned");
+        if g.len() < self.max_idle {
+            g.push(v);
+        }
+    }
+}
+
+fn mux_chunk_pool() -> &'static VecPool {
+    static POOL: OnceLock<VecPool> = OnceLock::new();
+    POOL.get_or_init(|| VecPool::new(64, MAX_FRAME_PAYLOAD))
+}
+
+fn pump_buf_pool() -> &'static VecPool {
+    static POOL: OnceLock<VecPool> = OnceLock::new();
+    POOL.get_or_init(|| VecPool::new(32, BULK_BATCH_BYTES))
+}
+
+pub(crate) fn recycle_mux_chunk(buf: Vec<u8>) {
+    mux_chunk_pool().put(buf);
+}
+
+struct PooledBuf {
+    buf: Vec<u8>,
+    pool: &'static VecPool,
+}
+
+impl PooledBuf {
+    fn pump() -> Self {
+        let pool = pump_buf_pool();
+        let mut buf = pool.get();
+        buf.resize(BULK_BATCH_BYTES, 0u8);
+        Self { buf, pool }
+    }
+}
+
+impl Deref for PooledBuf {
+    type Target = [u8];
+
+    fn deref(&self) -> &Self::Target {
+        &self.buf
+    }
+}
+
+impl DerefMut for PooledBuf {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.buf
+    }
+}
+
+impl Drop for PooledBuf {
+    fn drop(&mut self) {
+        self.pool.put(std::mem::take(&mut self.buf));
+    }
+}
 
 pub const REKEY_INTERVAL: u64 = 1 << 20;
 pub const UDP_EPOCH_SECS: u64 = 3600;
@@ -790,6 +876,10 @@ pub struct MirageReader<R> {
     len_key: SecretKey,
     data_cipher: DataCipher,
     len_cipher: Option<DataCipher>,
+    /// Lazily allocated 64 KiB read-ahead buffer so idle pooled sockets hold zero scratch RAM.
+    rbuf: Vec<u8>,
+    rpos: usize,
+    rlen: usize,
     /// Lazily allocated reusable wire buffer so idle pooled sockets hold zero scratch RAM.
     scratch: Vec<u8>,
     seq: u64,
@@ -819,11 +909,84 @@ impl<R: AsyncRead + Unpin> MirageReader<R> {
             len_key,
             data_cipher,
             len_cipher,
+            rbuf: Vec::new(),
+            rpos: 0,
+            rlen: 0,
             scratch: Vec::new(),
             seq: 0,
             rekey_interval: REKEY_INTERVAL,
             camouflage,
         }
+    }
+
+    async fn read_first_byte(&mut self) -> Result<Option<u8>> {
+        if self.rpos < self.rlen {
+            let b = self.rbuf[self.rpos];
+            self.rpos += 1;
+            return Ok(Some(b));
+        }
+        if self.rbuf.is_empty() {
+            self.rbuf.resize(READ_BUF_BYTES, 0u8);
+        }
+        let n = self.inner.read(&mut self.rbuf).await?;
+        if n == 0 {
+            return Ok(None);
+        }
+        self.rpos = 1;
+        self.rlen = n;
+        Ok(Some(self.rbuf[0]))
+    }
+
+    async fn read_exact_buf_parts(
+        inner: &mut R,
+        rbuf: &mut Vec<u8>,
+        rpos: &mut usize,
+        rlen: &mut usize,
+        mut dst: &mut [u8],
+    ) -> Result<()> {
+        while !dst.is_empty() {
+            if *rpos < *rlen {
+                let avail = *rlen - *rpos;
+                let take = dst.len().min(avail);
+                dst[..take].copy_from_slice(&rbuf[*rpos..*rpos + take]);
+                *rpos += take;
+                dst = &mut dst[take..];
+                continue;
+            }
+            if dst.len() >= READ_BUF_BYTES {
+                inner.read_exact(dst).await?;
+                return Ok(());
+            }
+            if rbuf.is_empty() {
+                rbuf.resize(READ_BUF_BYTES, 0u8);
+            }
+            let n = inner.read(rbuf).await?;
+            if n == 0 {
+                return Err(MirageError::Io(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "unexpected EOF reading Mirage frame",
+                )));
+            }
+            *rpos = 0;
+            *rlen = n;
+        }
+        Ok(())
+    }
+
+    async fn read_exact_buf(&mut self, dst: &mut [u8]) -> Result<()> {
+        Self::read_exact_buf_parts(&mut self.inner, &mut self.rbuf, &mut self.rpos, &mut self.rlen, dst).await
+    }
+
+    async fn read_exact_into_scratch(&mut self, len: usize) -> Result<()> {
+        self.scratch.resize(len, 0u8);
+        Self::read_exact_buf_parts(
+            &mut self.inner,
+            &mut self.rbuf,
+            &mut self.rpos,
+            &mut self.rlen,
+            &mut self.scratch,
+        )
+        .await
     }
 
     pub fn cipher(&self) -> CipherSuite {
@@ -862,30 +1025,47 @@ impl<R: AsyncRead + Unpin> MirageReader<R> {
             let nonce = seq_to_nonce(self.seq);
             let frame_type = match self.camouflage {
                 CamouflageMode::Tls => {
-                    let Some(tls_hdr) = read_tls_app_record_into(
-                        &mut self.inner,
-                        MAX_TLS_FRAME_WIRE,
-                        &mut self.scratch,
-                    )
-                    .await?
-                    else {
+                    let Some(b0) = self.read_first_byte().await? else {
                         return Ok(None);
                     };
-                    if self.scratch.len() < FRAME_LEN_PT_LEN + AEAD_TAG_LEN {
+                    let mut tls_hdr = [0u8; TLS_RECORD_HEADER_LEN];
+                    tls_hdr[0] = b0;
+                    self.read_exact_buf(&mut tls_hdr[1..]).await?;
+                    if tls_hdr[0] != 0x17 || tls_hdr[1] != 0x03 || tls_hdr[2] != 0x03 {
+                        return Err(MirageError::Protocol(
+                            "expected TLS ApplicationData record".into(),
+                        ));
+                    }
+                    let len = u16::from_be_bytes([tls_hdr[3], tls_hdr[4]]) as usize;
+                    if len > MAX_TLS_FRAME_WIRE {
+                        return Err(MirageError::Protocol(
+                            "TLS ApplicationData exceeds max".into(),
+                        ));
+                    }
+                    if len < FRAME_LEN_PT_LEN + AEAD_TAG_LEN {
                         return Err(MirageError::Protocol("TLS Mirage frame too short".into()));
                     }
-                    let pt_len = self.scratch.len() - AEAD_TAG_LEN;
+                    let pt_len = len - AEAD_TAG_LEN;
+                    let frame_buf = if self.rlen - self.rpos >= len {
+                        // Fast path: decrypt contiguous frame directly inside rbuf without copying to scratch.
+                        let start = self.rpos;
+                        self.rpos += len;
+                        &mut self.rbuf[start..start + len]
+                    } else {
+                        self.read_exact_into_scratch(len).await?;
+                        &mut self.scratch[..len]
+                    };
                     let body_tag: [u8; AEAD_TAG_LEN] =
-                        self.scratch[pt_len..].try_into().expect("16 bytes");
+                        frame_buf[pt_len..].try_into().expect("16 bytes");
                     self.data_cipher.decrypt_in_place_detached(
                         &nonce,
                         &tls_hdr,
-                        &mut self.scratch[..pt_len],
+                        &mut frame_buf[..pt_len],
                         &body_tag,
                     )?;
-                    let frame_type = FrameType::from_u8(self.scratch[0])?;
-                    let payload_len = u16::from_be_bytes([self.scratch[1], self.scratch[2]]) as usize;
-                    let pad_len = u16::from_be_bytes([self.scratch[3], self.scratch[4]]) as usize;
+                    let frame_type = FrameType::from_u8(frame_buf[0])?;
+                    let payload_len = u16::from_be_bytes([frame_buf[1], frame_buf[2]]) as usize;
+                    let pad_len = u16::from_be_bytes([frame_buf[3], frame_buf[4]]) as usize;
                     if payload_len > MAX_FRAME_PAYLOAD
                         || pad_len > MAX_FRAME_PAD
                         || FRAME_LEN_PT_LEN + payload_len + pad_len != pt_len
@@ -895,17 +1075,18 @@ impl<R: AsyncRead + Unpin> MirageReader<R> {
                     if !matches!(frame_type, FrameType::Chaff | FrameType::Close) {
                         out.clear();
                         out.extend_from_slice(
-                            &self.scratch[FRAME_LEN_PT_LEN..FRAME_LEN_PT_LEN + payload_len],
+                            &frame_buf[FRAME_LEN_PT_LEN..FRAME_LEN_PT_LEN + payload_len],
                         );
                     }
                     frame_type
                 }
                 CamouflageMode::None | CamouflageMode::Printable => {
-                    let mut enc_len_aad = [0u8; FRAME_LEN_CT_LEN];
-                    if self.inner.read(&mut enc_len_aad[..1]).await? == 0 {
+                    let Some(b0) = self.read_first_byte().await? else {
                         return Ok(None);
-                    }
-                    self.inner.read_exact(&mut enc_len_aad[1..]).await?;
+                    };
+                    let mut enc_len_aad = [0u8; FRAME_LEN_CT_LEN];
+                    enc_len_aad[0] = b0;
+                    self.read_exact_buf(&mut enc_len_aad[1..]).await?;
                     let mut len_pt = [0u8; FRAME_LEN_PT_LEN];
                     len_pt.copy_from_slice(&enc_len_aad[..FRAME_LEN_PT_LEN]);
                     let len_tag: [u8; AEAD_TAG_LEN] = enc_len_aad
@@ -924,21 +1105,27 @@ impl<R: AsyncRead + Unpin> MirageReader<R> {
                         return Err(MirageError::Protocol("frame length out of bounds".into()));
                     }
                     let body_len = payload_len + pad_len;
-                    self.scratch.resize(body_len + AEAD_TAG_LEN, 0u8);
-                    self.inner.read_exact(&mut self.scratch).await?;
-                    let body_tag: [u8; AEAD_TAG_LEN] = self.scratch
-                        [body_len..body_len + AEAD_TAG_LEN]
-                        .try_into()
-                        .expect("16 bytes");
+                    let total = body_len + AEAD_TAG_LEN;
+                    let frame_buf = if self.rlen - self.rpos >= total {
+                        // Fast path: decrypt contiguous frame directly inside rbuf without copying to scratch.
+                        let start = self.rpos;
+                        self.rpos += total;
+                        &mut self.rbuf[start..start + total]
+                    } else {
+                        self.read_exact_into_scratch(total).await?;
+                        &mut self.scratch[..total]
+                    };
+                    let body_tag: [u8; AEAD_TAG_LEN] =
+                        frame_buf[body_len..total].try_into().expect("16 bytes");
                     self.data_cipher.decrypt_in_place_detached(
                         &nonce,
                         &enc_len_aad,
-                        &mut self.scratch[..body_len],
+                        &mut frame_buf[..body_len],
                         &body_tag,
                     )?;
                     if !matches!(frame_type, FrameType::Chaff | FrameType::Close) {
                         out.clear();
-                        out.extend_from_slice(&self.scratch[..payload_len]);
+                        out.extend_from_slice(&frame_buf[..payload_len]);
                     }
                     frame_type
                 }
@@ -1065,6 +1252,19 @@ pub fn encode_mux_data(stream_id: u32, data: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+fn encode_mux_data_pooled(stream_id: u32, data: &[u8]) -> Result<Vec<u8>> {
+    if stream_id == 0 {
+        return Err(MirageError::Protocol("mux stream_id must be >= 1".into()));
+    }
+    if data.len() > MUX_MAX_DATA_PAYLOAD {
+        return Err(MirageError::Protocol("MuxData payload exceeds max".into()));
+    }
+    let mut out = mux_chunk_pool().get();
+    out.extend_from_slice(&stream_id.to_be_bytes());
+    out.extend_from_slice(data);
+    Ok(out)
+}
+
 pub fn decode_mux_data(payload: &[u8]) -> Result<(u32, &[u8])> {
     if payload.len() < 4 || payload.len() > MAX_FRAME_PAYLOAD {
         return Err(MirageError::Protocol("MuxData payload out of bounds".into()));
@@ -1129,10 +1329,47 @@ struct MuxStreamState {
 pub(crate) struct MuxStreamInner {
     id: u32,
     state: StdMutex<MuxStreamState>,
+    open_flushed: AtomicBool,
+    pending_open: StdMutex<Option<Vec<u8>>>,
+    open_lock: tokio::sync::Mutex<()>,
     read_notify: Notify,
     write_notify: Notify,
     cancel: CancellationToken,
     registry: Arc<MuxRegistry>,
+}
+
+impl MuxStreamInner {
+    pub(crate) async fn flush_pending_open(&self) {
+        if self.open_flushed.load(Ordering::Acquire) {
+            return;
+        }
+        let _guard = self.open_lock.lock().await;
+        if self.open_flushed.load(Ordering::Acquire) {
+            return;
+        }
+        let skip = {
+            let st = self.state.lock().expect("mux stream poisoned");
+            st.removed || st.reset || st.conn_closed
+        };
+        let payload = self
+            .pending_open
+            .lock()
+            .expect("pending_open poisoned")
+            .take();
+        self.open_flushed.store(true, Ordering::Release);
+        if !skip
+            && let Some(p) = payload
+        {
+            tokio::select! {
+                _ = self.cancel.cancelled() => {}
+                res = self.registry.data_tx.send((FrameType::MuxOpen, p)) => {
+                    if res.is_ok() {
+                        self.registry.touch_stream_activity();
+                    }
+                }
+            }
+        }
+    }
 }
 
 pub(crate) struct MuxRegistry {
@@ -1230,6 +1467,34 @@ impl MuxRegistry {
         id: u32,
         max_streams: usize,
     ) -> Option<Arc<MuxStreamInner>> {
+        self.try_insert_stream_inner(id, max_streams, None)
+    }
+
+    pub(crate) fn try_insert_client_stream(
+        self: &Arc<Self>,
+        id: u32,
+        max_streams: usize,
+        open_payload: Vec<u8>,
+    ) -> Option<Arc<MuxStreamInner>> {
+        let inner = self.try_insert_stream_inner(id, max_streams, Some(open_payload))?;
+        let timer_inner = Arc::clone(&inner);
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = timer_inner.cancel.cancelled() => {}
+                _ = tokio::time::sleep(MUX_OPEN_COALESCE_DELAY) => {
+                    timer_inner.flush_pending_open().await;
+                }
+            }
+        });
+        Some(inner)
+    }
+
+    fn try_insert_stream_inner(
+        self: &Arc<Self>,
+        id: u32,
+        max_streams: usize,
+        pending_open: Option<Vec<u8>>,
+    ) -> Option<Arc<MuxStreamInner>> {
         if self.is_closed() || id == 0 {
             return None;
         }
@@ -1238,6 +1503,7 @@ impl MuxRegistry {
         if map.len() >= cap || map.contains_key(&id) {
             return None;
         }
+        let already_flushed = pending_open.is_none();
         let inner = Arc::new(MuxStreamInner {
             id,
             state: StdMutex::new(MuxStreamState {
@@ -1251,6 +1517,9 @@ impl MuxRegistry {
                 conn_closed: false,
                 removed: false,
             }),
+            open_flushed: AtomicBool::new(already_flushed),
+            pending_open: StdMutex::new(pending_open),
+            open_lock: tokio::sync::Mutex::new(()),
             read_notify: Notify::new(),
             write_notify: Notify::new(),
             cancel: self.stop.child_token(),
@@ -1531,6 +1800,12 @@ impl MuxStream {
     pub async fn write_all(&self, data: &[u8]) -> Result<()> {
         let mut offset = 0usize;
         while offset < data.len() {
+            // Keep open_lock across flush_pending_open + first MuxData send so writer_task batches both.
+            let open_guard = if !self.inner.open_flushed.load(Ordering::Acquire) {
+                Some(self.inner.open_lock.lock().await)
+            } else {
+                None
+            };
             let notified = self.inner.write_notify.notified();
             tokio::pin!(notified);
             let chunk_opt = {
@@ -1546,7 +1821,7 @@ impl MuxStream {
                         .min(MUX_MAX_DATA_PAYLOAD)
                         .min(st.send_window as usize);
                     st.send_window -= n as u32;
-                    let payload = encode_mux_data(self.inner.id, &data[offset..offset + n])?;
+                    let payload = encode_mux_data_pooled(self.inner.id, &data[offset..offset + n])?;
                     offset += n;
                     Some(payload)
                 } else {
@@ -1557,18 +1832,55 @@ impl MuxStream {
             };
 
             if let Some(payload) = chunk_opt {
-                tokio::select! {
+                if open_guard.is_some() && !self.inner.open_flushed.load(Ordering::Acquire) {
+                    let skip = {
+                        let st = self.inner.state.lock().expect("mux stream poisoned");
+                        st.removed || st.reset || st.conn_closed
+                    };
+                    let open_payload = self
+                        .inner
+                        .pending_open
+                        .lock()
+                        .expect("pending_open poisoned")
+                        .take();
+                    self.inner.open_flushed.store(true, Ordering::Release);
+                    if !skip
+                        && let Some(op) = open_payload
+                    {
+                        let open_permit = tokio::select! {
+                            _ = self.inner.cancel.cancelled() => {
+                                recycle_mux_chunk(payload);
+                                return Err(MirageError::Protocol("mux stream reset".into()));
+                            }
+                            res = self.inner.registry.data_tx.reserve() => match res {
+                                Ok(p) => p,
+                                Err(_) => {
+                                    recycle_mux_chunk(payload);
+                                    return Err(MirageError::Protocol("mux connection closed".into()));
+                                }
+                            }
+                        };
+                        open_permit.send((FrameType::MuxOpen, op));
+                    }
+                }
+                let permit = tokio::select! {
                     _ = self.inner.cancel.cancelled() => {
+                        recycle_mux_chunk(payload);
                         return Err(MirageError::Protocol("mux stream reset".into()));
                     }
-                    res = self.inner.registry.data_tx.send((FrameType::MuxData, payload)) => {
-                        if res.is_err() {
+                    res = self.inner.registry.data_tx.reserve() => match res {
+                        Ok(permit) => permit,
+                        Err(_) => {
+                            recycle_mux_chunk(payload);
                             return Err(MirageError::Protocol("mux connection closed".into()));
                         }
                     }
-                }
+                };
+                permit.send((FrameType::MuxData, payload));
+                drop(open_guard);
                 self.inner.registry.touch_stream_activity();
             } else {
+                drop(open_guard);
                 tokio::select! {
                     _ = self.inner.cancel.cancelled() => {
                         return Err(MirageError::Protocol("mux stream reset".into()));
@@ -1581,6 +1893,9 @@ impl MuxStream {
     }
 
     pub async fn close_write(&self) {
+        if !self.inner.open_flushed.load(Ordering::Acquire) {
+            self.inner.flush_pending_open().await;
+        }
         let (send_fin, both_done) = {
             let mut st = self.inner.state.lock().expect("mux stream poisoned");
             if st.reset || st.conn_closed || st.local_fin {
@@ -1620,7 +1935,18 @@ impl Drop for MuxStream {
             !st.removed && !st.reset && !st.conn_closed && !(st.local_fin && st.remote_fin)
         };
         if need_reset {
-            self.inner.registry.reset_and_remove(self.inner.id);
+            if !self.inner.open_flushed.load(Ordering::Acquire) {
+                self.inner.open_flushed.store(true, Ordering::Release);
+                self.inner
+                    .pending_open
+                    .lock()
+                    .expect("pending_open poisoned")
+                    .take();
+                self.inner.cancel.cancel();
+                self.inner.registry.remove_stream(self.inner.id);
+            } else {
+                self.inner.registry.reset_and_remove(self.inner.id);
+            }
         }
     }
 }
@@ -1665,7 +1991,7 @@ where
     let r2l_seen_notify = Arc::clone(&notify_r2l_done);
     let stream_ref = &stream;
     let l2r = async move {
-        let mut buf = vec![0u8; BULK_BATCH_BYTES];
+        let mut buf = PooledBuf::pump();
         let mut half_closed_deadline: Option<Pin<Box<tokio::time::Sleep>>> = None;
         loop {
             if half_closed_deadline.is_none() && r2l_seen_flag.load(Ordering::Acquire) {
@@ -1724,7 +2050,7 @@ where
     let r2l_done_flag = Arc::clone(&peer_r2l_done);
     let r2l_done_notify = Arc::clone(&notify_r2l_done);
     let r2l = async move {
-        let mut buf = vec![0u8; BULK_BATCH_BYTES];
+        let mut buf = PooledBuf::pump();
         let mut half_closed_deadline: Option<Pin<Box<tokio::time::Sleep>>> = None;
         loop {
             if half_closed_deadline.is_none() && l2r_seen_flag.load(Ordering::Acquire) {
@@ -1832,7 +2158,7 @@ where
     let r2l_seen_flag = Arc::clone(&peer_r2l_done);
     let r2l_seen_notify = Arc::clone(&notify_r2l_done);
     let l2r = async move {
-        let mut buf = vec![0u8; BULK_BATCH_BYTES];
+        let mut buf = PooledBuf::pump();
         let mut half_closed_deadline: Option<Pin<Box<tokio::time::Sleep>>> = None;
         loop {
             if half_closed_deadline.is_none() && r2l_seen_flag.load(Ordering::Acquire) {
@@ -1991,33 +2317,43 @@ pub struct UdpPacket {
     pub payload: Vec<u8>,
 }
 
-pub fn encode_udp_datagram_cached(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_udp_datagram_into(
     cache: &UdpEpochCipherCache,
-    pkt: &UdpPacket,
+    rng: &mut SessionRng,
+    direction: u8,
+    session_id: u64,
+    seq: u64,
+    timestamp: u64,
+    addr: &TargetAddr,
+    payload: &[u8],
     now: u64,
     max_wire_size: usize,
     max_pad: usize,
-) -> Result<Vec<u8>> {
+    out_wire: &mut Vec<u8>,
+) -> Result<()> {
     let epoch = now / UDP_EPOCH_SECS;
-    let rnd: [u8; NONCE24_LEN + 2] = random_bytes()?;
+    let mut rnd = [0u8; NONCE24_LEN + 2];
+    rng.fill_bytes(&mut rnd);
     let mut nonce = [0u8; NONCE24_LEN];
     nonce.copy_from_slice(&rnd[..NONCE24_LEN]);
     let pad_seed = u16::from_le_bytes([rnd[NONCE24_LEN], rnd[NONCE24_LEN + 1]]);
-    let mut wire = Vec::with_capacity(NONCE24_LEN + 64 + pkt.payload.len() + max_pad + AEAD_TAG_LEN);
-    wire.extend_from_slice(&nonce);
-    wire.push(pkt.direction);
-    wire.extend_from_slice(&pkt.session_id.to_be_bytes());
-    wire.extend_from_slice(&pkt.seq.to_be_bytes());
-    wire.extend_from_slice(&pkt.timestamp.to_be_bytes());
-    pkt.addr.encode(&mut wire)?;
-    if pkt.payload.len() > u16::MAX as usize {
+    out_wire.clear();
+    out_wire.reserve(NONCE24_LEN + 64 + payload.len() + max_pad + AEAD_TAG_LEN);
+    out_wire.extend_from_slice(&nonce);
+    out_wire.push(direction);
+    out_wire.extend_from_slice(&session_id.to_be_bytes());
+    out_wire.extend_from_slice(&seq.to_be_bytes());
+    out_wire.extend_from_slice(&timestamp.to_be_bytes());
+    addr.encode(out_wire)?;
+    if payload.len() > u16::MAX as usize {
         return Err(MirageError::Protocol("UDP payload too large".into()));
     }
-    wire.extend_from_slice(&(pkt.payload.len() as u16).to_be_bytes());
-    wire.extend_from_slice(&pkt.payload);
+    out_wire.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    out_wire.extend_from_slice(payload);
 
     let overhead = NONCE24_LEN + AEAD_TAG_LEN;
-    let pt_len = wire.len() - NONCE24_LEN;
+    let pt_len = out_wire.len() - NONCE24_LEN;
     let available = max_wire_size.saturating_sub(overhead + pt_len);
     let pad_cap = available.min(max_pad);
     let pad_len = if pad_cap > 0 {
@@ -2026,25 +2362,61 @@ pub fn encode_udp_datagram_cached(
         0
     };
     if pad_len > 0 {
-        wire.resize(wire.len() + pad_len, 0u8);
+        out_wire.resize(out_wire.len() + pad_len, 0u8);
     }
 
-    let full_pt_len = wire.len() - NONCE24_LEN;
+    let full_pt_len = out_wire.len() - NONCE24_LEN;
     let tag = cache.encrypt_detached(
         epoch,
         &nonce,
         b"",
-        &mut wire[NONCE24_LEN..NONCE24_LEN + full_pt_len],
+        &mut out_wire[NONCE24_LEN..NONCE24_LEN + full_pt_len],
     )?;
-    wire.extend_from_slice(&tag);
+    out_wire.extend_from_slice(&tag);
+    Ok(())
+}
+
+pub fn encode_udp_datagram_cached(
+    cache: &UdpEpochCipherCache,
+    pkt: &UdpPacket,
+    now: u64,
+    max_wire_size: usize,
+    max_pad: usize,
+) -> Result<Vec<u8>> {
+    thread_local! {
+        static UDP_RNG: std::cell::RefCell<Option<SessionRng>> = const { std::cell::RefCell::new(None) };
+    }
+    let mut wire = Vec::new();
+    UDP_RNG.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(SessionRng::from_os()?);
+        }
+        let rng = slot.as_mut().expect("rng initialized");
+        encode_udp_datagram_into(
+            cache,
+            rng,
+            pkt.direction,
+            pkt.session_id,
+            pkt.seq,
+            pkt.timestamp,
+            &pkt.addr,
+            &pkt.payload,
+            now,
+            max_wire_size,
+            max_pad,
+            &mut wire,
+        )
+    })?;
     Ok(wire)
 }
 
-pub fn decode_udp_datagram_cached(
+pub(crate) fn decode_udp_datagram_into(
     cache: &UdpEpochCipherCache,
     wire: &[u8],
     now: u64,
     max_skew: u64,
+    scratch: &mut Vec<u8>,
 ) -> Result<([u8; NONCE24_LEN], UdpPacket)> {
     // Minimum: 24 nonce + (1+8+8+8+1+2 = 28) pt + 16 tag = 68 bytes.
     if wire.len() < NONCE24_LEN + 28 + AEAD_TAG_LEN {
@@ -2069,13 +2441,11 @@ pub fn decode_udp_datagram_cached(
         n_epochs = 2;
     }
 
-    let mut pt = ct_body.to_vec();
     let mut ok = false;
-    for (idx, &ep) in candidate_epochs[..n_epochs].iter().enumerate() {
-        if idx > 0 {
-            pt.copy_from_slice(ct_body);
-        }
-        if cache.decrypt_detached(ep, &nonce, b"", &mut pt, &tag).is_ok() {
+    for &ep in &candidate_epochs[..n_epochs] {
+        scratch.clear();
+        scratch.extend_from_slice(ct_body);
+        if cache.decrypt_detached(ep, &nonce, b"", scratch, &tag).is_ok() {
             ok = true;
             break;
         }
@@ -2083,7 +2453,17 @@ pub fn decode_udp_datagram_cached(
     if !ok {
         return Err(MirageError::AuthFailed);
     }
-    parse_udp_plaintext(nonce, &pt, now, max_skew)
+    parse_udp_plaintext(nonce, scratch, now, max_skew)
+}
+
+pub fn decode_udp_datagram_cached(
+    cache: &UdpEpochCipherCache,
+    wire: &[u8],
+    now: u64,
+    max_skew: u64,
+) -> Result<([u8; NONCE24_LEN], UdpPacket)> {
+    let mut scratch = Vec::new();
+    decode_udp_datagram_into(cache, wire, now, max_skew, &mut scratch)
 }
 
 fn parse_udp_plaintext(
@@ -2797,5 +3177,174 @@ mod tests {
         reg.on_mux_fin(3);
         let (c_ft, _) = ctrl_rx.try_recv().expect("expected graceful outer Close");
         assert_eq!(c_ft, FrameType::Close);
+    }
+
+    #[tokio::test]
+    async fn reader_buffers_multiple_frames_and_catches_truncation() {
+        let psk = SecretKey::from_bytes(random_bytes().unwrap());
+        let cache = UdpEpochCipherCache::new(psk);
+        let mut rng = SessionRng::from_os().unwrap();
+        let mut wire = Vec::new();
+        let mut scratch = Vec::new();
+        let now = unix_now();
+        let addr = TargetAddr::V4(Ipv4Addr::new(1, 1, 1, 1), 53);
+        for i in 0..32u64 {
+            encode_udp_datagram_into(
+                &cache,
+                &mut rng,
+                UDP_DIR_C2S,
+                7,
+                i + 1,
+                now,
+                &addr,
+                b"burst-udp",
+                now,
+                1280,
+                32,
+                &mut wire,
+            )
+            .unwrap();
+            let (_, dec) = decode_udp_datagram_into(&cache, &wire, now, 60, &mut scratch).unwrap();
+            assert_eq!(dec.seq, i + 1);
+            assert_eq!(dec.payload, b"burst-udp");
+        }
+
+        let dk = SecretKey::from_bytes(random_bytes().unwrap());
+        let lk = SecretKey::from_bytes(random_bytes().unwrap());
+        let shaping = ShapingConfig {
+            jitter_max_ms: 0,
+            chaff_prob: 0.0,
+            early_frames_min: 0,
+            early_frames_max: 0,
+            ..Default::default()
+        };
+        for mode in [CamouflageMode::Tls, CamouflageMode::None] {
+            let mut buf = Vec::new();
+            let mut writer = MirageWriter::new(
+                &mut buf,
+                CipherSuite::Aes256Gcm,
+                dk.clone(),
+                lk.clone(),
+                mode,
+                &shaping,
+            )
+            .unwrap();
+            for i in 0..10u8 {
+                writer.write_frame(FrameType::Data, &[i; 1024]).await.unwrap();
+            }
+            // Write > 128 KiB across multiple frames to exercise both contiguous rbuf decrypt and 64 KiB boundary straddles.
+            for i in 0..12u8 {
+                writer
+                    .write_frame(FrameType::Data, &[i.wrapping_add(17); 12_000])
+                    .await
+                    .unwrap();
+            }
+            writer.write_close().await.unwrap();
+            drop(writer);
+            let truncated = buf[..buf.len() - 5].to_vec();
+
+            let mut reader = MirageReader::new(
+                std::io::Cursor::new(buf),
+                CipherSuite::Aes256Gcm,
+                dk.clone(),
+                lk.clone(),
+                mode,
+            );
+            for i in 0..10u8 {
+                let (ft, data) = reader.read_frame().await.unwrap().unwrap();
+                assert_eq!(ft, FrameType::Data);
+                assert_eq!(data, vec![i; 1024]);
+            }
+            for i in 0..12u8 {
+                let (ft, data) = reader.read_frame().await.unwrap().unwrap();
+                assert_eq!(ft, FrameType::Data);
+                assert_eq!(data, vec![i.wrapping_add(17); 12_000]);
+            }
+            assert!(reader.read_frame().await.unwrap().is_none());
+
+            let mut bad_reader = MirageReader::new(
+                std::io::Cursor::new(truncated),
+                CipherSuite::Aes256Gcm,
+                dk.clone(),
+                lk.clone(),
+                mode,
+            );
+            let mut saw_err = false;
+            loop {
+                match bad_reader.read_frame().await {
+                    Ok(Some(_)) => continue,
+                    Ok(None) => break,
+                    Err(_) => {
+                        saw_err = true;
+                        break;
+                    }
+                }
+            }
+            assert!(saw_err, "truncated frame in {mode:?} must error");
+        }
+    }
+
+    #[tokio::test]
+    async fn client_mux_open_coalesces_timer_flushes_and_drop_suppresses() {
+        let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel();
+        let (data_tx, mut data_rx) = mpsc::channel(32);
+        let stop = CancellationToken::new();
+        let reg = MuxRegistry::new(ctrl_tx, data_tx, stop);
+
+        // 1. Client write flushes MuxOpen immediately before first MuxData on data_tx.
+        let open1 = encode_mux_open(1, &TargetAddr::Domain("c.example".into(), 443)).unwrap();
+        let s1 = MuxStream::new(
+            reg.try_insert_client_stream(1, MUX_MAX_STREAMS_PER_CONN, open1)
+                .unwrap(),
+        );
+        s1.write_all(b"GET / HTTP/1.1\r\n").await.unwrap();
+        let (ft1, p1) = data_rx.try_recv().expect("MuxOpen expected first");
+        let (ft2, p2) = data_rx.try_recv().expect("MuxData expected second");
+        assert_eq!(ft1, FrameType::MuxOpen);
+        assert_eq!(decode_mux_open(&p1).unwrap().0, 1);
+        assert_eq!(ft2, FrameType::MuxData);
+        assert_eq!(decode_mux_data(&p2).unwrap(), (1, b"GET / HTTP/1.1\r\n".as_slice()));
+        s1.close_write().await;
+        reg.on_mux_fin(1);
+        let (ft3, _) = data_rx.try_recv().expect("MuxFin expected");
+        assert_eq!(ft3, FrameType::MuxFin);
+
+        // 2. Server-speaks-first: no write -> timer flushes MuxOpen within ~2 ms.
+        let open2 = encode_mux_open(2, &TargetAddr::Domain("ssh.example".into(), 22)).unwrap();
+        let s2 = MuxStream::new(
+            reg.try_insert_client_stream(2, MUX_MAX_STREAMS_PER_CONN, open2)
+                .unwrap(),
+        );
+        let (ft_t, p_t) = tokio::time::timeout(Duration::from_millis(200), data_rx.recv())
+            .await
+            .expect("MuxOpen timer did not flush")
+            .unwrap();
+        assert_eq!(ft_t, FrameType::MuxOpen);
+        assert_eq!(decode_mux_open(&p_t).unwrap().0, 2);
+        drop(s2);
+        let (ft_r, _) = ctrl_rx.try_recv().expect("drop after flush must emit MuxReset");
+        assert_eq!(ft_r, FrameType::MuxReset);
+
+        // 3. Immediate drop before 2 ms sends neither MuxOpen nor MuxReset.
+        let open3 = encode_mux_open(3, &TargetAddr::Domain("drop.example".into(), 443)).unwrap();
+        let s3 = MuxStream::new(
+            reg.try_insert_client_stream(3, MUX_MAX_STREAMS_PER_CONN, open3)
+                .unwrap(),
+        );
+        drop(s3);
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert!(data_rx.try_recv().is_err(), "dropped stream must not flush MuxOpen");
+        assert!(ctrl_rx.try_recv().is_err(), "dropped unopened stream must not send MuxReset");
+
+        // 4. Writing to a reset unopened stream must fail without emitting MuxOpen.
+        let open4 = encode_mux_open(4, &TargetAddr::Domain("rst.example".into(), 443)).unwrap();
+        let s4 = MuxStream::new(
+            reg.try_insert_client_stream(4, MUX_MAX_STREAMS_PER_CONN, open4)
+                .unwrap(),
+        );
+        reg.on_mux_reset(4);
+        assert!(s4.write_all(b"after-reset").await.is_err());
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert!(data_rx.try_recv().is_err(), "reset unopened stream must not flush MuxOpen");
     }
 }

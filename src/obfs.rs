@@ -503,14 +503,14 @@ pub async fn read_tls_app_record<R: AsyncRead + Unpin>(
 
 /// Fast per-session CSPRNG backed by a buffered BLAKE3-XOF stream seeded once
 /// from OS randomness so framing never triggers per-frame `getrandom` syscalls.
-struct SessionRng {
+pub(crate) struct SessionRng {
     xof: blake3::OutputReader,
     buf: [u8; 512],
     pos: usize,
 }
 
 impl SessionRng {
-    fn from_os() -> Result<Self> {
+    pub(crate) fn from_os() -> Result<Self> {
         let seed = zeroize::Zeroizing::new(random_bytes::<32>()?);
         let xof = blake3::Hasher::new_keyed(&seed).finalize_xof();
         Ok(Self {
@@ -518,6 +518,20 @@ impl SessionRng {
             buf: [0u8; 512],
             pos: 512,
         })
+    }
+
+    pub(crate) fn fill_bytes(&mut self, mut dst: &mut [u8]) {
+        while !dst.is_empty() {
+            if self.pos >= self.buf.len() {
+                self.xof.fill(&mut self.buf);
+                self.pos = 0;
+            }
+            let avail = self.buf.len() - self.pos;
+            let take = dst.len().min(avail);
+            dst[..take].copy_from_slice(&self.buf[self.pos..self.pos + take]);
+            self.pos += take;
+            dst = &mut dst[take..];
+        }
     }
 
     fn next_u64(&mut self) -> u64 {

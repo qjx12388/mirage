@@ -11,7 +11,7 @@ use crate::config::MuxConfig;
 use crate::protocol::{
     FLAG_MUX, FrameType, MUX_MAX_STREAMS_PER_CONN, MirageReader, MirageWriter, MuxRegistry,
     MuxStream, TargetAddr, decode_mux_data, decode_mux_stream_id, decode_mux_window_update,
-    encode_mux_open,
+    encode_mux_open, recycle_mux_chunk,
 };
 use crate::{MirageError, Result};
 
@@ -103,7 +103,13 @@ impl MuxConn {
                         }
                     }
                 }
-                if m_writer.write_frames_batched(&batch).await.is_err() {
+                let write_res = m_writer.write_frames_batched(&batch).await;
+                for (ft, payload) in batch.drain(..) {
+                    if ft == FrameType::MuxData {
+                        recycle_mux_chunk(payload);
+                    }
+                }
+                if write_res.is_err() {
                     break;
                 }
                 writer_reg.touch_wire_tx();
@@ -195,15 +201,12 @@ impl MuxConn {
             self.registry.mark_retiring();
             return None;
         }
-        let inner = self.registry.try_insert_stream(id, self.max_streams)?;
         let Ok(payload) = encode_mux_open(id, target) else {
-            self.registry.remove_stream(id);
             return None;
         };
-        if !self.registry.send_ctrl(FrameType::MuxOpen, payload) {
-            self.registry.remove_stream(id);
-            return None;
-        }
+        let inner = self
+            .registry
+            .try_insert_client_stream(id, self.max_streams, payload)?;
         Some(MuxStream::new(inner))
     }
 
