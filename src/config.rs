@@ -384,8 +384,8 @@ impl Default for MuxConfig {
         Self {
             max_conns: 0,
             max_streams: 32,
-            max_lifetime_secs: 240,
-            idle_timeout_secs: 90,
+            max_lifetime_secs: 600,
+            idle_timeout_secs: 180,
         }
     }
 }
@@ -949,8 +949,8 @@ mod tests {
         assert_eq!(parsed_legacy.effective_shaping().jitter_max_ms, 3);
         assert_eq!(parsed_legacy.mux.max_conns, 0);
         assert_eq!(parsed_legacy.mux.max_streams, 32);
-        assert_eq!(parsed_legacy.mux.max_lifetime_secs, 240);
-        assert_eq!(parsed_legacy.mux.idle_timeout_secs, 90);
+        assert_eq!(parsed_legacy.mux.max_lifetime_secs, 600);
+        assert_eq!(parsed_legacy.mux.idle_timeout_secs, 180);
         parsed_legacy.validate().unwrap();
 
         let modern_toml = format!(

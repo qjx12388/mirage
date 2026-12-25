@@ -44,8 +44,8 @@ The pure-Go client SDK (`go 1.24`, zero core dependencies in [sdk/go/go.mod](../
 | Pool idle TTL (s) | `[pool] idle_ttl_secs` | `pool-idle-ttl` | `pool_idle_ttl` | `poolIdleTtl` (`14`) | `5..=300` (default `35`) |
 | Mux connections | `[mux] max_conns` | `mux-conns` | `mux_conns` | `muxConns` (`15`) | `0..=8` (`0` = off) |
 | Mux max streams/conn | `[mux] max_streams` | `mux-max-streams` | `mux_max_streams` | `muxMaxStreams` (`16`) | `1..=128` (default `32`) |
-| Mux max lifetime (s) | `[mux] max_lifetime_secs` | `mux-max-lifetime` | `mux_max_lifetime` | `muxMaxLifetime` (`17`) | `30..=3600` (default `240`) |
-| Mux idle timeout (s) | `[mux] idle_timeout_secs` | *(SDK default)* | *(SDK default)* | *(SDK default)* | `15..=600` (default `90`) |
+| Mux max lifetime (s) | `[mux] max_lifetime_secs` | `mux-max-lifetime` | `mux_max_lifetime` | `muxMaxLifetime` (`17`) | `30..=3600` (default `600`) |
+| Mux idle timeout (s) | `[mux] idle_timeout_secs` | *(SDK default)* | *(SDK default)* | *(SDK default)* | `15..=600` (default `180`) |
 
   On the Rust server TOML, `shaping_profile` configures server-side shaping and `max_mux_sessions` (default `64`) bounds concurrent inbound mux sessions.
 - **Lifecycle cleanup:** `mirage.Client.Close()` and `Close() error` on all three adapters stop background pool refills and close idle pooled/muxed sessions.

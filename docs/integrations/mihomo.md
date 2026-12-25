@@ -95,7 +95,7 @@ proxies:
     # Optional Mirage v2.1 rotating multi-stream mux (FLAG_MUX = 0x04; leave mihomo smux off)
     # mux-conns: 4         # 0..=8 (0 = off)
     # mux-max-streams: 32  # 1..=128 (default 32)
-    # mux-max-lifetime: 240 # 30..=3600 s (default 240)
+    # mux-max-lifetime: 600 # 30..=3600 s (default 600)
     # Optional standard mihomo BasicOption fields (all supported):
     # interface-name: en0
     # routing-mark: 0

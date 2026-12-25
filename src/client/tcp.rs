@@ -279,6 +279,16 @@ impl MirageTcpClient {
         }
     }
 
+    /// Asynchronously pre-warms 1 mux session and/or triggers pooled TCP refill.
+    pub fn warmup(&self) {
+        if self.mux.is_some() {
+            self.spawn_mux_bg_dial();
+        }
+        if self.pool.is_some() {
+            self.schedule_refill();
+        }
+    }
+
     fn spawn_mux_bg_dial(&self) {
         let Some(mux) = &self.mux else { return };
         let mux = Arc::clone(mux);

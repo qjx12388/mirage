@@ -77,6 +77,7 @@ pub async fn run_client(mut cfg: ClientConfig, force_auto_route: bool) -> Result
         cfg.mux.clone(),
         shutdown.clone(),
     );
+    tcp_client.warmup();
     let udp_client = MirageUdpClient::with_port_rotation(
         server_udp,
         port_ranges,
