@@ -14,14 +14,16 @@ use crate::client::protect::bind_protected_udp;
 use crate::client::tcp::MirageTcpClient;
 use crate::config::{PortRange, ShapingConfig, UdpMode, pick_port};
 use crate::crypto::{SecretKey, UdpEpochCipherCache, random_bytes, random_range_u64};
+use crate::obfs::SessionRng;
 use crate::protocol::{
     FLAG_UDP_OVER_TCP, FrameType, MirageWriter, TargetAddr, UDP_DIR_C2S, UDP_DIR_S2C,
-    UdpOverTcpPacket, UdpPacket, decode_udp_datagram_cached, encode_udp_datagram_cached,
+    UdpOverTcpPacket, decode_udp_datagram_into, encode_udp_datagram_into,
 };
 use crate::replay::{SlidingWindow, unix_now};
 
 const MAX_CLIENT_UDP_SESSIONS: usize = 4096;
 const CLIENT_SESSION_IDLE: Duration = Duration::from_secs(60);
+const UDP_BURST_DRAIN_LIMIT: usize = 31;
 
 #[derive(Debug, Clone)]
 pub struct UdpReply {
@@ -80,6 +82,7 @@ pub struct MirageUdpClient {
     native_recovery_interval: Duration,
     tables: Arc<Mutex<NatTables>>,
     failover: Arc<Mutex<FailoverState>>,
+    tx_state: std::sync::Mutex<(SessionRng, Option<Vec<u8>>)>,
     uot_tx: mpsc::Sender<Vec<u8>>,
     next_scope_id: AtomicU64,
 }
@@ -180,6 +183,7 @@ impl MirageUdpClient {
             UdpMode::Native | UdpMode::Auto => ActiveUdpTransport::Native,
         };
         let (uot_tx, uot_rx) = mpsc::channel::<Vec<u8>>(512);
+        let send_rng = SessionRng::from_os()?;
         let now = Instant::now();
 
         let client = Arc::new(Self {
@@ -211,6 +215,7 @@ impl MirageUdpClient {
                 next_native_probe: now + native_recovery_interval,
                 next_hop: now + jittered_hop(hop_interval),
             })),
+            tx_state: std::sync::Mutex::new((send_rng, Some(Vec::with_capacity(1536)))),
             uot_tx,
             next_scope_id: AtomicU64::new(1), // 0 is reserved for TUN
         });
@@ -413,12 +418,13 @@ impl MirageUdpClient {
                     tokio::spawn(async move {
                         let _ = tokio::time::timeout(Duration::from_secs(3), async {
                             let mut buf = vec![0u8; 65535];
+                            let mut decode_scratch = Vec::new();
                             loop {
                                 tokio::select! {
                                     _ = shutdown.cancelled() => break,
                                     res = old_sock.recv(&mut buf) => {
                                         let Ok(n) = res else { break };
-                                        client.handle_native_datagram(&buf[..n]).await;
+                                        client.handle_native_datagram(&buf[..n], &mut decode_scratch).await;
                                     }
                                 }
                             }
@@ -433,11 +439,15 @@ impl MirageUdpClient {
         }
     }
 
-    async fn handle_native_datagram(&self, raw: &[u8]) {
+    async fn handle_native_datagram(&self, raw: &[u8], decode_scratch: &mut Vec<u8>) {
         let now = unix_now();
-        let Ok((_nonce, pkt)) =
-            decode_udp_datagram_cached(&self.udp_cache, raw, now, self.max_clock_skew_secs)
-        else {
+        let Ok((_nonce, pkt)) = decode_udp_datagram_into(
+            &self.udp_cache,
+            raw,
+            now,
+            self.max_clock_skew_secs,
+            decode_scratch,
+        ) else {
             return;
         };
         if pkt.direction != UDP_DIR_S2C {
@@ -477,23 +487,33 @@ impl MirageUdpClient {
         payload: &[u8],
     ) -> Result<()> {
         let now = unix_now();
-        let pkt = UdpPacket {
-            direction: UDP_DIR_C2S,
-            session_id,
-            seq,
-            timestamp: now,
-            addr: dst,
-            payload: payload.to_vec(),
+        let wire = {
+            let mut st = self.tx_state.lock().expect("udp tx_state poisoned");
+            let (rng, buf_opt) = &mut *st;
+            let mut wire = buf_opt.take().unwrap_or_default();
+            if let Err(e) = encode_udp_datagram_into(
+                &self.udp_cache,
+                rng,
+                UDP_DIR_C2S,
+                session_id,
+                seq,
+                now,
+                &dst,
+                payload,
+                now,
+                self.shaping.udp_max_wire_size,
+                self.shaping.udp_pad_max,
+                &mut wire,
+            ) {
+                if st.1.is_none() {
+                    st.1 = Some(wire);
+                }
+                return Err(e);
+            }
+            wire
         };
-        let wire = encode_udp_datagram_cached(
-            &self.udp_cache,
-            &pkt,
-            now,
-            self.shaping.udp_max_wire_size,
-            self.shaping.udp_pad_max,
-        )?;
         let sock = Arc::clone(&*self.native_socket.read().await);
-        match sock.send(&wire).await {
+        let res = match sock.send(&wire).await {
             Ok(_) => Ok(()),
             // Retry once to clear a queued ICMP Port Unreachable error; treat repeated ECONNREFUSED as silent drop.
             Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
@@ -504,7 +524,12 @@ impl MirageUdpClient {
                 }
             }
             Err(e) => Err(e.into()),
+        };
+        let mut st = self.tx_state.lock().expect("udp tx_state poisoned");
+        if st.1.is_none() {
+            st.1 = Some(wire);
         }
+        res
     }
 
     async fn send_over_tcp(&self, session_id: u64, dst: TargetAddr, payload: &[u8]) -> Result<()> {
@@ -561,6 +586,7 @@ impl MirageUdpClient {
 
     async fn native_recv_loop(&self, shutdown: CancellationToken) {
         let mut buf = vec![0u8; 65535];
+        let mut decode_scratch = Vec::new();
         let mut sock = Arc::clone(&*self.native_socket.read().await);
         loop {
             tokio::select! {
@@ -570,7 +596,7 @@ impl MirageUdpClient {
                     continue;
                 }
                 res = sock.recv(&mut buf) => {
-                    let n = match res {
+                    let first_n = match res {
                         Ok(n) => n,
                         // Treat ICMP Port Unreachable as silent drop so spoofed ICMP cannot trigger TCP downgrade.
                         Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
@@ -582,7 +608,14 @@ impl MirageUdpClient {
                             continue;
                         }
                     };
-                    self.handle_native_datagram(&buf[..n]).await;
+                    let mut cur = Some(first_n);
+                    for burst in 0..=UDP_BURST_DRAIN_LIMIT {
+                        let Some(n) = cur.take() else { break };
+                        self.handle_native_datagram(&buf[..n], &mut decode_scratch).await;
+                        if burst < UDP_BURST_DRAIN_LIMIT {
+                            cur = sock.try_recv(&mut buf).ok();
+                        }
+                    }
                 }
             }
         }

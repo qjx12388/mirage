@@ -7,13 +7,14 @@ use std::time::Duration;
 use tokio::net::UdpSocket;
 use tokio::sync::{Mutex, RwLock, Semaphore};
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, trace, warn};
+use tracing::{debug, warn};
 
 use crate::config::ServerConfig;
 use crate::crypto::{SecretKey, UdpEpochCipherCache};
+use crate::obfs::SessionRng;
 use crate::protocol::{
-    TargetAddr, UDP_DIR_C2S, UDP_DIR_CHAFF, UDP_DIR_S2C, UdpPacket, decode_udp_datagram_cached,
-    encode_udp_datagram_cached,
+    TargetAddr, UDP_DIR_C2S, UDP_DIR_CHAFF, UDP_DIR_S2C, UdpPacket, decode_udp_datagram_into,
+    encode_udp_datagram_into,
 };
 use crate::replay::{ReplayCache, SlidingWindow, unix_now};
 use crate::server::tcp::resolve_and_check_target;
@@ -21,6 +22,7 @@ use crate::server::tcp::resolve_and_check_target;
 const MAX_UDP_SESSIONS: usize = 4096;
 const UDP_SESSION_IDLE_SECS: u64 = 60;
 const MAX_UDP_DNS_TASKS: usize = 64;
+const UDP_BURST_DRAIN_LIMIT: usize = 31;
 
 struct ServerUdpSession {
     client_addr: Arc<RwLock<SocketAddr>>,
@@ -55,22 +57,41 @@ fn spawn_udp_reply_task(
     sid: u64,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
+        let Ok(mut rng) = SessionRng::from_os() else {
+            return;
+        };
         let mut rbuf = vec![0u8; 4096];
-        while let Ok((rn, src)) = recv_out.recv_from(&mut rbuf).await {
-            let rnow = unix_now();
-            active_ref.store(rnow, Ordering::Relaxed);
-            let seq = seq_ref.fetch_add(1, Ordering::Relaxed);
-            let reply = UdpPacket {
-                direction: UDP_DIR_S2C,
-                session_id: sid,
-                seq,
-                timestamp: rnow,
-                addr: TargetAddr::from_socket_addr(src),
-                payload: rbuf[..rn].to_vec(),
-            };
-            if let Ok(wire) = encode_udp_datagram_cached(&udp_cache, &reply, rnow, max_wire, max_pad) {
-                let dest = *c_addr_ref.read().await;
-                let _ = srv_sock.send_to(&wire, dest).await;
+        let mut wire_buf = Vec::with_capacity(max_wire);
+        while let Ok((first_n, first_src)) = recv_out.recv_from(&mut rbuf).await {
+            let mut cur = Some((first_n, first_src));
+            for burst in 0..=UDP_BURST_DRAIN_LIMIT {
+                let Some((rn, src)) = cur.take() else { break };
+                let rnow = unix_now();
+                active_ref.store(rnow, Ordering::Relaxed);
+                let seq = seq_ref.fetch_add(1, Ordering::Relaxed);
+                let addr = TargetAddr::from_socket_addr(src);
+                if encode_udp_datagram_into(
+                    &udp_cache,
+                    &mut rng,
+                    UDP_DIR_S2C,
+                    sid,
+                    seq,
+                    rnow,
+                    &addr,
+                    &rbuf[..rn],
+                    rnow,
+                    max_wire,
+                    max_pad,
+                    &mut wire_buf,
+                )
+                .is_ok()
+                {
+                    let dest = *c_addr_ref.read().await;
+                    let _ = srv_sock.send_to(&wire_buf, dest).await;
+                }
+                if burst < UDP_BURST_DRAIN_LIMIT {
+                    cur = recv_out.try_recv_from(&mut rbuf).ok();
+                }
             }
         }
     })
@@ -190,6 +211,7 @@ pub async fn run_udp_server(
     let udp_cache = Arc::new(UdpEpochCipherCache::new((*psk).clone()));
     let dns_sem = Arc::new(Semaphore::new(MAX_UDP_DNS_TASKS));
     let mut buf = vec![0u8; 65535];
+    let mut decode_scratch = Vec::new();
     let mut evict_tick = tokio::time::interval(Duration::from_secs(15));
 
     loop {
@@ -207,52 +229,57 @@ pub async fn run_udp_server(
                 });
             }
             res = socket.recv_from(&mut buf) => {
-                let (n, peer) = match res {
+                let (first_n, first_peer) = match res {
                     Ok(v) => v,
                     Err(e) => {
                         warn!("UDP recv_from error: {e}");
                         continue;
                     }
                 };
-                let now = unix_now();
-                let Ok((nonce, pkt)) = decode_udp_datagram_cached(&udp_cache, &buf[..n], now, cfg.max_clock_skew_secs) else {
-                    // Silent drop on any auth or format error.
-                    continue;
-                };
-                if pkt.direction != UDP_DIR_C2S && pkt.direction != UDP_DIR_CHAFF {
-                    continue;
-                }
-                if !replay_cache.check_and_insert(nonce) {
-                    trace!("UDP replay dropped from {peer}");
-                    continue;
-                }
-                if pkt.direction == UDP_DIR_CHAFF {
-                    continue;
-                }
-                if matches!(pkt.addr, TargetAddr::Domain(_, _)) {
-                    let Ok(permit) = Arc::clone(&dns_sem).try_acquire_owned() else {
-                        debug!("UDP DNS semaphore saturated; dropping datagram");
-                        continue;
-                    };
-                    let socket = Arc::clone(&socket);
-                    let sessions = Arc::clone(&sessions);
-                    let cfg = Arc::clone(&cfg);
-                    let cache = Arc::clone(&udp_cache);
-                    tokio::spawn(async move {
-                        let _permit = permit;
-                        forward_udp_packet(pkt, peer, now, socket, sessions, cfg, cache).await;
-                    });
-                } else {
-                    forward_udp_packet(
-                        pkt,
-                        peer,
+                let mut cur = Some((first_n, first_peer));
+                for burst in 0..=UDP_BURST_DRAIN_LIMIT {
+                    let Some((n, peer)) = cur.take() else { break };
+                    let now = unix_now();
+                    if let Ok((nonce, pkt)) = decode_udp_datagram_into(
+                        &udp_cache,
+                        &buf[..n],
                         now,
-                        Arc::clone(&socket),
-                        Arc::clone(&sessions),
-                        Arc::clone(&cfg),
-                        Arc::clone(&udp_cache),
+                        cfg.max_clock_skew_secs,
+                        &mut decode_scratch,
                     )
-                    .await;
+                        && (pkt.direction == UDP_DIR_C2S || pkt.direction == UDP_DIR_CHAFF)
+                        && replay_cache.check_and_insert(nonce)
+                        && pkt.direction != UDP_DIR_CHAFF
+                    {
+                        if matches!(pkt.addr, TargetAddr::Domain(_, _)) {
+                            if let Ok(permit) = Arc::clone(&dns_sem).try_acquire_owned() {
+                                let socket = Arc::clone(&socket);
+                                let sessions = Arc::clone(&sessions);
+                                let cfg = Arc::clone(&cfg);
+                                let cache = Arc::clone(&udp_cache);
+                                tokio::spawn(async move {
+                                    let _permit = permit;
+                                    forward_udp_packet(pkt, peer, now, socket, sessions, cfg, cache).await;
+                                });
+                            } else {
+                                debug!("UDP DNS semaphore saturated; dropping datagram");
+                            }
+                        } else {
+                            forward_udp_packet(
+                                pkt,
+                                peer,
+                                now,
+                                Arc::clone(&socket),
+                                Arc::clone(&sessions),
+                                Arc::clone(&cfg),
+                                Arc::clone(&udp_cache),
+                            )
+                            .await;
+                        }
+                    }
+                    if burst < UDP_BURST_DRAIN_LIMIT {
+                        cur = socket.try_recv_from(&mut buf).ok();
+                    }
                 }
             }
         }
