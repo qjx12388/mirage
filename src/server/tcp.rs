@@ -1,8 +1,10 @@
 use std::collections::HashMap;
-use std::net::SocketAddr;
-use std::sync::Arc;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use futures::StreamExt;
+use futures::stream::FuturesUnordered;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{Mutex, Semaphore, mpsc};
@@ -25,6 +27,157 @@ use crate::{MirageError, Result};
 
 const MAX_UOT_SESSIONS_PER_CONN: usize = 512;
 const UOT_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const DNS_CACHE_TTL: Duration = Duration::from_secs(30);
+const DNS_CACHE_MAX_ENTRIES: usize = 1024;
+const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(150);
+
+struct DnsCacheEntry {
+    ips: Vec<IpAddr>,
+    expires_at: Instant,
+}
+
+struct DnsCache {
+    entries: StdMutex<HashMap<String, DnsCacheEntry>>,
+}
+
+impl DnsCache {
+    fn new() -> Self {
+        Self {
+            entries: StdMutex::new(HashMap::new()),
+        }
+    }
+
+    fn get(&self, host_lower: &str, now: Instant) -> Option<Vec<IpAddr>> {
+        let mut map = self.entries.lock().expect("dns cache poisoned");
+        if let Some(entry) = map.get(host_lower) {
+            if now < entry.expires_at {
+                return Some(entry.ips.clone());
+            }
+            map.remove(host_lower);
+        }
+        None
+    }
+
+    fn insert(&self, host_lower: String, ips: Vec<IpAddr>, now: Instant) {
+        let mut map = self.entries.lock().expect("dns cache poisoned");
+        if map.len() >= DNS_CACHE_MAX_ENTRIES {
+            map.retain(|_, v| now < v.expires_at);
+            if map.len() >= DNS_CACHE_MAX_ENTRIES
+                && let Some(k) = map.keys().next().cloned()
+            {
+                map.remove(&k);
+            }
+        }
+        map.insert(
+            host_lower,
+            DnsCacheEntry {
+                ips,
+                expires_at: now + DNS_CACHE_TTL,
+            },
+        );
+    }
+}
+
+fn global_dns_cache() -> &'static DnsCache {
+    static CACHE: OnceLock<DnsCache> = OnceLock::new();
+    CACHE.get_or_init(DnsCache::new)
+}
+
+fn interleave_happy_eyeballs(addrs: &[SocketAddr]) -> Vec<SocketAddr> {
+    let mut v4 = Vec::with_capacity(addrs.len());
+    let mut v6 = Vec::with_capacity(addrs.len());
+    for &a in addrs {
+        if a.is_ipv4() {
+            v4.push(a);
+        } else {
+            v6.push(a);
+        }
+    }
+    let mut out = Vec::with_capacity(addrs.len());
+    let mut i4 = v4.into_iter();
+    let mut i6 = v6.into_iter();
+    loop {
+        match (i4.next(), i6.next()) {
+            (Some(a), Some(b)) => {
+                out.push(a);
+                out.push(b);
+            }
+            (Some(a), None) => out.push(a),
+            (None, Some(b)) => out.push(b),
+            (None, None) => break,
+        }
+    }
+    out
+}
+
+/// Connects to `addrs` using IPv4-first Happy Eyeballs with a 150 ms stagger.
+pub async fn connect_happy_eyeballs(addrs: &[SocketAddr], timeout: Duration) -> Result<TcpStream> {
+    if addrs.is_empty() {
+        return Err(MirageError::Protocol("no target addresses".into()));
+    }
+    if addrs.len() == 1 {
+        return tokio::time::timeout(timeout, TcpStream::connect(addrs[0]))
+            .await
+            .map_err(|_| MirageError::Protocol("target connect timeout".into()))?
+            .map_err(Into::into);
+    }
+    let ordered = interleave_happy_eyeballs(addrs);
+    let mut next_idx = 0usize;
+    let mut pending = FuturesUnordered::new();
+    let mut last_err: Option<std::io::Error> = None;
+
+    tokio::time::timeout(timeout, async {
+        loop {
+            if pending.is_empty() && next_idx < ordered.len() {
+                let addr = ordered[next_idx];
+                next_idx += 1;
+                pending.push(TcpStream::connect(addr));
+            } else if pending.is_empty() {
+                return Err(last_err
+                    .map(MirageError::Io)
+                    .unwrap_or_else(|| MirageError::Protocol("target connect failed".into())));
+            }
+
+            if next_idx < ordered.len() {
+                tokio::select! {
+                    res = pending.next() => {
+                        match res {
+                            Some(Ok(stream)) => return Ok(stream),
+                            Some(Err(e)) => {
+                                last_err = Some(e);
+                                if next_idx < ordered.len() {
+                                    let addr = ordered[next_idx];
+                                    next_idx += 1;
+                                    pending.push(TcpStream::connect(addr));
+                                }
+                            }
+                            None => {}
+                        }
+                    }
+                    _ = tokio::time::sleep(HAPPY_EYEBALLS_DELAY) => {
+                        if next_idx < ordered.len() {
+                            let addr = ordered[next_idx];
+                            next_idx += 1;
+                            pending.push(TcpStream::connect(addr));
+                        }
+                    }
+                }
+            } else {
+                match pending.next().await {
+                    Some(Ok(stream)) => return Ok(stream),
+                    Some(Err(e)) => last_err = Some(e),
+                    None => {
+                        return Err(last_err
+                            .map(MirageError::Io)
+                            .unwrap_or_else(|| MirageError::Protocol("target connect failed".into())));
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .map_err(|_| MirageError::Protocol("target connect timeout".into()))?
+}
 
 enum HandshakeResult {
     Ok(ParsedClientInit, Vec<u8>),
@@ -274,21 +427,43 @@ pub async fn resolve_and_check_targets(
             if *port == 0 {
                 return Err(MirageError::Protocol("target port cannot be 0".into()));
             }
-            let addrs: Vec<SocketAddr> = tokio::time::timeout(
-                Duration::from_secs(5),
-                tokio::net::lookup_host((host.as_str(), *port)),
-            )
-            .await
-            .map_err(|_| MirageError::Protocol(format!("DNS resolve timed out for {host}")))?
-            .map_err(|e| MirageError::Protocol(format!("DNS resolve failed for {host}: {e}")))?
-            .collect();
-            if addrs.is_empty() {
-                return Err(MirageError::Protocol(format!("no addresses for {host}")));
-            }
-            for addr in &addrs {
-                if !is_target_ip_allowed(addr.ip(), allow_private) {
-                    return Err(MirageError::TargetDenied(addr.ip()));
+            if let Ok(ip) = host.parse::<IpAddr>() {
+                if !is_target_ip_allowed(ip, allow_private) {
+                    return Err(MirageError::TargetDenied(ip));
                 }
+                return Ok(vec![SocketAddr::new(ip, *port)]);
+            }
+            let key = host.to_ascii_lowercase();
+            let now = Instant::now();
+            let ips = if let Some(cached) = global_dns_cache().get(&key, now) {
+                cached
+            } else {
+                let mut resolved: Vec<IpAddr> = Vec::new();
+                for addr in tokio::time::timeout(
+                    Duration::from_secs(5),
+                    tokio::net::lookup_host((host.as_str(), *port)),
+                )
+                .await
+                .map_err(|_| MirageError::Protocol(format!("DNS resolve timed out for {host}")))?
+                .map_err(|e| MirageError::Protocol(format!("DNS resolve failed for {host}: {e}")))?
+                {
+                    let ip = addr.ip();
+                    if !resolved.contains(&ip) {
+                        resolved.push(ip);
+                    }
+                }
+                if resolved.is_empty() {
+                    return Err(MirageError::Protocol(format!("no addresses for {host}")));
+                }
+                global_dns_cache().insert(key, resolved.clone(), now);
+                resolved
+            };
+            let mut addrs = Vec::with_capacity(ips.len());
+            for ip in ips {
+                if !is_target_ip_allowed(ip, allow_private) {
+                    return Err(MirageError::TargetDenied(ip));
+                }
+                addrs.push(SocketAddr::new(ip, *port));
             }
             Ok(addrs)
         }
@@ -318,10 +493,7 @@ async fn handle_tcp_tunnel(
         parsed.cipher_prefer,
     )?;
     let target_addrs = resolve_and_check_targets(&parsed.target, cfg.allow_private_targets).await?;
-    let target =
-        tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(target_addrs.as_slice()))
-            .await
-            .map_err(|_| MirageError::Protocol("target connect timeout".into()))??;
+    let target = connect_happy_eyeballs(&target_addrs, Duration::from_secs(10)).await?;
     let _ = target.set_nodelay(true);
     let _ = crate::client::protect::apply_tcp_keepalive_stream(&target);
 
@@ -430,20 +602,11 @@ async fn handle_pooled_tcp(
             return Err(e);
         }
     };
-    let target = match tokio::time::timeout(
-        Duration::from_secs(10),
-        TcpStream::connect(target_addrs.as_slice()),
-    )
-    .await
-    {
-        Ok(Ok(s)) => s,
-        Ok(Err(e)) => {
+    let target = match connect_happy_eyeballs(&target_addrs, Duration::from_secs(10)).await {
+        Ok(s) => s,
+        Err(e) => {
             let _ = m_writer.write_close().await;
-            return Err(e.into());
-        }
-        Err(_) => {
-            let _ = m_writer.write_close().await;
-            return Err(MirageError::Protocol("target connect timeout".into()));
+            return Err(e);
         }
     };
     let _ = target.set_nodelay(true);
@@ -593,4 +756,39 @@ async fn handle_udp_over_tcp(
     drop(reply_tx);
     writer_task.abort();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn dns_cache_enforces_ssrf_and_happy_eyeballs_falls_back() {
+        let host = "unit-cache-ssrf.invalid";
+        let now = Instant::now();
+        global_dns_cache().insert(
+            host.to_string(),
+            vec!["127.0.0.1".parse().unwrap()],
+            now,
+        );
+        let target = TargetAddr::Domain(host.to_string(), 443);
+        let allowed = resolve_and_check_targets(&target, true).await.unwrap();
+        assert_eq!(allowed, vec!["127.0.0.1:443".parse::<SocketAddr>().unwrap()]);
+        let denied = resolve_and_check_targets(&target, false).await;
+        assert!(matches!(denied, Err(MirageError::TargetDenied(_))));
+
+        // First port refuses immediately; Happy Eyeballs falls back to working listener.
+        let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed.local_addr().unwrap();
+        drop(closed);
+        let ok_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ok_addr = ok_listener.local_addr().unwrap();
+        let accept = tokio::spawn(async move { ok_listener.accept().await });
+        let stream = connect_happy_eyeballs(&[closed_addr, ok_addr], Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(stream.peer_addr().unwrap(), ok_addr);
+        let _ = accept.await.unwrap().unwrap();
+    }
 }
