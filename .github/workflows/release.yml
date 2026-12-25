@@ -1,0 +1,582 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag (defaults to ref name)
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  GOTOOLCHAIN: auto
+  MIHOMO_COMMIT: d3dadabf36a8bc9b957f3b023e2b41d47cc17cd0
+  SINGBOX_COMMIT: 744473e946427f6558e5c8a8422d51bc171f06a8
+  XRAY_COMMIT: cb0b20ee851d7fd68a903756b0c6ae3cd6486349
+  ANDROID_XRAY_COMMIT: 00e805b705cbdb1bd935450e62bdf56558241e3c
+
+jobs:
+  mirage-native:
+    name: mirage-${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-amd64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+          - name: linux-arm64
+            os: ubuntu-latest
+            target: aarch64-unknown-linux-musl
+          - name: darwin-arm64
+            os: macos-latest
+            target: aarch64-apple-darwin
+          - name: darwin-amd64
+            os: macos-latest
+            target: x86_64-apple-darwin
+          - name: windows-amd64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Determine tag
+        id: meta
+        shell: bash
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Build and package (Linux musl)
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          PKG: ${{ matrix.name }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          RUST_LLD="$(find "$(rustc --print sysroot)" -name rust-lld | head -n1)"
+          ENV_KEY="CARGO_TARGET_$(echo "$TARGET" | tr '[:lower:]-' '[:upper:]_')_LINKER"
+          export "$ENV_KEY=$RUST_LLD"
+          cargo build --release --target "$TARGET" --features pure-blake3 --bin mirage
+          cargo rustc --release --target "$TARGET" --features pure-blake3 --lib -- --crate-type staticlib
+
+          STAGE="staging/mirage-${TAG}-${PKG}"
+          mkdir -p "$STAGE/include" "$STAGE/examples" "$STAGE/scripts" dist/bin-sums
+          cp "target/${TARGET}/release/mirage" "$STAGE/mirage"
+          cp "target/${TARGET}/release/libmirage.a" "$STAGE/libmirage.a"
+          cp include/mirage.h "$STAGE/include/mirage.h"
+          cp examples/*.toml "$STAGE/examples/"
+          cp scripts/route-linux.sh "$STAGE/scripts/"
+          cp README.md "$STAGE/"
+          [[ -f LICENSE ]] && cp LICENSE "$STAGE/" || true
+          chmod 755 "$STAGE/mirage" "$STAGE/scripts/route-linux.sh"
+
+          HASH="$(sha256sum "$STAGE/mirage" | awk '{print $1}')"
+          echo "${HASH}  mirage-${TAG}-${PKG}/mirage" > "dist/bin-sums/mirage-${PKG}.sha256"
+          tar -C staging -czf "dist/mirage-${TAG}-${PKG}.tar.gz" "mirage-${TAG}-${PKG}"
+
+      - name: Build and package (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          PKG: ${{ matrix.name }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          cargo build --release --target "$TARGET"
+          install_name_tool -id @rpath/libmirage.dylib "target/${TARGET}/release/libmirage.dylib"
+          codesign -f -s - "target/${TARGET}/release/mirage" "target/${TARGET}/release/libmirage.dylib"
+          codesign -v --strict "target/${TARGET}/release/mirage" "target/${TARGET}/release/libmirage.dylib"
+
+          STAGE="staging/mirage-${TAG}-${PKG}"
+          mkdir -p "$STAGE/include" "$STAGE/examples" "$STAGE/scripts" dist/bin-sums
+          cp "target/${TARGET}/release/mirage" "$STAGE/mirage"
+          cp "target/${TARGET}/release/libmirage.dylib" "$STAGE/libmirage.dylib"
+          cp "target/${TARGET}/release/libmirage.a" "$STAGE/libmirage.a"
+          cp include/mirage.h "$STAGE/include/mirage.h"
+          cp examples/*.toml "$STAGE/examples/"
+          cp scripts/route-macos.sh "$STAGE/scripts/"
+          cp README.md "$STAGE/"
+          [[ -f LICENSE ]] && cp LICENSE "$STAGE/" || true
+          chmod 755 "$STAGE/mirage" "$STAGE/scripts/route-macos.sh"
+
+          HASH="$(shasum -a 256 "$STAGE/mirage" | awk '{print $1}')"
+          echo "${HASH}  mirage-${TAG}-${PKG}/mirage" > "dist/bin-sums/mirage-${PKG}.sha256"
+          tar -C staging -czf "dist/mirage-${TAG}-${PKG}.tar.gz" "mirage-${TAG}-${PKG}"
+
+      - name: Build and package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          TARGET: ${{ matrix.target }}
+          PKG: ${{ matrix.name }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo build --release --target $env:TARGET
+          $stage = "staging/mirage-$($env:TAG)-$($env:PKG)"
+          New-Item -ItemType Directory -Force -Path "$stage/include", "$stage/examples", "dist/bin-sums" | Out-Null
+          Copy-Item "target/$($env:TARGET)/release/mirage.exe" "$stage/mirage.exe"
+          foreach ($lib in @("mirage.dll", "mirage.dll.lib", "mirage.lib")) {
+            $p = "target/$($env:TARGET)/release/$lib"
+            if (Test-Path $p) { Copy-Item $p "$stage/$lib" }
+          }
+          Copy-Item "include/mirage.h" "$stage/include/mirage.h"
+          Copy-Item "examples/*.toml" "$stage/examples/"
+          Copy-Item "README.md" "$stage/README.md"
+          if (Test-Path "LICENSE") { Copy-Item "LICENSE" "$stage/LICENSE" }
+
+          $hash = (Get-FileHash "$stage/mirage.exe" -Algorithm SHA256).Hash.ToLower()
+          "$hash  mirage-$($env:TAG)-$($env:PKG)/mirage.exe" | Set-Content -Encoding ascii "dist/bin-sums/mirage-$($env:PKG).sha256"
+          Compress-Archive -Path $stage -DestinationPath "dist/mirage-$($env:TAG)-$($env:PKG).zip" -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-mirage-${{ matrix.name }}
+          path: dist/
+          if-no-files-found: error
+
+  libmirage-mobile:
+    name: libmirage-${{ matrix.platform }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: ios
+            os: macos-latest
+          - platform: android
+            os: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Determine tag
+        id: meta
+        shell: bash
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.platform == 'ios' && 'aarch64-apple-ios,aarch64-apple-ios-sim' || 'aarch64-linux-android,x86_64-linux-android' }}
+
+      - name: Build iOS XCFramework
+        if: matrix.platform == 'ios'
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          cargo rustc --release --target aarch64-apple-ios --lib -- --crate-type staticlib
+          cargo rustc --release --target aarch64-apple-ios-sim --lib -- --crate-type staticlib
+          mkdir -p staging dist
+          xcodebuild -create-xcframework \
+            -library target/aarch64-apple-ios/release/libmirage.a -headers include \
+            -library target/aarch64-apple-ios-sim/release/libmirage.a -headers include \
+            -output staging/libmirage.xcframework
+          (cd staging && zip -r "../dist/libmirage-${TAG}-ios-xcframework.zip" libmirage.xcframework)
+
+      - name: Build Android JNI libraries
+        if: matrix.platform == 'android'
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          NDK_BIN="${ANDROID_NDK_LATEST_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export PATH="${NDK_BIN}:${PATH}"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="${NDK_BIN}/aarch64-linux-android24-clang"
+          export CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER="${NDK_BIN}/x86_64-linux-android24-clang"
+          export CC_aarch64_linux_android="${NDK_BIN}/aarch64-linux-android24-clang"
+          export CC_x86_64_linux_android="${NDK_BIN}/x86_64-linux-android24-clang"
+          export AR_aarch64_linux_android="${NDK_BIN}/llvm-ar"
+          export AR_x86_64_linux_android="${NDK_BIN}/llvm-ar"
+
+          cargo build --release --target aarch64-linux-android --lib --features pure-blake3
+          cargo build --release --target x86_64-linux-android --lib --features pure-blake3
+
+          STAGE="staging/libmirage-${TAG}-android-jni"
+          mkdir -p "$STAGE/jniLibs/arm64-v8a" "$STAGE/jniLibs/x86_64" "$STAGE/lib/arm64-v8a" "$STAGE/lib/x86_64" "$STAGE/include" dist
+          cp target/aarch64-linux-android/release/libmirage.so "$STAGE/jniLibs/arm64-v8a/libmirage.so"
+          cp target/x86_64-linux-android/release/libmirage.so "$STAGE/jniLibs/x86_64/libmirage.so"
+          cp target/aarch64-linux-android/release/libmirage.a "$STAGE/lib/arm64-v8a/libmirage.a"
+          cp target/x86_64-linux-android/release/libmirage.a "$STAGE/lib/x86_64/libmirage.a"
+          cp include/mirage.h "$STAGE/include/mirage.h"
+          tar -C staging -czf "dist/libmirage-${TAG}-android-jni.tar.gz" "libmirage-${TAG}-android-jni"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-libmirage-${{ matrix.platform }}
+          path: dist/
+          if-no-files-found: error
+
+  mihomo-mirage:
+    name: mihomo-mirage-${{ matrix.group }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - group: darwin
+            os: macos-latest
+            targets: "darwin/arm64 darwin/amd64"
+          - group: cross
+            os: ubuntu-latest
+            targets: "linux/amd64 linux/arm64 windows/amd64 windows/arm64 android/arm64"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.x'
+
+      - name: Determine tag
+        id: meta
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Fetch, patch, and build Mihomo (Clash Verge Rev core)
+        env:
+          TARGETS: ${{ matrix.targets }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          REPO="$PWD"
+          mkdir -p /tmp/mihomo dist/bin-sums staging
+          git -C /tmp/mihomo init -q
+          git -C /tmp/mihomo remote add origin https://github.com/MetaCubeX/mihomo.git
+          git -C /tmp/mihomo fetch --depth 1 origin "$MIHOMO_COMMIT"
+          git -C /tmp/mihomo checkout -q FETCH_HEAD
+
+          bash "$REPO/integrations/mihomo/apply.sh" /tmp/mihomo --mirage-go-dir "$REPO/sdk/go" --tidy
+
+          for pair in $TARGETS; do
+            OS="${pair%/*}"
+            ARCH="${pair#*/}"
+            EXT=""
+            [[ "$OS" == "windows" ]] && EXT=".exe"
+            BIN="mihomo${EXT}"
+            PKG="mihomo-mirage-${TAG}-${OS}-${ARCH}"
+            mkdir -p "staging/${PKG}"
+            (
+              cd /tmp/mihomo
+              CGO_ENABLED=0 GOOS="$OS" GOARCH="$ARCH" go build \
+                -tags with_gvisor \
+                -trimpath \
+                -ldflags="-s -w -buildid=" \
+                -o "$REPO/staging/${PKG}/${BIN}" .
+            )
+            if [[ "$OS" == "darwin" ]]; then
+              codesign -f -s - "staging/${PKG}/${BIN}"
+              codesign -v --strict "staging/${PKG}/${BIN}"
+              HASH="$(shasum -a 256 "staging/${PKG}/${BIN}" | awk '{print $1}')"
+            else
+              HASH="$(sha256sum "staging/${PKG}/${BIN}" | awk '{print $1}')"
+            fi
+            echo "${HASH}  ${PKG}/${BIN}" > "dist/bin-sums/mihomo-mirage-${OS}-${ARCH}.sha256"
+            if [[ "$OS" == "windows" ]]; then
+              (cd staging && zip -qr "$REPO/dist/${PKG}.zip" "${PKG}")
+            else
+              tar -C staging -czf "dist/${PKG}.tar.gz" "${PKG}"
+            fi
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-mihomo-${{ matrix.group }}
+          path: dist/
+          if-no-files-found: error
+
+  singbox-mirage:
+    name: sing-box-mirage-${{ matrix.group }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - group: darwin
+            os: macos-latest
+            targets: "darwin/arm64 darwin/amd64"
+          - group: cross
+            os: ubuntu-latest
+            targets: "linux/amd64 linux/arm64 windows/amd64 windows/arm64 android/arm64"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.x'
+
+      - name: Determine tag
+        id: meta
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Fetch, patch, and build sing-box
+        env:
+          TARGETS: ${{ matrix.targets }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          REPO="$PWD"
+          mkdir -p /tmp/sing-box dist/bin-sums staging
+          git -C /tmp/sing-box init -q
+          git -C /tmp/sing-box remote add origin https://github.com/SagerNet/sing-box.git
+          git -C /tmp/sing-box fetch --depth 1 origin "$SINGBOX_COMMIT"
+          git -C /tmp/sing-box checkout -q FETCH_HEAD
+
+          bash "$REPO/integrations/singbox/apply.sh" /tmp/sing-box "$REPO/sdk/go"
+          (cd /tmp/sing-box && go mod edit -require=lukechampine.com/blake3@v1.4.0)
+
+          SB_TAGS="with_gvisor,with_quic,with_dhcp,with_wireguard,with_utls,with_acme,with_clash_api"
+          for pair in $TARGETS; do
+            OS="${pair%/*}"
+            ARCH="${pair#*/}"
+            EXT=""
+            [[ "$OS" == "windows" ]] && EXT=".exe"
+            BIN="sing-box${EXT}"
+            PKG="sing-box-mirage-${TAG}-${OS}-${ARCH}"
+            mkdir -p "staging/${PKG}"
+            (
+              cd /tmp/sing-box
+              CGO_ENABLED=0 GOOS="$OS" GOARCH="$ARCH" go build -mod=mod \
+                -tags "$SB_TAGS" \
+                -trimpath \
+                -ldflags="-s -w -buildid=" \
+                -o "$REPO/staging/${PKG}/${BIN}" ./cmd/sing-box
+            )
+            if [[ "$OS" == "darwin" ]]; then
+              codesign -f -s - "staging/${PKG}/${BIN}"
+              codesign -v --strict "staging/${PKG}/${BIN}"
+              HASH="$(shasum -a 256 "staging/${PKG}/${BIN}" | awk '{print $1}')"
+            else
+              HASH="$(sha256sum "staging/${PKG}/${BIN}" | awk '{print $1}')"
+            fi
+            echo "${HASH}  ${PKG}/${BIN}" > "dist/bin-sums/sing-box-mirage-${OS}-${ARCH}.sha256"
+            if [[ "$OS" == "windows" ]]; then
+              (cd staging && zip -qr "$REPO/dist/${PKG}.zip" "${PKG}")
+            else
+              tar -C staging -czf "dist/${PKG}.tar.gz" "${PKG}"
+            fi
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-singbox-${{ matrix.group }}
+          path: dist/
+          if-no-files-found: error
+
+  xray-mirage:
+    name: xray-mirage-${{ matrix.group }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - group: darwin
+            os: macos-latest
+            targets: "darwin/arm64 darwin/amd64"
+          - group: cross
+            os: ubuntu-latest
+            targets: "linux/amd64 linux/arm64 windows/amd64 windows/arm64 android/arm64"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.x'
+
+      - name: Determine tag
+        id: meta
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Fetch, patch, and build Xray-core
+        env:
+          TARGETS: ${{ matrix.targets }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          REPO="$PWD"
+          mkdir -p /tmp/xray dist/bin-sums staging
+          git -C /tmp/xray init -q
+          git -C /tmp/xray remote add origin https://github.com/XTLS/Xray-core.git
+          git -C /tmp/xray fetch --depth 1 origin "$XRAY_COMMIT"
+          git -C /tmp/xray checkout -q FETCH_HEAD
+
+          bash "$REPO/integrations/xray/apply.sh" /tmp/xray "$REPO/sdk/go"
+          (cd /tmp/xray && go mod tidy)
+
+          for pair in $TARGETS; do
+            OS="${pair%/*}"
+            ARCH="${pair#*/}"
+            EXT=""
+            [[ "$OS" == "windows" ]] && EXT=".exe"
+            BIN="xray${EXT}"
+            PKG="xray-mirage-${TAG}-${OS}-${ARCH}"
+            mkdir -p "staging/${PKG}"
+            (
+              cd /tmp/xray
+              CGO_ENABLED=0 GOOS="$OS" GOARCH="$ARCH" go build \
+                -trimpath \
+                -ldflags="-s -w -buildid=" \
+                -o "$REPO/staging/${PKG}/${BIN}" ./main
+            )
+            if [[ "$OS" == "darwin" ]]; then
+              codesign -f -s - "staging/${PKG}/${BIN}"
+              codesign -v --strict "staging/${PKG}/${BIN}"
+              HASH="$(shasum -a 256 "staging/${PKG}/${BIN}" | awk '{print $1}')"
+            else
+              HASH="$(sha256sum "staging/${PKG}/${BIN}" | awk '{print $1}')"
+            fi
+            echo "${HASH}  ${PKG}/${BIN}" > "dist/bin-sums/xray-mirage-${OS}-${ARCH}.sha256"
+            if [[ "$OS" == "windows" ]]; then
+              (cd staging && zip -qr "$REPO/dist/${PKG}.zip" "${PKG}")
+            else
+              tar -C staging -czf "dist/${PKG}.tar.gz" "${PKG}"
+            fi
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-xray-${{ matrix.group }}
+          path: dist/
+          if-no-files-found: error
+
+  v2rayng-android-aar:
+    name: v2rayNG-libv2ray-aar
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.x'
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Determine tag
+        id: meta
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Build Android libv2ray.aar for v2rayNG
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          REPO="$PWD"
+          export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+          mkdir -p /tmp/xray /tmp/AndroidLibXrayLite dist
+
+          git -C /tmp/xray init -q
+          git -C /tmp/xray remote add origin https://github.com/XTLS/Xray-core.git
+          git -C /tmp/xray fetch --depth 1 origin "$XRAY_COMMIT"
+          git -C /tmp/xray checkout -q FETCH_HEAD
+          bash "$REPO/integrations/xray/apply.sh" /tmp/xray "$REPO/sdk/go"
+
+          git -C /tmp/AndroidLibXrayLite init -q
+          git -C /tmp/AndroidLibXrayLite remote add origin https://github.com/2dust/AndroidLibXrayLite.git
+          git -C /tmp/AndroidLibXrayLite fetch --depth 1 origin "$ANDROID_XRAY_COMMIT"
+          git -C /tmp/AndroidLibXrayLite checkout -q FETCH_HEAD
+
+          cd /tmp/AndroidLibXrayLite
+          go mod edit \
+            -replace="github.com/xtls/xray-core=/tmp/xray" \
+            -replace="github.com/mirage-protocol/mirage-go=${REPO}/sdk/go"
+          go mod tidy -v
+
+          go install golang.org/x/mobile/cmd/gomobile@latest golang.org/x/mobile/cmd/gobind@latest
+          export PATH="$(go env GOPATH)/bin:${PATH}"
+          gomobile init
+          gomobile bind -v -androidapi 24 -trimpath \
+            -ldflags='-s -w -buildid= -checklinkname=0' \
+            -o "${REPO}/dist/v2rayNG-libv2ray-mirage-${TAG}-android.aar" ./
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-v2rayng-android-aar
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    runs-on: ubuntu-latest
+    needs:
+      - mirage-native
+      - libmirage-mobile
+      - mihomo-mirage
+      - singbox-mirage
+      - xray-mirage
+      - v2rayng-android-aar
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Consolidate checksums and publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ -d release-assets/bin-sums ]]; then
+            sort release-assets/bin-sums/*.sha256 > release-assets/BINARY_SHA256SUMS.txt
+            rm -rf release-assets/bin-sums
+          fi
+          (cd release-assets && sha256sum $(ls -1 | grep -v '^SHA256SUMS.txt$' | sort) > SHA256SUMS.txt)
+
+          cat > notes.md <<EOF
+          ## Mirage ${TAG}
+
+          Multi-platform release of Mirage v2/v2.1 (\`FLAG_MUX = 0x04\`, 4 MiB per-stream window, shaping presets, warm TCP pool with replay guard, hedged dial, and configurable TCP/UDP port rotation) plus patched third-party client cores.
+
+          ### Included Packages
+
+          | Target / Client | Packages | Notes |
+          | :--- | :--- | :--- |
+          | **Mirage CLI / Server / TUN + C-ABI** | \`mirage-${TAG}-{linux-amd64,linux-arm64,darwin-arm64,darwin-amd64}.tar.gz\`, \`mirage-${TAG}-windows-amd64.zip\` | Linux binaries are static musl (\`--features pure-blake3\`). Includes \`libmirage\` + \`include/mirage.h\`, examples, and route scripts. |
+          | **libmirage Mobile SDK** | \`libmirage-${TAG}-ios-xcframework.zip\`, \`libmirage-${TAG}-android-jni.tar.gz\` | iOS device+sim XCFramework and Android \`arm64-v8a\`/\`x86_64\` JNI \`.so\` + static \`.a\`. |
+          | **Clash Verge Rev / Mihomo (\`Meta\`)** | \`mihomo-mirage-${TAG}-{darwin,linux,windows,android}-*.{tar.gz,zip}\` | Built against \`MetaCubeX/mihomo\` \`${MIHOMO_COMMIT}\` (\`-tags with_gvisor\`). On Clash Verge Rev Service Mode, stage the raw binary SHA-256 from \`BINARY_SHA256SUMS.txt\` via \`clash-verge-service-install --install-core ... --sha256 <HASH>\`. |
+          | **v2rayN / sing-box** | \`sing-box-mirage-${TAG}-{darwin,linux,windows,android}-*.{tar.gz,zip}\` | Built against \`SagerNet/sing-box\` \`${SINGBOX_COMMIT}\`. Drop into v2rayN \`bin/sing_box/sing-box[.exe]\`. |
+          | **v2rayN / Xray-core** | \`xray-mirage-${TAG}-{darwin,linux,windows,android}-*.{tar.gz,zip}\` | Built against \`XTLS/Xray-core\` \`${XRAY_COMMIT}\` (\`v26.12.22\`). Drop into v2rayN \`bin/xray/xray[.exe]\`. |
+          | **v2rayNG (Android)** | \`v2rayNG-libv2ray-mirage-${TAG}-android.aar\` | Built via \`AndroidLibXrayLite\` \`${ANDROID_XRAY_COMMIT}\` + patched Xray-core. Use \`CUSTOM\` full JSON config in v2rayNG. |
+
+          ### Checksums
+          - \`SHA256SUMS.txt\`: digests of all release archives and \`.aar\`.
+          - \`BINARY_SHA256SUMS.txt\`: digests of extracted executables (for Clash Verge Rev Service Mode verification).
+
+          ### Notes on Other Clients
+          - **FlClash**: current FlClash HEAD uses the Rust Concord core rather than Go \`mihomo\`; see \`docs/integrations/mihomo.md\`.
+          - **Hiddify**: uses forked \`hiddify-sing-box\` and \`ray2sing\` submodules; see \`docs/integrations/singbox.md\`.
+          EOF
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber
+            gh release edit "$TAG" --title "Mirage ${TAG}" --notes-file notes.md
+          else
+            gh release create "$TAG" release-assets/* --title "Mirage ${TAG}" --notes-file notes.md
+          fi
