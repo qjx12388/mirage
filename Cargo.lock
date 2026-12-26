@@ -897,7 +897,7 @@ dependencies = [
 
 [[package]]
 name = "mirage"
-version = "2.2.0"
+version = "2.2.1"
 dependencies = [
  "aes-gcm",
  "base64",
