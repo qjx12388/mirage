@@ -13,13 +13,15 @@ use crate::{MirageError, Result};
 use crate::client::mux::MirageMuxPool;
 use crate::client::protect::connect_protected_tcp;
 use crate::config::{
-    CamouflageMode, CipherPreference, MuxConfig, PoolConfig, PortRange, ShapingConfig, pick_port,
+    CamouflageMode, CipherPreference, MuxConfig, PoolConfig, PortRange, ShapingConfig,
+    TransportMode, pick_port,
 };
 use crate::crypto::{SecretKey, random_range_u64};
 use crate::protocol::{
     FLAG_MUX, FLAG_POOLED_TCP, FLAG_TCP_STREAM, MirageReader, MirageWriter, MuxStream, TargetAddr,
     build_client_init, pump_mirage_stream, pump_mux_stream, read_server_init,
 };
+use crate::rudp::{AutoTransport, MirageRudpClient, StutterTrackingIo, spawn_rudp_prewarm};
 
 const HEDGE_DELAY: Duration = Duration::from_millis(1_200);
 
@@ -55,6 +57,8 @@ pub struct MirageTcpClient {
     hedge_delay: Duration,
     pool: Option<Arc<TcpPool>>,
     mux: Option<Arc<MirageMuxPool>>,
+    rudp: Option<(Arc<MirageRudpClient>, TransportMode)>,
+    auto_transport: Option<Arc<AutoTransport>>,
 }
 
 impl MirageTcpClient {
@@ -78,7 +82,22 @@ impl MirageTcpClient {
             hedge_delay: HEDGE_DELAY,
             pool: None,
             mux: None,
+            rudp: None,
+            auto_transport: None,
         }
+    }
+
+    pub fn with_rudp(mut self, client: Arc<MirageRudpClient>, mode: TransportMode) -> Self {
+        if mode == TransportMode::Auto && self.auto_transport.is_none() {
+            self.auto_transport = Some(Arc::new(AutoTransport::new(Default::default())));
+        }
+        self.rudp = Some((client, mode));
+        self
+    }
+
+    pub fn with_auto_transport(mut self, auto: Arc<AutoTransport>) -> Self {
+        self.auto_transport = Some(auto);
+        self
     }
 
     pub fn with_cipher(mut self, cipher: CipherPreference) -> Self {
@@ -258,6 +277,8 @@ impl MirageTcpClient {
             hedge_delay: HEDGE_DELAY,
             pool,
             mux,
+            rudp: None,
+            auto_transport: None,
         })
     }
 
@@ -324,6 +345,22 @@ impl MirageTcpClient {
     }
 
     async fn open_direct_stream_to(
+        &self,
+        dest: SocketAddr,
+        flags: u8,
+        target: TargetAddr,
+    ) -> Result<MirageStreamPair> {
+        let start = Instant::now();
+        let res = self.open_direct_stream_to_inner(dest, flags, target).await;
+        if let (Some(auto), Some((rudp, TransportMode::Auto))) = (&self.auto_transport, &self.rudp)
+            && auto.record_dial(start.elapsed(), res.is_err(), Instant::now())
+        {
+            spawn_rudp_prewarm(Arc::clone(auto), Arc::clone(rudp));
+        }
+        res
+    }
+
+    async fn open_direct_stream_to_inner(
         &self,
         dest: SocketAddr,
         flags: u8,
@@ -565,13 +602,69 @@ impl MirageTcpClient {
 
     pub async fn proxy_bidirectional_with_shutdown<S>(
         &self,
-        local: S,
+        mut local: S,
         target: TargetAddr,
         shutdown: Option<CancellationToken>,
     ) -> Result<()>
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
+        if let Some((rudp, mode)) = &self.rudp {
+            let use_rudp = match mode {
+                TransportMode::Rudp => true,
+                TransportMode::Auto => self.auto_transport.as_ref().is_some_and(|auto| {
+                    let cur = rudp.current_session();
+                    auto.use_rudp(Instant::now(), cur.as_deref())
+                }),
+                TransportMode::Tcp => false,
+            };
+            if use_rudp {
+                match rudp.open_stream(target.clone()).await {
+                    Ok(mut rstream) => {
+                        let res = match shutdown {
+                            Some(tok) => {
+                                tokio::select! {
+                                    _ = tok.cancelled() => Ok(()),
+                                    r = tokio::io::copy_bidirectional(&mut local, &mut rstream) => {
+                                        r.map(|_| ()).map_err(MirageError::Io)
+                                    }
+                                }
+                            }
+                            None => tokio::io::copy_bidirectional(&mut local, &mut rstream)
+                                .await
+                                .map(|_| ())
+                                .map_err(MirageError::Io),
+                        };
+                        return res;
+                    }
+                    Err(e) if *mode == TransportMode::Rudp => return Err(e),
+                    Err(e) => {
+                        if let Some(auto) = &self.auto_transport {
+                            auto.record_rudp_failure(Instant::now(), auto.udp_backoff());
+                        }
+                        debug!("RUDP open failed ({e}); falling back to TCP");
+                    }
+                }
+            }
+        }
+        if let (Some(auto), Some((rudp, TransportMode::Auto))) = (&self.auto_transport, &self.rudp)
+        {
+            let tracked = StutterTrackingIo::new(local, Arc::clone(auto), Arc::clone(rudp));
+            if let Some(mux) = &self.mux {
+                match mux
+                    .open_stream(&target, |flags, t| self.open_direct_stream(flags, t))
+                    .await
+                {
+                    Ok(stream) => {
+                        self.spawn_mux_bg_dial();
+                        return pump_mux_stream(tracked, stream, shutdown).await;
+                    }
+                    Err(e) => debug!("mux open failed ({e}); falling back to pooled/direct TCP"),
+                }
+            }
+            let (m_reader, m_writer) = self.open_stream(FLAG_TCP_STREAM, target).await?;
+            return pump_mirage_stream(tracked, m_reader, m_writer, shutdown).await;
+        }
         if let Some(mux) = &self.mux {
             match mux
                 .open_stream(&target, |flags, t| self.open_direct_stream(flags, t))
@@ -615,6 +708,9 @@ mod tests {
                 max_idle_pool_sessions: 8,
                 pool_idle_timeout_secs: 60,
                 max_mux_sessions: 16,
+                max_rudp_sessions: 32,
+                rudp_max_down_mbps: 200,
+                rudp_max_up_mbps: 100,
                 cipher: CipherPreference::Auto,
                 shaping_profile: Some(ShapingProfile::Fast),
                 shaping: ShapingConfig::default(),

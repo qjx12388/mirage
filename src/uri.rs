@@ -2,8 +2,8 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
 use crate::config::{
-    CamouflageMode, CipherPreference, ClientConfig, MuxConfig, PoolConfig, ShapingConfig,
-    TunConfig, UdpMode, decode_psk, parse_port_ranges, validate_sni,
+    CamouflageMode, CipherPreference, ClientConfig, FecMode, MuxConfig, PoolConfig, ShapingConfig,
+    TransportMode, TunConfig, UdpMode, decode_psk, parse_port_ranges, validate_sni,
 };
 use crate::{MirageError, Result};
 
@@ -19,6 +19,10 @@ pub struct MirageUri {
     pub camouflage: CamouflageMode,
     pub tls_sni: String,
     pub udp_mode: UdpMode,
+    pub transport: Option<TransportMode>,
+    pub up_mbps: Option<u32>,
+    pub down_mbps: Option<u32>,
+    pub fec: Option<FecMode>,
     pub tag: Option<String>,
 }
 
@@ -34,6 +38,22 @@ impl MirageUri {
                 "mirage:// URI requires server_udp host '{udp_host}' to match server_tcp host '{host}'"
             )));
         }
+        let is_default_auto = cfg.transport == TransportMode::Auto
+            && cfg.up_mbps == 20
+            && cfg.down_mbps == 50
+            && cfg.fec == FecMode::Auto;
+        let (transport, up_mbps, down_mbps, fec) = if is_default_auto {
+            (None, None, None, None)
+        } else if cfg.transport == TransportMode::Tcp {
+            (Some(TransportMode::Tcp), None, None, None)
+        } else {
+            (
+                Some(cfg.transport),
+                Some(cfg.up_mbps),
+                Some(cfg.down_mbps),
+                Some(cfg.fec),
+            )
+        };
         Ok(Self {
             psk,
             host,
@@ -45,6 +65,10 @@ impl MirageUri {
             camouflage: cfg.camouflage,
             tls_sni: cfg.tls_sni.clone(),
             udp_mode: cfg.udp_mode,
+            transport,
+            up_mbps,
+            down_mbps,
+            fec,
             tag,
         })
     }
@@ -83,6 +107,20 @@ impl MirageUri {
         if let Some(hop) = self.hop_interval_secs {
             s.push_str(&format!("&hop_interval={hop}"));
         }
+        if let Some(t) = self.transport {
+            s.push_str(&format!("&transport={}", t.as_str()));
+            if t != TransportMode::Tcp {
+                if let Some(up) = self.up_mbps {
+                    s.push_str(&format!("&up={up}"));
+                }
+                if let Some(down) = self.down_mbps {
+                    s.push_str(&format!("&down={down}"));
+                }
+                if let Some(fec) = self.fec {
+                    s.push_str(&format!("&fec={}", fec.as_str()));
+                }
+            }
+        }
         if let Some(tag) = &self.tag
             && !tag.is_empty()
         {
@@ -119,6 +157,10 @@ impl MirageUri {
         let mut camouflage = CamouflageMode::Tls;
         let mut tls_sni = "www.example.com".to_string();
         let mut udp_mode = UdpMode::Auto;
+        let mut transport: Option<TransportMode> = None;
+        let mut up_mbps: Option<u32> = None;
+        let mut down_mbps: Option<u32> = None;
+        let mut fec: Option<FecMode> = None;
 
         if !query.is_empty() {
             for pair in query.split('&') {
@@ -178,6 +220,24 @@ impl MirageUri {
                             })?;
                         hop_interval_secs = Some(sec);
                     }
+                    "transport" => transport = Some(TransportMode::parse_str(&val)?),
+                    "up" => {
+                        let v = val
+                            .parse::<u32>()
+                            .ok()
+                            .filter(|x| (1..=10_000).contains(x))
+                            .ok_or_else(|| MirageError::Config(format!("invalid up '{val}'")))?;
+                        up_mbps = Some(v);
+                    }
+                    "down" => {
+                        let v = val
+                            .parse::<u32>()
+                            .ok()
+                            .filter(|x| (1..=10_000).contains(x))
+                            .ok_or_else(|| MirageError::Config(format!("invalid down '{val}'")))?;
+                        down_mbps = Some(v);
+                    }
+                    "fec" => fec = Some(FecMode::parse_str(&val)?),
                     _ => {} // Ignore unknown forward-compatible query params.
                 }
             }
@@ -200,6 +260,10 @@ impl MirageUri {
             camouflage,
             tls_sni,
             udp_mode,
+            transport,
+            up_mbps,
+            down_mbps,
+            fec,
             tag,
         })
     }
@@ -237,6 +301,10 @@ impl MirageUri {
             camouflage: self.camouflage,
             tls_sni: self.tls_sni.clone(),
             udp_mode: self.udp_mode,
+            transport: self.transport.unwrap_or_default(),
+            up_mbps: self.up_mbps.unwrap_or(20),
+            down_mbps: self.down_mbps.unwrap_or(50),
+            fec: self.fec.unwrap_or_default(),
             max_clock_skew_secs: 60,
             cipher: CipherPreference::default(),
             shaping_profile: None,
@@ -353,6 +421,10 @@ mod tests {
                 camouflage: CamouflageMode::Tls,
                 tls_sni: "cdn.example.com".into(),
                 udp_mode: UdpMode::Auto,
+                transport: Some(TransportMode::Rudp),
+                up_mbps: Some(25),
+                down_mbps: Some(80),
+                fec: Some(FecMode::Auto),
                 tag: Some("US West".into()),
             },
             MirageUri {
@@ -366,6 +438,10 @@ mod tests {
                 camouflage: CamouflageMode::Printable,
                 tls_sni: "www.example.org".into(),
                 udp_mode: UdpMode::OverTcp,
+                transport: Some(TransportMode::Tcp),
+                up_mbps: None,
+                down_mbps: None,
+                fec: None,
                 tag: None,
             },
             MirageUri {
@@ -379,6 +455,10 @@ mod tests {
                 camouflage: CamouflageMode::None,
                 tls_sni: "www.example.com".into(),
                 udp_mode: UdpMode::Native,
+                transport: None,
+                up_mbps: None,
+                down_mbps: None,
+                fec: None,
                 tag: Some("Fast-Node".into()),
             },
         ];
@@ -427,6 +507,10 @@ mod tests {
             camouflage: CamouflageMode::Tls,
             tls_sni: "www.example.com".into(),
             udp_mode: UdpMode::Auto,
+            transport: TransportMode::Tcp,
+            up_mbps: 20,
+            down_mbps: 50,
+            fec: FecMode::Auto,
             max_clock_skew_secs: 60,
             cipher: CipherPreference::default(),
             shaping_profile: None,
@@ -465,6 +549,10 @@ mod tests {
             camouflage: CamouflageMode::Tls,
             tls_sni: "www.example.com".into(),
             udp_mode: UdpMode::Auto,
+            transport: TransportMode::Tcp,
+            up_mbps: 20,
+            down_mbps: 50,
+            fec: FecMode::Auto,
             max_clock_skew_secs: 60,
             cipher: CipherPreference::default(),
             shaping_profile: None,

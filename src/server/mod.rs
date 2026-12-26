@@ -15,7 +15,7 @@ use crate::Result;
 use crate::config::{ServerConfig, decode_psk};
 use crate::replay::ReplayCache;
 
-pub const SERVER_UDP_SOCKET_BUFFER_BYTES: usize = 4 * 1024 * 1024;
+pub const SERVER_UDP_SOCKET_BUFFER_BYTES: usize = 8 * 1024 * 1024;
 
 pub fn tune_server_udp_socket(socket: &UdpSocket) {
     let sock_ref = socket2::SockRef::from(socket);

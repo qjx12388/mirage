@@ -16,11 +16,12 @@ use tracing::{info, warn};
 
 use std::time::Duration;
 
-use crate::config::{ClientConfig, decode_psk, parse_ipv4_cidr};
+use crate::config::{ClientConfig, TransportMode, decode_psk, parse_ipv4_cidr};
 use crate::client::protect::detect_default_route;
 use crate::client::route::RouteGuard;
 use crate::client::tcp::MirageTcpClient;
 use crate::client::udp::MirageUdpClient;
+use crate::rudp::{MirageRudpClient, RudpClientConfig};
 use crate::{MirageError, Result};
 
 async fn resolve_endpoint(endpoint: &str) -> Result<SocketAddr> {
@@ -64,7 +65,7 @@ pub async fn run_client(mut cfg: ClientConfig, force_auto_route: bool) -> Result
     let port_ranges = cfg.effective_port_ranges()?;
     let hop_interval = Duration::from_secs(cfg.hop_interval_secs.unwrap_or(30));
     let shaping = cfg.effective_shaping();
-    let tcp_client = MirageTcpClient::with_pool_mux_cipher_and_ports(
+    let mut tcp_client = MirageTcpClient::with_pool_mux_cipher_and_ports(
         server_tcp,
         port_ranges.clone(),
         Arc::clone(&psk),
@@ -77,6 +78,42 @@ pub async fn run_client(mut cfg: ClientConfig, force_auto_route: bool) -> Result
         cfg.mux.clone(),
         shutdown.clone(),
     );
+    if cfg.transport != TransportMode::Tcp {
+        let rudp_client = MirageRudpClient::new(
+            RudpClientConfig {
+                server_udp,
+                port_ranges: port_ranges.clone(),
+                hop_interval,
+                psk: Arc::clone(&psk),
+                cipher_pref: cfg.cipher,
+                max_clock_skew_secs: cfg.max_clock_skew_secs,
+                up_mbps: cfg.up_mbps,
+                down_mbps: cfg.down_mbps,
+                fec: cfg.fec,
+                shaping: shaping.clone(),
+                outbound_iface: outbound_iface.clone(),
+            },
+            shutdown.clone(),
+        );
+        if cfg.transport == TransportMode::Rudp {
+            let _ = rudp_client.get_or_connect().await;
+        }
+        if let Some(inner) = Arc::get_mut(&mut tcp_client) {
+            let updated = std::mem::replace(
+                inner,
+                MirageTcpClient::new(
+                    server_tcp,
+                    Arc::clone(&psk),
+                    cfg.camouflage,
+                    cfg.tls_sni.clone(),
+                    shaping.clone(),
+                    outbound_iface.clone(),
+                ),
+            )
+            .with_rudp(rudp_client, cfg.transport);
+            *inner = updated;
+        }
+    }
     tcp_client.warmup();
     let udp_client = MirageUdpClient::with_port_rotation(
         server_udp,

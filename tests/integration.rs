@@ -131,6 +131,9 @@ async fn tcp_proxy_all_modes_multimb_and_half_close() {
             max_idle_pool_sessions: 32,
             pool_idle_timeout_secs: 60,
             max_mux_sessions: 64,
+            max_rudp_sessions: 32,
+            rudp_max_down_mbps: 200,
+            rudp_max_up_mbps: 100,
             cipher: CipherPreference::Auto,
             shaping_profile: None,
             shaping: fast_shaping(),
@@ -185,6 +188,9 @@ async fn native_udp_ooo_nat_rebinding_and_silent_drop() {
         max_idle_pool_sessions: 32,
         pool_idle_timeout_secs: 60,
         max_mux_sessions: 64,
+            max_rudp_sessions: 32,
+            rudp_max_down_mbps: 200,
+            rudp_max_up_mbps: 100,
         cipher: CipherPreference::Auto,
         shaping_profile: None,
         shaping: fast_shaping(),
@@ -286,6 +292,9 @@ async fn udp_over_tcp_and_auto_blackhole_failover() {
         max_idle_pool_sessions: 32,
         pool_idle_timeout_secs: 60,
         max_mux_sessions: 64,
+            max_rudp_sessions: 32,
+            rudp_max_down_mbps: 200,
+            rudp_max_up_mbps: 100,
         cipher: CipherPreference::Auto,
         shaping_profile: None,
         shaping: fast_shaping(),
@@ -398,6 +407,9 @@ async fn active_probe_decoy_replay_expired_and_ssrf_guard() {
             max_idle_pool_sessions: 32,
             pool_idle_timeout_secs: 60,
             max_mux_sessions: 64,
+            max_rudp_sessions: 32,
+            rudp_max_down_mbps: 200,
+            rudp_max_up_mbps: 100,
             cipher: CipherPreference::Auto,
             shaping_profile: None,
             shaping: fast_shaping(),
@@ -459,6 +471,9 @@ async fn active_probe_decoy_replay_expired_and_ssrf_guard() {
             max_idle_pool_sessions: 32,
             pool_idle_timeout_secs: 60,
             max_mux_sessions: 64,
+            max_rudp_sessions: 32,
+            rudp_max_down_mbps: 200,
+            rudp_max_up_mbps: 100,
             cipher: CipherPreference::Auto,
             shaping_profile: None,
             shaping: fast_shaping(),
@@ -528,6 +543,9 @@ async fn active_probe_decoy_replay_expired_and_ssrf_guard() {
             max_idle_pool_sessions: 32,
             pool_idle_timeout_secs: 60,
             max_mux_sessions: 64,
+            max_rudp_sessions: 32,
+            rudp_max_down_mbps: 200,
+            rudp_max_up_mbps: 100,
             cipher: CipherPreference::Auto,
             shaping_profile: None,
             shaping: fast_shaping(),
@@ -562,6 +580,9 @@ async fn active_probe_decoy_replay_expired_and_ssrf_guard() {
             max_idle_pool_sessions: 32,
             pool_idle_timeout_secs: 60,
             max_mux_sessions: 64,
+            max_rudp_sessions: 32,
+            rudp_max_down_mbps: 200,
+            rudp_max_up_mbps: 100,
             cipher: CipherPreference::Auto,
             shaping_profile: None,
             shaping: fast_shaping(),
@@ -642,6 +663,10 @@ fn mirage_uri_export_and_import_round_trip() {
         camouflage: CamouflageMode::Tls,
         tls_sni: "cdn.example.com".into(),
         udp_mode: UdpMode::Auto,
+        transport: mirage::config::TransportMode::Tcp,
+        up_mbps: 20,
+        down_mbps: 50,
+        fec: mirage::config::FecMode::Auto,
         max_clock_skew_secs: 60,
         cipher: CipherPreference::Auto,
         shaping_profile: None,
@@ -710,6 +735,9 @@ async fn tcp_abrupt_reset_does_not_hang() {
             max_idle_pool_sessions: 16,
             pool_idle_timeout_secs: 60,
             max_mux_sessions: 64,
+            max_rudp_sessions: 32,
+            rudp_max_down_mbps: 200,
+            rudp_max_up_mbps: 100,
             cipher: CipherPreference::Auto,
             shaping_profile: None,
             shaping: fast_shaping(),
@@ -772,6 +800,9 @@ async fn udp_auto_failover_resists_replayed_s2c_packets() {
             max_idle_pool_sessions: 16,
             pool_idle_timeout_secs: 60,
             max_mux_sessions: 64,
+            max_rudp_sessions: 32,
+            rudp_max_down_mbps: 200,
+            rudp_max_up_mbps: 100,
             cipher: CipherPreference::Auto,
             shaping_profile: None,
             shaping: fast_shaping(),
@@ -912,6 +943,9 @@ async fn concurrent_tcp_and_udp_stress() {
             max_idle_pool_sessions: 64,
             pool_idle_timeout_secs: 60,
             max_mux_sessions: 64,
+            max_rudp_sessions: 32,
+            rudp_max_down_mbps: 200,
+            rudp_max_up_mbps: 100,
             cipher: CipherPreference::Auto,
             shaping_profile: None,
             shaping: fast_shaping(),
@@ -1019,6 +1053,9 @@ async fn udp_large_datagram_oversized_uot_isolation_and_dns_override() {
             max_idle_pool_sessions: 16,
             pool_idle_timeout_secs: 60,
             max_mux_sessions: 64,
+            max_rudp_sessions: 32,
+            rudp_max_down_mbps: 200,
+            rudp_max_up_mbps: 100,
             cipher: CipherPreference::Auto,
             shaping_profile: None,
             shaping: fast_shaping(),
@@ -1202,6 +1239,9 @@ async fn cipher_negotiation_and_mismatch_rejection() {
             max_idle_pool_sessions: 16,
             pool_idle_timeout_secs: 60,
             max_mux_sessions: 64,
+            max_rudp_sessions: 32,
+            rudp_max_down_mbps: 200,
+            rudp_max_up_mbps: 100,
             cipher: CipherPreference::Auto,
             shaping_profile: None,
             shaping: fast_shaping(),
@@ -1278,6 +1318,9 @@ async fn cipher_negotiation_and_mismatch_rejection() {
             max_idle_pool_sessions: 16,
             pool_idle_timeout_secs: 60,
             max_mux_sessions: 64,
+            max_rudp_sessions: 32,
+            rudp_max_down_mbps: 200,
+            rudp_max_up_mbps: 100,
             cipher: CipherPreference::ChaCha20Poly1305,
             shaping_profile: None,
             shaping: fast_shaping(),
@@ -1334,6 +1377,9 @@ async fn udp_closed_port_econnrefused_does_not_fail_send() {
             max_idle_pool_sessions: 16,
             pool_idle_timeout_secs: 60,
             max_mux_sessions: 64,
+            max_rudp_sessions: 32,
+            rudp_max_down_mbps: 200,
+            rudp_max_up_mbps: 100,
             cipher: CipherPreference::Auto,
             shaping_profile: None,
             shaping: fast_shaping(),
@@ -1513,6 +1559,9 @@ async fn udp_auto_recovery_rotates_ephemeral_port() {
             max_idle_pool_sessions: 16,
             pool_idle_timeout_secs: 60,
             max_mux_sessions: 64,
+            max_rudp_sessions: 32,
+            rudp_max_down_mbps: 200,
+            rudp_max_up_mbps: 100,
             cipher: CipherPreference::Auto,
             shaping_profile: None,
             shaping: fast_shaping(),
@@ -1643,6 +1692,9 @@ async fn pooled_tcp_warm_sessions_ssrf_and_idle_timeout() {
             max_idle_pool_sessions: 8,
             pool_idle_timeout_secs: 5,
             max_mux_sessions: 64,
+            max_rudp_sessions: 32,
+            rudp_max_down_mbps: 200,
+            rudp_max_up_mbps: 100,
             cipher: CipherPreference::Auto,
             shaping_profile: None,
             shaping: fast_shaping(),
@@ -1706,6 +1758,9 @@ async fn pooled_tcp_warm_sessions_ssrf_and_idle_timeout() {
             max_idle_pool_sessions: 4,
             pool_idle_timeout_secs: 5,
             max_mux_sessions: 64,
+            max_rudp_sessions: 32,
+            rudp_max_down_mbps: 200,
+            rudp_max_up_mbps: 100,
             cipher: CipherPreference::Auto,
             shaping_profile: None,
             shaping: fast_shaping(),
@@ -1791,6 +1846,9 @@ async fn mux_multi_stream_window_update_ssrf_fin_drain_rotation_and_fallback() {
             max_idle_pool_sessions: 8,
             pool_idle_timeout_secs: 60,
             max_mux_sessions: 1,
+            max_rudp_sessions: 32,
+            rudp_max_down_mbps: 200,
+            rudp_max_up_mbps: 100,
             cipher: CipherPreference::Auto,
             shaping_profile: Some(ShapingProfile::Fast),
             shaping: fast_shaping(),
@@ -1938,6 +1996,9 @@ async fn mux_multi_stream_window_update_ssrf_fin_drain_rotation_and_fallback() {
             max_idle_pool_sessions: 8,
             pool_idle_timeout_secs: 60,
             max_mux_sessions: 16,
+            max_rudp_sessions: 32,
+            rudp_max_down_mbps: 200,
+            rudp_max_up_mbps: 100,
             cipher: CipherPreference::Auto,
             shaping_profile: Some(ShapingProfile::Fast),
             shaping: fast_shaping(),
@@ -2028,6 +2089,9 @@ async fn mux_multi_stream_window_update_ssrf_fin_drain_rotation_and_fallback() {
             max_idle_pool_sessions: 4,
             pool_idle_timeout_secs: 60,
             max_mux_sessions: 8,
+            max_rudp_sessions: 32,
+            rudp_max_down_mbps: 200,
+            rudp_max_up_mbps: 100,
             cipher: CipherPreference::Auto,
             shaping_profile: Some(ShapingProfile::Fast),
             shaping: fast_shaping(),
@@ -2100,4 +2164,572 @@ async fn mux_multi_stream_window_update_ssrf_fin_drain_rotation_and_fallback() {
     // Graceful outer Close.
     m_writer.write_close().await.unwrap();
     srv_strict.shutdown().await;
+}
+
+async fn spawn_lossy_udp_proxy(
+    server_udp: SocketAddr,
+    drop_pct: u64,
+    delay_ms: u64,
+) -> (
+    SocketAddr,
+    SocketAddr,
+    Arc<AtomicUsize>,
+    Arc<AtomicUsize>,
+    CancellationToken,
+) {
+    let front_a = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let front_b = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let addr_a = front_a.local_addr().unwrap();
+    let addr_b = front_b.local_addr().unwrap();
+    let back = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let hits_a = Arc::new(AtomicUsize::new(0));
+    let hits_b = Arc::new(AtomicUsize::new(0));
+    let last_front = Arc::new(tokio::sync::RwLock::new((Arc::clone(&front_a), None::<SocketAddr>)));
+    let cancel = CancellationToken::new();
+
+    let next_rand = |state: &mut u64| -> u64 {
+        let mut x = *state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        *state = x;
+        x
+    };
+
+    for (idx, (front, hits)) in [
+        (Arc::clone(&front_a), Arc::clone(&hits_a)),
+        (Arc::clone(&front_b), Arc::clone(&hits_b)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let back_c = Arc::clone(&back);
+        let lf = Arc::clone(&last_front);
+        let tok = cancel.clone();
+        tokio::spawn(async move {
+            let mut rng = 0x9E37_79B9_7F4A_7C15u64
+                ^ ((idx as u64 + 1).wrapping_mul(0xBF58_476D_1CE4_E5B9));
+            let mut buf = vec![0u8; 2048];
+            let mut held: Option<Vec<u8>> = None;
+            loop {
+                tokio::select! {
+                    _ = tok.cancelled() => break,
+                    res = front.recv_from(&mut buf) => {
+                        let Ok((n, src)) = res else { break; };
+                        hits.fetch_add(1, Ordering::Relaxed);
+                        *lf.write().await = (Arc::clone(&front), Some(src));
+                        let pkt = buf[..n].to_vec();
+                        if next_rand(&mut rng) % 100 < drop_pct {
+                            continue;
+                        }
+                        if let Some(prev) = held.take() {
+                            let b2 = Arc::clone(&back_c);
+                            tokio::spawn(async move {
+                                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                                let _ = b2.send_to(&pkt, server_udp).await;
+                                let _ = b2.send_to(&prev, server_udp).await;
+                            });
+                            continue;
+                        }
+                        if next_rand(&mut rng) % 20 == 0 {
+                            held = Some(pkt);
+                            continue;
+                        }
+                        let jitter = next_rand(&mut rng) % 16;
+                        let b2 = Arc::clone(&back_c);
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(delay_ms + jitter)).await;
+                            let _ = b2.send_to(&pkt, server_udp).await;
+                        });
+                    }
+                }
+            }
+        });
+    }
+
+    let tok_r = cancel.clone();
+    let lf_r = Arc::clone(&last_front);
+    tokio::spawn(async move {
+        let mut rng = 0xD1B5_4A32_D192_ED03u64;
+        let mut buf = vec![0u8; 2048];
+        loop {
+            tokio::select! {
+                _ = tok_r.cancelled() => break,
+                res = back.recv_from(&mut buf) => {
+                    let Ok((n, _)) = res else { break; };
+                    if next_rand(&mut rng) % 100 < drop_pct {
+                        continue;
+                    }
+                    let (front, cli_opt) = lf_r.read().await.clone();
+                    let Some(cli) = cli_opt else { continue; };
+                    let pkt = buf[..n].to_vec();
+                    let jitter = next_rand(&mut rng) % 16;
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(delay_ms + jitter)).await;
+                        let _ = front.send_to(&pkt, cli).await;
+                    });
+                }
+            }
+        }
+    });
+
+    (addr_a, addr_b, hits_a, hits_b, cancel)
+}
+
+#[tokio::test]
+async fn rudp_lossy_multistream_porthop_and_auto_fallback() {
+    use mirage::config::{FecMode, PortRange, TransportMode};
+    use mirage::rudp::{MirageRudpClient, RudpClientConfig};
+
+    let (echo_addr, _) = spawn_tcp_echo_server().await;
+    let psk = generate_psk().unwrap();
+    let psk_key = Arc::new(decode_psk(&psk).unwrap());
+
+    let srv = start_server(
+        ServerConfig {
+            tcp_listen: "127.0.0.1:0".parse().unwrap(),
+            udp_listen: Some("127.0.0.1:0".parse().unwrap()),
+            psk: psk.clone(),
+            camouflage: CamouflageMode::Tls,
+            tls_sni: "www.example.com".into(),
+            fallback_addr: None,
+            max_clock_skew_secs: 60,
+            allow_private_targets: true,
+            max_probe_tasks: 16,
+            max_idle_pool_sessions: 4,
+            pool_idle_timeout_secs: 60,
+            max_mux_sessions: 8,
+            max_rudp_sessions: 32,
+            rudp_max_down_mbps: 200,
+            rudp_max_up_mbps: 100,
+            cipher: CipherPreference::Auto,
+            shaping_profile: Some(ShapingProfile::Fast),
+            shaping: fast_shaping(),
+        },
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    let srv_udp = srv.udp_addr;
+
+    // 15% packet loss + 25-40ms simulated delay + occasional reordering across 2 proxy ports.
+    let (proxy_a, proxy_b, hits_a, hits_b, proxy_cancel) =
+        spawn_lossy_udp_proxy(srv_udp, 15, 25).await;
+    let shut = CancellationToken::new();
+    let rudp = MirageRudpClient::new(
+        RudpClientConfig {
+            server_udp: proxy_a,
+            port_ranges: vec![
+                PortRange {
+                    start: proxy_a.port(),
+                    end: proxy_a.port(),
+                },
+                PortRange {
+                    start: proxy_b.port(),
+                    end: proxy_b.port(),
+                },
+            ],
+            hop_interval: Duration::from_secs(60),
+            psk: Arc::clone(&psk_key),
+            cipher_pref: CipherPreference::Auto,
+            max_clock_skew_secs: 60,
+            up_mbps: 50,
+            down_mbps: 50,
+            fec: FecMode::Auto,
+            shaping: fast_shaping(),
+            outbound_iface: None,
+        },
+        shut.clone(),
+    );
+
+    let sess = tokio::time::timeout(Duration::from_secs(10), rudp.get_or_connect())
+        .await
+        .expect("RUDP handshake timed out over lossy UDP")
+        .unwrap();
+
+    // 1. 2 MiB byte-for-byte echo transfer over 15% loss with mid-transfer UDP port hops.
+    let big: Vec<u8> = (0..(2 * 1024 * 1024))
+        .map(|i| ((i * 31 + 7) % 251) as u8)
+        .collect();
+    let mut s = sess.open_stream(TargetAddr::from_socket_addr(echo_addr)).unwrap();
+    let send_data = big.clone();
+    let writer = tokio::spawn(async move {
+        let mid = send_data.len() / 2;
+        s.write_all(&send_data[..mid]).await.unwrap();
+        s.write_all(&send_data[mid..]).await.unwrap();
+        s.shutdown().await.unwrap();
+        let mut out = Vec::with_capacity(send_data.len());
+        s.read_to_end(&mut out).await.unwrap();
+        out
+    });
+    // Trigger several hops so both proxy_a and proxy_b carry traffic mid-transfer.
+    for _ in 0..8 {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        sess.notify_port_hop();
+    }
+    let got = tokio::time::timeout(Duration::from_secs(45), writer)
+        .await
+        .expect("2 MiB lossy RUDP transfer timed out")
+        .unwrap();
+    assert_eq!(got.len(), big.len());
+    assert_eq!(got, big, "2 MiB payload mismatch over 15% lossy RUDP");
+    for _ in 0..32 {
+        if hits_a.load(Ordering::Relaxed) > 0 && hits_b.load(Ordering::Relaxed) > 0 {
+            break;
+        }
+        sess.notify_port_hop();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    assert!(
+        hits_a.load(Ordering::Relaxed) > 0 && hits_b.load(Ordering::Relaxed) > 0,
+        "expected hops across both ports: a={} b={}",
+        hits_a.load(Ordering::Relaxed),
+        hits_b.load(Ordering::Relaxed)
+    );
+
+    // 2. 4 concurrent streams completing independently without deadlock.
+    let mut handles = Vec::new();
+    for i in 0..4u8 {
+        let sess_c = Arc::clone(&sess);
+        let data: Vec<u8> = (0..(128 * 1024))
+            .map(|j| ((j + i as usize * 17) % 251) as u8)
+            .collect();
+        handles.push(tokio::spawn(async move {
+            let mut st = sess_c
+                .open_stream(TargetAddr::from_socket_addr(echo_addr))
+                .unwrap();
+            let (mut r, mut w) = tokio::io::split(st);
+            let d2 = data.clone();
+            let wt = tokio::spawn(async move {
+                w.write_all(&d2).await.unwrap();
+                w.shutdown().await.unwrap();
+                w
+            });
+            let mut buf = Vec::with_capacity(data.len());
+            r.read_to_end(&mut buf).await.unwrap();
+            let w = wt.await.unwrap();
+            st = r.unsplit(w);
+            drop(st);
+            assert_eq!(buf, data, "stream {i} mismatch");
+        }));
+    }
+    tokio::time::timeout(Duration::from_secs(30), async {
+        for h in handles {
+            h.await.unwrap();
+        }
+    })
+    .await
+    .expect("concurrent RUDP streams timed out");
+
+    shut.cancel();
+    proxy_cancel.cancel();
+    srv.shutdown().await;
+
+    // 3. SSRF rejection returns STREAM_RESET when allow_private_targets = false.
+    let srv_strict = start_server(
+        ServerConfig {
+            tcp_listen: "127.0.0.1:0".parse().unwrap(),
+            udp_listen: Some("127.0.0.1:0".parse().unwrap()),
+            psk: psk.clone(),
+            camouflage: CamouflageMode::Tls,
+            tls_sni: "www.example.com".into(),
+            fallback_addr: None,
+            max_clock_skew_secs: 60,
+            allow_private_targets: false,
+            max_probe_tasks: 16,
+            max_idle_pool_sessions: 4,
+            pool_idle_timeout_secs: 60,
+            max_mux_sessions: 8,
+            max_rudp_sessions: 32,
+            rudp_max_down_mbps: 200,
+            rudp_max_up_mbps: 100,
+            cipher: CipherPreference::Auto,
+            shaping_profile: Some(ShapingProfile::Fast),
+            shaping: fast_shaping(),
+        },
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    let strict_shut = CancellationToken::new();
+    let strict_rudp = MirageRudpClient::new(
+        RudpClientConfig {
+            server_udp: srv_strict.udp_addr,
+            port_ranges: Vec::new(),
+            hop_interval: Duration::from_secs(30),
+            psk: Arc::clone(&psk_key),
+            cipher_pref: CipherPreference::Auto,
+            max_clock_skew_secs: 60,
+            up_mbps: 20,
+            down_mbps: 20,
+            fec: FecMode::Auto,
+            shaping: fast_shaping(),
+            outbound_iface: None,
+        },
+        strict_shut.clone(),
+    );
+    let mut blocked = strict_rudp
+        .open_stream(TargetAddr::from_socket_addr(echo_addr))
+        .await
+        .unwrap();
+    blocked.write_all(b"blocked").await.unwrap();
+    let mut rbuf = [0u8; 32];
+    let res = tokio::time::timeout(Duration::from_secs(3), blocked.read(&mut rbuf))
+        .await
+        .expect("SSRF STREAM_RESET must arrive promptly");
+    assert!(
+        matches!(res, Ok(0) | Err(_)),
+        "SSRF loopback target must be reset, got {res:?}"
+    );
+    strict_shut.cancel();
+
+    // 4. transport = "auto" falls back cleanly to TCP when UDP is blackholed.
+    let dead_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let dead_port = dead_udp.local_addr().unwrap().port();
+    drop(dead_udp);
+    let srv_auto = start_server(
+        ServerConfig {
+            tcp_listen: "127.0.0.1:0".parse().unwrap(),
+            udp_listen: Some("127.0.0.1:0".parse().unwrap()),
+            psk: psk.clone(),
+            camouflage: CamouflageMode::Tls,
+            tls_sni: "www.example.com".into(),
+            fallback_addr: None,
+            max_clock_skew_secs: 60,
+            allow_private_targets: true,
+            max_probe_tasks: 16,
+            max_idle_pool_sessions: 4,
+            pool_idle_timeout_secs: 60,
+            max_mux_sessions: 8,
+            max_rudp_sessions: 32,
+            rudp_max_down_mbps: 200,
+            rudp_max_up_mbps: 100,
+            cipher: CipherPreference::Auto,
+            shaping_profile: Some(ShapingProfile::Fast),
+            shaping: fast_shaping(),
+        },
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    let auto_shut = CancellationToken::new();
+    let auto_rudp = MirageRudpClient::new(
+        RudpClientConfig {
+            server_udp: format!("127.0.0.1:{dead_port}").parse().unwrap(),
+            port_ranges: Vec::new(),
+            hop_interval: Duration::from_secs(30),
+            psk: Arc::clone(&psk_key),
+            cipher_pref: CipherPreference::Auto,
+            max_clock_skew_secs: 60,
+            up_mbps: 20,
+            down_mbps: 20,
+            fec: FecMode::Auto,
+            shaping: fast_shaping(),
+            outbound_iface: None,
+        },
+        auto_shut.clone(),
+    );
+    let tcp_client = MirageTcpClient::new(
+        srv_auto.tcp_addr,
+        Arc::clone(&psk_key),
+        CamouflageMode::Tls,
+        "www.example.com".into(),
+        fast_shaping(),
+        None,
+    )
+    .with_rudp(auto_rudp, TransportMode::Auto);
+    let (mut cli_io, srv_io) = tokio::io::duplex(16 * 1024);
+    let proxy_task = tokio::spawn(async move {
+        tcp_client
+            .proxy_bidirectional_with_shutdown(
+                srv_io,
+                TargetAddr::from_socket_addr(echo_addr),
+                Some(CancellationToken::new()),
+            )
+            .await
+    });
+    let msg = b"auto-fallback-over-tcp";
+    cli_io.write_all(msg).await.unwrap();
+    cli_io.shutdown().await.unwrap();
+    let mut got_fb = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), cli_io.read_to_end(&mut got_fb))
+        .await
+        .expect("auto fallback to TCP timed out")
+        .unwrap();
+    assert_eq!(got_fb, msg);
+    let _ = proxy_task.await.unwrap();
+    auto_shut.cancel();
+    srv_auto.shutdown().await;
+    srv_strict.shutdown().await;
+}
+
+#[tokio::test]
+async fn rudp_auto_tcp_first_stutter_promotes_to_rudp() {
+    use mirage::config::{FecMode, TransportMode};
+    use mirage::rudp::{AutoTransport, AutoTransportConfig, MirageRudpClient, RudpClientConfig};
+
+    let (echo_addr, _) = spawn_tcp_echo_server().await;
+    let psk = generate_psk().unwrap();
+    let psk_key = Arc::new(decode_psk(&psk).unwrap());
+    let srv = start_server(
+        ServerConfig {
+            tcp_listen: "127.0.0.1:0".parse().unwrap(),
+            udp_listen: Some("127.0.0.1:0".parse().unwrap()),
+            psk: psk.clone(),
+            camouflage: CamouflageMode::Tls,
+            tls_sni: "www.example.com".into(),
+            fallback_addr: None,
+            max_clock_skew_secs: 60,
+            allow_private_targets: true,
+            max_probe_tasks: 16,
+            max_idle_pool_sessions: 4,
+            pool_idle_timeout_secs: 60,
+            max_mux_sessions: 8,
+            max_rudp_sessions: 32,
+            rudp_max_down_mbps: 200,
+            rudp_max_up_mbps: 100,
+            cipher: CipherPreference::Auto,
+            shaping_profile: Some(ShapingProfile::Fast),
+            shaping: fast_shaping(),
+        },
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+
+    // Throttled TCP proxy (~120 KiB/s S->C) forwarding to srv.tcp_addr.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let throttled_addr = listener.local_addr().unwrap();
+    let tcp_hits = Arc::new(AtomicUsize::new(0));
+    let hits_c = Arc::clone(&tcp_hits);
+    let real_tcp = srv.tcp_addr;
+    let proxy_tok = CancellationToken::new();
+    let pt_c = proxy_tok.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = pt_c.cancelled() => break,
+                res = listener.accept() => {
+                    let Ok((cli, _)) = res else { break; };
+                    hits_c.fetch_add(1, Ordering::Relaxed);
+                    tokio::spawn(async move {
+                        let Ok(up) = TcpStream::connect(real_tcp).await else { return; };
+                        let (mut cr, mut cw) = cli.into_split();
+                        let (mut ur, mut uw) = up.into_split();
+                        tokio::spawn(async move {
+                            let _ = tokio::io::copy(&mut cr, &mut uw).await;
+                        });
+                        let mut buf = vec![0u8; 16 * 1024];
+                        while let Ok(n) = ur.read(&mut buf).await {
+                            if n == 0 {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(130)).await;
+                            if cw.write_all(&buf[..n]).await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+                }
+            }
+        }
+    });
+
+    let shut = CancellationToken::new();
+    let rudp = MirageRudpClient::new(
+        RudpClientConfig {
+            server_udp: srv.udp_addr,
+            port_ranges: Vec::new(),
+            hop_interval: Duration::from_secs(30),
+            psk: Arc::clone(&psk_key),
+            cipher_pref: CipherPreference::Auto,
+            max_clock_skew_secs: 60,
+            up_mbps: 50,
+            down_mbps: 50,
+            fec: FecMode::Auto,
+            shaping: fast_shaping(),
+            outbound_iface: None,
+        },
+        shut.clone(),
+    );
+    let auto = Arc::new(AutoTransport::new(AutoTransportConfig {
+        bulk_window_dur: Duration::from_millis(400),
+        bulk_min_bytes: 32 * 1024,
+        bulk_win_min_bytes: 16 * 1024,
+        bulk_win_min_reads: 2,
+        ..Default::default()
+    }));
+    let tcp_client = MirageTcpClient::new(
+        throttled_addr,
+        Arc::clone(&psk_key),
+        CamouflageMode::Tls,
+        "www.example.com".into(),
+        fast_shaping(),
+        None,
+    )
+    .with_auto_transport(Arc::clone(&auto))
+    .with_rudp(Arc::clone(&rudp), TransportMode::Auto);
+
+    assert!(!auto.is_rudp(), "auto mode must start TCP-first");
+
+    // Stream 1 hits throttled TCP and promotes auto -> RUDP.
+    let p1 = vec![0x41u8; 240 * 1024];
+    let (mut c1, s1) = tokio::io::duplex(32 * 1024);
+    let tc1 = Arc::new(tcp_client);
+    let tc_run1 = Arc::clone(&tc1);
+    let task1 = tokio::spawn(async move {
+        tc_run1
+            .proxy_bidirectional_with_shutdown(s1, TargetAddr::from_socket_addr(echo_addr), None)
+            .await
+    });
+    let p1_w = p1.clone();
+    let w1 = tokio::spawn(async move {
+        c1.write_all(&p1_w).await.unwrap();
+        c1.shutdown().await.unwrap();
+        let mut out = Vec::new();
+        c1.read_to_end(&mut out).await.unwrap();
+        out
+    });
+    let got1 = tokio::time::timeout(Duration::from_secs(20), w1)
+        .await
+        .expect("stream 1 timed out")
+        .unwrap();
+    let _ = task1.await.unwrap();
+    assert_eq!(got1, p1);
+    assert!(auto.is_rudp(), "throttled TCP stream 1 must promote to RUDP");
+    let hits_after_1 = tcp_hits.load(Ordering::Relaxed);
+    assert!(hits_after_1 > 0);
+
+    // Stream 2 automatically routes over RUDP without hitting the TCP proxy.
+    let p2 = vec![0x42u8; 256 * 1024];
+    let (mut c2, s2) = tokio::io::duplex(32 * 1024);
+    let tc_run2 = Arc::clone(&tc1);
+    let task2 = tokio::spawn(async move {
+        tc_run2
+            .proxy_bidirectional_with_shutdown(s2, TargetAddr::from_socket_addr(echo_addr), None)
+            .await
+    });
+    let p2_w = p2.clone();
+    let w2 = tokio::spawn(async move {
+        c2.write_all(&p2_w).await.unwrap();
+        c2.shutdown().await.unwrap();
+        let mut out = Vec::new();
+        c2.read_to_end(&mut out).await.unwrap();
+        out
+    });
+    let got2 = tokio::time::timeout(Duration::from_secs(15), w2)
+        .await
+        .expect("stream 2 over RUDP timed out")
+        .unwrap();
+    let _ = task2.await.unwrap();
+    assert_eq!(got2, p2);
+    assert_eq!(
+        tcp_hits.load(Ordering::Relaxed),
+        hits_after_1,
+        "stream 2 must bypass TCP proxy after RUDP promotion"
+    );
+
+    proxy_tok.cancel();
+    shut.cancel();
+    srv.shutdown().await;
 }

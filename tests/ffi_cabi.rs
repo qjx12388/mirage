@@ -76,6 +76,9 @@ fn c_abi_end_to_end_and_null_safety() {
                 max_idle_pool_sessions: 16,
                 pool_idle_timeout_secs: 60,
                 max_mux_sessions: 64,
+                max_rudp_sessions: 32,
+                rudp_max_down_mbps: 200,
+                rudp_max_up_mbps: 100,
                 cipher: CipherPreference::Auto,
                 shaping_profile: None,
                 shaping: ShapingConfig {
@@ -236,6 +239,9 @@ fn c_abi_concurrent_stream_and_udp_io() {
                 max_idle_pool_sessions: 16,
                 pool_idle_timeout_secs: 60,
                 max_mux_sessions: 64,
+                max_rudp_sessions: 32,
+                rudp_max_down_mbps: 200,
+                rudp_max_up_mbps: 100,
                 cipher: CipherPreference::Auto,
                 shaping_profile: None,
                 shaping: ShapingConfig {

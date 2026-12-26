@@ -60,6 +60,66 @@ pub enum CipherPreference {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum TransportMode {
+    Tcp,
+    Rudp,
+    #[default]
+    Auto,
+}
+
+impl TransportMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            TransportMode::Tcp => "tcp",
+            TransportMode::Rudp => "rudp",
+            TransportMode::Auto => "auto",
+        }
+    }
+
+    pub fn parse_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "tcp" => Ok(TransportMode::Tcp),
+            "rudp" => Ok(TransportMode::Rudp),
+            "auto" | "" => Ok(TransportMode::Auto),
+            other => Err(MirageError::Config(format!(
+                "invalid transport mode: {other} (expected tcp, rudp, or auto)"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FecMode {
+    #[default]
+    Auto,
+    On,
+    Off,
+}
+
+impl FecMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            FecMode::Auto => "auto",
+            FecMode::On => "on",
+            FecMode::Off => "off",
+        }
+    }
+
+    pub fn parse_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" | "" => Ok(FecMode::Auto),
+            "on" | "1" | "true" => Ok(FecMode::On),
+            "off" | "0" | "false" => Ok(FecMode::Off),
+            other => Err(MirageError::Config(format!(
+                "invalid fec mode: {other} (expected auto, on, or off)"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ShapingProfile {
     #[default]
     Balanced,
@@ -241,6 +301,12 @@ pub struct ServerConfig {
     pub pool_idle_timeout_secs: u64,
     #[serde(default = "default_max_mux_sessions")]
     pub max_mux_sessions: usize,
+    #[serde(default = "default_max_rudp_sessions")]
+    pub max_rudp_sessions: usize,
+    #[serde(default = "default_rudp_max_down_mbps")]
+    pub rudp_max_down_mbps: u32,
+    #[serde(default = "default_rudp_max_up_mbps")]
+    pub rudp_max_up_mbps: u32,
     #[serde(default)]
     pub cipher: CipherPreference,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -291,6 +357,14 @@ impl ServerConfig {
         }
         if self.max_mux_sessions == 0 {
             return Err(MirageError::Config("max_mux_sessions must be >= 1".into()));
+        }
+        if self.max_rudp_sessions == 0 {
+            return Err(MirageError::Config("max_rudp_sessions must be >= 1".into()));
+        }
+        if self.rudp_max_down_mbps == 0 || self.rudp_max_up_mbps == 0 {
+            return Err(MirageError::Config(
+                "rudp_max_down_mbps and rudp_max_up_mbps must be >= 1".into(),
+            ));
         }
         validate_sni(&self.tls_sni)?;
         self.shaping.validate()?;
@@ -502,6 +576,14 @@ pub struct ClientConfig {
     pub tls_sni: String,
     #[serde(default)]
     pub udp_mode: UdpMode,
+    #[serde(default)]
+    pub transport: TransportMode,
+    #[serde(default = "default_up_mbps")]
+    pub up_mbps: u32,
+    #[serde(default = "default_down_mbps")]
+    pub down_mbps: u32,
+    #[serde(default)]
+    pub fec: FecMode,
     #[serde(default = "default_max_clock_skew")]
     pub max_clock_skew_secs: u64,
     #[serde(default)]
@@ -605,6 +687,12 @@ impl ClientConfig {
         }
         self.pool.validate()?;
         self.mux.validate()?;
+        if self.up_mbps == 0 || self.up_mbps > 10_000 || self.down_mbps == 0 || self.down_mbps > 10_000
+        {
+            return Err(MirageError::Config(
+                "up_mbps and down_mbps must be in [1, 10000]".into(),
+            ));
+        }
         self.shaping.validate()?;
         self.effective_shaping().validate()?;
         Ok(())
@@ -633,6 +721,26 @@ fn default_pool_idle_timeout_secs() -> u64 {
 
 fn default_max_mux_sessions() -> usize {
     64
+}
+
+fn default_max_rudp_sessions() -> usize {
+    32
+}
+
+fn default_rudp_max_down_mbps() -> u32 {
+    200
+}
+
+fn default_rudp_max_up_mbps() -> u32 {
+    100
+}
+
+fn default_up_mbps() -> u32 {
+    20
+}
+
+fn default_down_mbps() -> u32 {
+    50
 }
 
 pub fn validate_sni(sni: &str) -> Result<()> {
@@ -849,6 +957,10 @@ mod tests {
             camouflage: CamouflageMode::Tls,
             tls_sni: "www.example.com".into(),
             udp_mode: UdpMode::Auto,
+            transport: TransportMode::Tcp,
+            up_mbps: 20,
+            down_mbps: 50,
+            fec: FecMode::Auto,
             max_clock_skew_secs: 60,
             cipher: CipherPreference::Auto,
             shaping_profile: None,
@@ -1021,6 +1133,10 @@ mod tests {
             camouflage: CamouflageMode::Tls,
             tls_sni: "www.example.com".into(),
             udp_mode: UdpMode::Auto,
+            transport: TransportMode::Tcp,
+            up_mbps: 20,
+            down_mbps: 50,
+            fec: FecMode::Auto,
             max_clock_skew_secs: 60,
             cipher: CipherPreference::Auto,
             shaping_profile: None,
@@ -1050,5 +1166,8 @@ mod tests {
         cfg.multi_port = Some(false);
         assert!(cfg.validate().is_ok());
         assert!(!cfg.multi_port_enabled());
+        assert_eq!(TransportMode::default(), TransportMode::Auto);
+        assert_eq!(TransportMode::parse_str("").unwrap(), TransportMode::Auto);
+        assert_eq!(TransportMode::parse_str("tcp").unwrap(), TransportMode::Tcp);
     }
 }

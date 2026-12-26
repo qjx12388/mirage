@@ -17,6 +17,7 @@ use crate::protocol::{
     encode_udp_datagram_into,
 };
 use crate::replay::{ReplayCache, SlidingWindow, unix_now};
+use crate::rudp::{MAX_RUDP_WIRE, ServerRudpManager};
 use crate::server::tcp::resolve_and_check_target;
 
 const MAX_UDP_SESSIONS: usize = 4096;
@@ -209,6 +210,11 @@ pub async fn run_udp_server(
 ) {
     let sessions: Arc<Mutex<HashMap<u64, ServerUdpSession>>> = Arc::new(Mutex::new(HashMap::new()));
     let udp_cache = Arc::new(UdpEpochCipherCache::new((*psk).clone()));
+    let mut rudp_mgr = ServerRudpManager::new(
+        cfg.max_rudp_sessions,
+        cfg.rudp_max_down_mbps,
+        cfg.rudp_max_up_mbps,
+    );
     let dns_sem = Arc::new(Semaphore::new(MAX_UDP_DNS_TASKS));
     let mut buf = vec![0u8; 65535];
     let mut decode_scratch = Vec::new();
@@ -227,6 +233,8 @@ pub async fn run_udp_server(
                     }
                     active
                 });
+                drop(map);
+                rudp_mgr.evict();
             }
             res = socket.recv_from(&mut buf) => {
                 let (first_n, first_peer) = match res {
@@ -239,6 +247,17 @@ pub async fn run_udp_server(
                 let mut cur = Some((first_n, first_peer));
                 for burst in 0..=UDP_BURST_DRAIN_LIMIT {
                     let Some((n, peer)) = cur.take() else { break };
+                    // O(1) fast-path for active Mirage v2.2 RUDP sessions (zero XAES envelope overhead).
+                    if (32..=MAX_RUDP_WIRE).contains(&n) {
+                        let cid = u64::from_be_bytes(buf[0..8].try_into().expect("8 bytes"));
+                        if let Some(entry) = rudp_mgr.sessions.get(&cid) {
+                            let _ = entry.tx.try_send((buf[..n].to_vec(), peer));
+                            if burst < UDP_BURST_DRAIN_LIMIT {
+                                cur = socket.try_recv_from(&mut buf).ok();
+                            }
+                            continue;
+                        }
+                    }
                     let now = unix_now();
                     if let Ok((nonce, pkt)) = decode_udp_datagram_into(
                         &udp_cache,
@@ -247,11 +266,29 @@ pub async fn run_udp_server(
                         cfg.max_clock_skew_secs,
                         &mut decode_scratch,
                     )
-                        && (pkt.direction == UDP_DIR_C2S || pkt.direction == UDP_DIR_CHAFF)
+                        && (pkt.direction == crate::protocol::UDP_DIR_RUDP_INIT
+                            || pkt.direction == UDP_DIR_C2S
+                            || pkt.direction == UDP_DIR_CHAFF)
                         && replay_cache.check_and_insert(nonce)
                         && pkt.direction != UDP_DIR_CHAFF
                     {
-                        if matches!(pkt.addr, TargetAddr::Domain(_, _)) {
+                        if pkt.direction == crate::protocol::UDP_DIR_RUDP_INIT {
+                            rudp_mgr
+                                .handle_init(
+                                    nonce,
+                                    pkt.seq,
+                                    &pkt.payload,
+                                    peer,
+                                    Arc::clone(&socket),
+                                    Arc::clone(&psk),
+                                    Arc::clone(&udp_cache),
+                                    cfg.cipher,
+                                    cfg.allow_private_targets,
+                                    cfg.effective_shaping(),
+                                    shutdown.clone(),
+                                )
+                                .await;
+                        } else if matches!(pkt.addr, TargetAddr::Domain(_, _)) {
                             if let Ok(permit) = Arc::clone(&dns_sem).try_acquire_owned() {
                                 let socket = Arc::clone(&socket);
                                 let sessions = Arc::clone(&sessions);
@@ -285,6 +322,9 @@ pub async fn run_udp_server(
         }
     }
 
+    for (_, e) in rudp_mgr.sessions.drain() {
+        e.shutdown.cancel();
+    }
     let mut map = sessions.lock().await;
     for (_, s) in map.drain() {
         s.abort_tasks();
@@ -326,6 +366,9 @@ mod tests {
             max_idle_pool_sessions: 8,
             pool_idle_timeout_secs: 60,
             max_mux_sessions: 64,
+            max_rudp_sessions: 32,
+            rudp_max_down_mbps: 200,
+            rudp_max_up_mbps: 100,
             cipher: CipherPreference::Auto,
             shaping_profile: None,
             shaping: ShapingConfig::default(),

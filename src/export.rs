@@ -1,7 +1,7 @@
 use serde_json::json;
 
 use crate::Result;
-use crate::config::{ClientConfig, UdpMode};
+use crate::config::{ClientConfig, TransportMode, UdpMode};
 use crate::uri::MirageUri;
 
 pub fn export_uri(cfg: &ClientConfig) -> Result<String> {
@@ -42,6 +42,18 @@ pub fn export_sing_box(cfg: &ClientConfig) -> Result<String> {
         ob.insert("mux_max_streams".into(), json!(cfg.mux.max_streams));
         ob.insert("mux_max_lifetime".into(), json!(cfg.mux.max_lifetime_secs));
     }
+    if cfg.transport == TransportMode::Tcp {
+        ob.insert("transport".into(), json!("tcp"));
+    } else if cfg.transport == TransportMode::Rudp
+        || cfg.up_mbps != 20
+        || cfg.down_mbps != 50
+        || cfg.fec != crate::config::FecMode::Auto
+    {
+        ob.insert("transport".into(), json!(cfg.transport.as_str()));
+        ob.insert("up_mbps".into(), json!(cfg.up_mbps));
+        ob.insert("down_mbps".into(), json!(cfg.down_mbps));
+        ob.insert("fec".into(), json!(cfg.fec.as_str()));
+    }
     let doc = json!({ "outbounds": [ob] });
     Ok(serde_json::to_string_pretty(&doc).expect("valid JSON"))
 }
@@ -73,6 +85,18 @@ pub fn export_mihomo(cfg: &ClientConfig) -> Result<String> {
             "    mux-max-lifetime: {}\n",
             cfg.mux.max_lifetime_secs
         ));
+    }
+    if cfg.transport == TransportMode::Tcp {
+        extra.push_str("    transport: tcp\n");
+    } else if cfg.transport == TransportMode::Rudp
+        || cfg.up_mbps != 20
+        || cfg.down_mbps != 50
+        || cfg.fec != crate::config::FecMode::Auto
+    {
+        extra.push_str(&format!("    transport: {}\n", cfg.transport.as_str()));
+        extra.push_str(&format!("    up-mbps: {}\n", cfg.up_mbps));
+        extra.push_str(&format!("    down-mbps: {}\n", cfg.down_mbps));
+        extra.push_str(&format!("    fec: {}\n", cfg.fec.as_str()));
     }
     Ok(format!(
         "# Native Mihomo (Clash.Meta) outbound using sdk/go/adapters/mihomo\n\
@@ -131,6 +155,18 @@ pub fn export_xray(cfg: &ClientConfig) -> Result<String> {
         settings.insert("muxMaxStreams".into(), json!(cfg.mux.max_streams));
         settings.insert("muxMaxLifetime".into(), json!(cfg.mux.max_lifetime_secs));
     }
+    if cfg.transport == TransportMode::Tcp {
+        settings.insert("transport".into(), json!("tcp"));
+    } else if cfg.transport == TransportMode::Rudp
+        || cfg.up_mbps != 20
+        || cfg.down_mbps != 50
+        || cfg.fec != crate::config::FecMode::Auto
+    {
+        settings.insert("transport".into(), json!(cfg.transport.as_str()));
+        settings.insert("upMbps".into(), json!(cfg.up_mbps));
+        settings.insert("downMbps".into(), json!(cfg.down_mbps));
+        settings.insert("fec".into(), json!(cfg.fec.as_str()));
+    }
     let doc = json!({
         "outbounds": [
             {
@@ -172,6 +208,10 @@ mod tests {
             camouflage: CamouflageMode::Printable,
             tls_sni: "cdn.example.org".into(),
             udp_mode: UdpMode::OverTcp,
+            transport: TransportMode::Auto,
+            up_mbps: 20,
+            down_mbps: 50,
+            fec: crate::config::FecMode::Auto,
             max_clock_skew_secs: 60,
             cipher: CipherPreference::Auto,
             shaping_profile: None,
@@ -201,6 +241,13 @@ mod tests {
         assert!(s.get("hopInterval").is_none());
         assert!(s.get("shaping").is_none());
         assert!(s.get("muxConns").is_none());
+        assert!(s.get("transport").is_none());
+
+        let mut tcp_only = cfg.clone();
+        tcp_only.transport = TransportMode::Tcp;
+        let xr_tcp: serde_json::Value = serde_json::from_str(&export_xray(&tcp_only).unwrap()).unwrap();
+        assert_eq!(xr_tcp["outbounds"][0]["settings"]["transport"], "tcp");
+        assert!(xr_tcp["outbounds"][0]["settings"].get("upMbps").is_none());
 
         let mut hopping = cfg;
         hopping.multi_port = Some(false);

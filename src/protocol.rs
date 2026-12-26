@@ -151,6 +151,8 @@ pub const UDP_EPOCH_SECS: u64 = 3600;
 pub const UDP_DIR_C2S: u8 = 0x01;
 pub const UDP_DIR_S2C: u8 = 0x02;
 pub const UDP_DIR_CHAFF: u8 = 0x03;
+pub const UDP_DIR_RUDP_INIT: u8 = 0x10;
+pub const UDP_DIR_RUDP_ACCEPT: u8 = 0x11;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum TargetAddr {
@@ -2477,7 +2479,12 @@ fn parse_udp_plaintext(
         return Err(MirageError::AuthFailed);
     }
     let direction = pt[0];
-    if direction != UDP_DIR_C2S && direction != UDP_DIR_S2C && direction != UDP_DIR_CHAFF {
+    if direction != UDP_DIR_C2S
+        && direction != UDP_DIR_S2C
+        && direction != UDP_DIR_CHAFF
+        && direction != UDP_DIR_RUDP_INIT
+        && direction != UDP_DIR_RUDP_ACCEPT
+    {
         return Err(MirageError::AuthFailed);
     }
     let session_id = u64::from_be_bytes(pt[1..9].try_into().expect("8 bytes"));
