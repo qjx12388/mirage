@@ -36,12 +36,6 @@ jobs:
           - name: linux-arm64
             os: ubuntu-latest
             target: aarch64-unknown-linux-musl
-          - name: darwin-arm64
-            os: macos-latest
-            target: aarch64-apple-darwin
-          - name: darwin-amd64
-            os: macos-latest
-            target: x86_64-apple-darwin
           - name: windows-amd64
             os: windows-latest
             target: x86_64-pc-windows-msvc
@@ -89,36 +83,6 @@ jobs:
           echo "${HASH}  mirage-${TAG}-${PKG}/mirage" > "dist/bin-sums/mirage-${PKG}.sha256"
           tar -C staging -czf "dist/mirage-${TAG}-${PKG}.tar.gz" "mirage-${TAG}-${PKG}"
 
-      - name: Build and package (macOS)
-        if: runner.os == 'macOS'
-        shell: bash
-        env:
-          TARGET: ${{ matrix.target }}
-          PKG: ${{ matrix.name }}
-          TAG: ${{ steps.meta.outputs.tag }}
-        run: |
-          set -euo pipefail
-          cargo build --release --target "$TARGET"
-          install_name_tool -id @rpath/libmirage.dylib "target/${TARGET}/release/libmirage.dylib"
-          codesign -f -s - "target/${TARGET}/release/mirage" "target/${TARGET}/release/libmirage.dylib"
-          codesign -v --strict "target/${TARGET}/release/mirage" "target/${TARGET}/release/libmirage.dylib"
-
-          STAGE="staging/mirage-${TAG}-${PKG}"
-          mkdir -p "$STAGE/include" "$STAGE/examples" "$STAGE/scripts" dist/bin-sums
-          cp "target/${TARGET}/release/mirage" "$STAGE/mirage"
-          cp "target/${TARGET}/release/libmirage.dylib" "$STAGE/libmirage.dylib"
-          cp "target/${TARGET}/release/libmirage.a" "$STAGE/libmirage.a"
-          cp include/mirage.h "$STAGE/include/mirage.h"
-          cp examples/*.toml "$STAGE/examples/"
-          cp scripts/route-macos.sh "$STAGE/scripts/"
-          cp README.md "$STAGE/"
-          [[ -f LICENSE ]] && cp LICENSE "$STAGE/" || true
-          chmod 755 "$STAGE/mirage" "$STAGE/scripts/route-macos.sh"
-
-          HASH="$(shasum -a 256 "$STAGE/mirage" | awk '{print $1}')"
-          echo "${HASH}  mirage-${TAG}-${PKG}/mirage" > "dist/bin-sums/mirage-${PKG}.sha256"
-          tar -C staging -czf "dist/mirage-${TAG}-${PKG}.tar.gz" "mirage-${TAG}-${PKG}"
-
       - name: Build and package (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -152,16 +116,8 @@ jobs:
           if-no-files-found: error
 
   libmirage-mobile:
-    name: libmirage-${{ matrix.platform }}
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - platform: ios
-            os: macos-latest
-          - platform: android
-            os: ubuntu-latest
+    name: libmirage-android
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
@@ -174,25 +130,9 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.platform == 'ios' && 'aarch64-apple-ios,aarch64-apple-ios-sim' || 'aarch64-linux-android,x86_64-linux-android' }}
-
-      - name: Build iOS XCFramework
-        if: matrix.platform == 'ios'
-        env:
-          TAG: ${{ steps.meta.outputs.tag }}
-        run: |
-          set -euo pipefail
-          cargo rustc --release --target aarch64-apple-ios --lib -- --crate-type staticlib
-          cargo rustc --release --target aarch64-apple-ios-sim --lib -- --crate-type staticlib
-          mkdir -p staging dist
-          xcodebuild -create-xcframework \
-            -library target/aarch64-apple-ios/release/libmirage.a -headers include \
-            -library target/aarch64-apple-ios-sim/release/libmirage.a -headers include \
-            -output staging/libmirage.xcframework
-          (cd staging && zip -r "../dist/libmirage-${TAG}-ios-xcframework.zip" libmirage.xcframework)
+          targets: aarch64-linux-android,x86_64-linux-android
 
       - name: Build Android JNI libraries
-        if: matrix.platform == 'android'
         env:
           TAG: ${{ steps.meta.outputs.tag }}
         run: |
@@ -220,7 +160,7 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: dist-libmirage-${{ matrix.platform }}
+          name: dist-libmirage-android
           path: dist/
           if-no-files-found: error
 
@@ -231,9 +171,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - group: darwin
-            os: macos-latest
-            targets: "darwin/arm64 darwin/amd64"
           - group: cross
             os: ubuntu-latest
             targets: "linux/amd64 linux/arm64 windows/amd64 windows/arm64 android/arm64"
@@ -309,9 +246,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - group: darwin
-            os: macos-latest
-            targets: "darwin/arm64 darwin/amd64"
           - group: cross
             os: ubuntu-latest
             targets: "linux/amd64 linux/arm64 windows/amd64 windows/arm64 android/arm64"
@@ -389,9 +323,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - group: darwin
-            os: macos-latest
-            targets: "darwin/arm64 darwin/amd64"
           - group: cross
             os: ubuntu-latest
             targets: "linux/amd64 linux/arm64 windows/amd64 windows/arm64 android/arm64"
@@ -520,6 +451,193 @@ jobs:
           path: dist/
           if-no-files-found: error
 
+  macos-release:
+    name: macos-release
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin,aarch64-apple-ios,aarch64-apple-ios-sim
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.x'
+
+      - name: Determine tag
+        id: meta
+        shell: bash
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Build and package Mirage (macOS arm64 & amd64)
+        shell: bash
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          for entry in "darwin-arm64:aarch64-apple-darwin" "darwin-amd64:x86_64-apple-darwin"; do
+            PKG="${entry%%:*}"
+            TARGET="${entry#*:}"
+            cargo build --release --target "$TARGET"
+            install_name_tool -id @rpath/libmirage.dylib "target/${TARGET}/release/libmirage.dylib"
+            codesign -f -s - "target/${TARGET}/release/mirage" "target/${TARGET}/release/libmirage.dylib"
+            codesign -v --strict "target/${TARGET}/release/mirage" "target/${TARGET}/release/libmirage.dylib"
+
+            STAGE="staging/mirage-${TAG}-${PKG}"
+            mkdir -p "$STAGE/include" "$STAGE/examples" "$STAGE/scripts" dist/bin-sums
+            cp "target/${TARGET}/release/mirage" "$STAGE/mirage"
+            cp "target/${TARGET}/release/libmirage.dylib" "$STAGE/libmirage.dylib"
+            cp "target/${TARGET}/release/libmirage.a" "$STAGE/libmirage.a"
+            cp include/mirage.h "$STAGE/include/mirage.h"
+            cp examples/*.toml "$STAGE/examples/"
+            cp scripts/route-macos.sh "$STAGE/scripts/"
+            cp README.md "$STAGE/"
+            [[ -f LICENSE ]] && cp LICENSE "$STAGE/" || true
+            chmod 755 "$STAGE/mirage" "$STAGE/scripts/route-macos.sh"
+
+            HASH="$(shasum -a 256 "$STAGE/mirage" | awk '{print $1}')"
+            echo "${HASH}  mirage-${TAG}-${PKG}/mirage" > "dist/bin-sums/mirage-${PKG}.sha256"
+            tar -C staging -czf "dist/mirage-${TAG}-${PKG}.tar.gz" "mirage-${TAG}-${PKG}"
+          done
+
+      - name: Build iOS XCFramework
+        shell: bash
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          cargo rustc --release --target aarch64-apple-ios --lib -- --crate-type staticlib
+          cargo rustc --release --target aarch64-apple-ios-sim --lib -- --crate-type staticlib
+          mkdir -p staging dist
+          xcodebuild -create-xcframework \
+            -library target/aarch64-apple-ios/release/libmirage.a -headers include \
+            -library target/aarch64-apple-ios-sim/release/libmirage.a -headers include \
+            -output staging/libmirage.xcframework
+          (cd staging && zip -r "../dist/libmirage-${TAG}-ios-xcframework.zip" libmirage.xcframework)
+          rm -rf target
+
+      - name: Build and package Mihomo (macOS arm64 & amd64)
+        shell: bash
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          REPO="$PWD"
+          mkdir -p /tmp/mihomo dist/bin-sums staging
+          git -C /tmp/mihomo init -q
+          git -C /tmp/mihomo remote add origin https://github.com/MetaCubeX/mihomo.git
+          git -C /tmp/mihomo fetch --depth 1 origin "$MIHOMO_COMMIT"
+          git -C /tmp/mihomo checkout -q FETCH_HEAD
+
+          bash "$REPO/integrations/mihomo/apply.sh" /tmp/mihomo --mirage-go-dir "$REPO/sdk/go" --tidy
+
+          for pair in darwin/arm64 darwin/amd64; do
+            OS="${pair%/*}"
+            ARCH="${pair#*/}"
+            BIN="mihomo"
+            PKG="mihomo-mirage-${TAG}-${OS}-${ARCH}"
+            mkdir -p "staging/${PKG}"
+            (
+              cd /tmp/mihomo
+              CGO_ENABLED=0 GOOS="$OS" GOARCH="$ARCH" go build \
+                -tags with_gvisor \
+                -trimpath \
+                -ldflags="-s -w -buildid=" \
+                -o "$REPO/staging/${PKG}/${BIN}" .
+            )
+            codesign -f -s - "staging/${PKG}/${BIN}"
+            codesign -v --strict "staging/${PKG}/${BIN}"
+            HASH="$(shasum -a 256 "staging/${PKG}/${BIN}" | awk '{print $1}')"
+            echo "${HASH}  ${PKG}/${BIN}" > "dist/bin-sums/mihomo-mirage-${OS}-${ARCH}.sha256"
+            tar -C staging -czf "dist/${PKG}.tar.gz" "${PKG}"
+          done
+          rm -rf /tmp/mihomo
+
+      - name: Build and package sing-box (macOS arm64 & amd64)
+        shell: bash
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          REPO="$PWD"
+          mkdir -p /tmp/sing-box dist/bin-sums staging
+          git -C /tmp/sing-box init -q
+          git -C /tmp/sing-box remote add origin https://github.com/SagerNet/sing-box.git
+          git -C /tmp/sing-box fetch --depth 1 origin "$SINGBOX_COMMIT"
+          git -C /tmp/sing-box checkout -q FETCH_HEAD
+
+          bash "$REPO/integrations/singbox/apply.sh" /tmp/sing-box "$REPO/sdk/go"
+          (cd /tmp/sing-box && go mod edit -require=lukechampine.com/blake3@v1.4.0)
+
+          SB_TAGS="with_gvisor,with_quic,with_dhcp,with_wireguard,with_utls,with_acme,with_clash_api"
+          for pair in darwin/arm64 darwin/amd64; do
+            OS="${pair%/*}"
+            ARCH="${pair#*/}"
+            BIN="sing-box"
+            PKG="sing-box-mirage-${TAG}-${OS}-${ARCH}"
+            mkdir -p "staging/${PKG}"
+            (
+              cd /tmp/sing-box
+              CGO_ENABLED=0 GOOS="$OS" GOARCH="$ARCH" go build -mod=mod \
+                -tags "$SB_TAGS" \
+                -trimpath \
+                -ldflags="-s -w -buildid=" \
+                -o "$REPO/staging/${PKG}/${BIN}" ./cmd/sing-box
+            )
+            codesign -f -s - "staging/${PKG}/${BIN}"
+            codesign -v --strict "staging/${PKG}/${BIN}"
+            HASH="$(shasum -a 256 "staging/${PKG}/${BIN}" | awk '{print $1}')"
+            echo "${HASH}  ${PKG}/${BIN}" > "dist/bin-sums/sing-box-mirage-${OS}-${ARCH}.sha256"
+            tar -C staging -czf "dist/${PKG}.tar.gz" "${PKG}"
+          done
+          rm -rf /tmp/sing-box
+
+      - name: Build and package Xray-core (macOS arm64 & amd64)
+        shell: bash
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          REPO="$PWD"
+          mkdir -p /tmp/xray dist/bin-sums staging
+          git -C /tmp/xray init -q
+          git -C /tmp/xray remote add origin https://github.com/XTLS/Xray-core.git
+          git -C /tmp/xray fetch --depth 1 origin "$XRAY_COMMIT"
+          git -C /tmp/xray checkout -q FETCH_HEAD
+
+          bash "$REPO/integrations/xray/apply.sh" /tmp/xray "$REPO/sdk/go"
+          (cd /tmp/xray && go mod tidy)
+
+          for pair in darwin/arm64 darwin/amd64; do
+            OS="${pair%/*}"
+            ARCH="${pair#*/}"
+            BIN="xray"
+            PKG="xray-mirage-${TAG}-${OS}-${ARCH}"
+            mkdir -p "staging/${PKG}"
+            (
+              cd /tmp/xray
+              CGO_ENABLED=0 GOOS="$OS" GOARCH="$ARCH" go build \
+                -trimpath \
+                -ldflags="-s -w -buildid= -checklinkname=0" \
+                -o "$REPO/staging/${PKG}/${BIN}" ./main
+            )
+            codesign -f -s - "staging/${PKG}/${BIN}"
+            codesign -v --strict "staging/${PKG}/${BIN}"
+            HASH="$(shasum -a 256 "staging/${PKG}/${BIN}" | awk '{print $1}')"
+            echo "${HASH}  ${PKG}/${BIN}" > "dist/bin-sums/xray-mirage-${OS}-${ARCH}.sha256"
+            tar -C staging -czf "dist/${PKG}.tar.gz" "${PKG}"
+          done
+          rm -rf /tmp/xray
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-macos-release
+          path: dist/
+          if-no-files-found: error
+
   publish:
     name: Publish GitHub Release
     runs-on: ubuntu-latest
@@ -530,6 +648,7 @@ jobs:
       - singbox-mirage
       - xray-mirage
       - v2rayng-android-aar
+      - macos-release
     permissions:
       contents: write
     steps:
