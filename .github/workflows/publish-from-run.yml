@@ -1,0 +1,95 @@
+name: Publish Release From Run
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Source Release workflow run ID
+        required: true
+        type: string
+      tag:
+        description: Release tag to publish (e.g. v2.2)
+        required: true
+        type: string
+
+permissions:
+  actions: read
+  contents: write
+
+env:
+  MIHOMO_COMMIT: d3dadabf36a8bc9b957f3b023e2b41d47cc17cd0
+  SINGBOX_COMMIT: 744473e946427f6558e5c8a8422d51bc171f06a8
+  XRAY_COMMIT: cb0b20ee851d7fd68a903756b0c6ae3cd6486349
+  ANDROID_XRAY_COMMIT: 00e805b705cbdb1bd935450e62bdf56558241e3c
+
+jobs:
+  publish:
+    name: Publish GitHub Release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: ${{ inputs.run_id }}
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          path: release-assets
+          merge-multiple: true
+
+      - name: Consolidate checksums and publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [[ -d release-assets/bin-sums ]]; then
+            sort release-assets/bin-sums/*.sha256 > release-assets/BINARY_SHA256SUMS.txt
+            rm -rf release-assets/bin-sums
+          fi
+          (cd release-assets && sha256sum $(ls -1 | grep -v '^SHA256SUMS.txt$' | sort) > SHA256SUMS.txt)
+
+          BIN_SUM_LINES="$(wc -l < release-assets/BINARY_SHA256SUMS.txt)"
+          TOTAL_FILES="$(ls -1 release-assets | wc -l)"
+          echo "BINARY_SHA256SUMS.txt lines: ${BIN_SUM_LINES}, total assets: ${TOTAL_FILES}"
+          test "$BIN_SUM_LINES" -eq 26
+          test "$TOTAL_FILES" -eq 31
+
+          if [[ "$TAG" == "v2.2" ]]; then
+            SUMMARY="Multi-platform release of Mirage v2.2 (\`transport = auto\` default TCP-first stutter detection with automatic RUDP promotion/failover/cool-down, Delay-Guarded Brutal CC, QUIC-style SACK + PTO, Adaptive XOR FEC, and seamless UDP port hopping) alongside v2/v2.1 (\`FLAG_MUX = 0x04\`, 4 MiB per-stream window, shaping presets, warm TCP pool with replay guard, hedged dial, and configurable TCP/UDP port rotation) plus patched third-party client cores."
+          else
+            SUMMARY="Multi-platform release of Mirage ${TAG} (low-latency RUDP: \`2 × MTU\` burst smoothing, paced FEC & proactive control/tail duplication, 2-window rolling \`min_rtt\`, \`min_rtt\`-based \`cwnd\`, \`STREAM_OPEN\` & interactive-first stream priority, and RFC 9002 time-based loss detection) alongside v2.2 (\`transport = auto\` default TCP-first stutter detection with automatic RUDP promotion/failover/cool-down, Delay-Guarded Brutal CC, QUIC-style SACK + PTO, Adaptive XOR FEC, and seamless UDP port hopping), v2/v2.1 (\`FLAG_MUX = 0x04\`, 4 MiB per-stream window, shaping presets, warm TCP pool with replay guard, hedged dial, and configurable TCP/UDP port rotation), and patched third-party client cores."
+          fi
+
+          cat > notes.md <<EOF
+          ## Mirage ${TAG}
+
+          ${SUMMARY}
+
+          ### Included Packages
+
+          | Target / Client | Packages | Notes |
+          | :--- | :--- | :--- |
+          | **Mirage CLI / Server / TUN + C-ABI** | \`mirage-${TAG}-{linux-amd64,linux-arm64,darwin-arm64,darwin-amd64}.tar.gz\`, \`mirage-${TAG}-windows-amd64.zip\` | Linux binaries are static musl (\`--features pure-blake3\`). Includes \`libmirage\` + \`include/mirage.h\`, examples, and route scripts. |
+          | **libmirage Mobile SDK** | \`libmirage-${TAG}-ios-xcframework.zip\`, \`libmirage-${TAG}-android-jni.tar.gz\` | iOS device+sim XCFramework and Android \`arm64-v8a\`/\`x86_64\` JNI \`.so\` + static \`.a\`. |
+          | **Clash Verge Rev / Mihomo (\`Meta\`)** | \`mihomo-mirage-${TAG}-{darwin,linux,windows,android}-*.{tar.gz,zip}\` | Built against \`MetaCubeX/mihomo\` \`${MIHOMO_COMMIT}\` (\`-tags with_gvisor\`). On Clash Verge Rev Service Mode, stage the raw binary SHA-256 from \`BINARY_SHA256SUMS.txt\` via \`clash-verge-service-install --install-core ... --sha256 <HASH>\`. |
+          | **v2rayN / sing-box** | \`sing-box-mirage-${TAG}-{darwin,linux,windows,android}-*.{tar.gz,zip}\` | Built against \`SagerNet/sing-box\` \`${SINGBOX_COMMIT}\`. Drop into v2rayN \`bin/sing_box/sing-box[.exe]\`. |
+          | **v2rayN / Xray-core** | \`xray-mirage-${TAG}-{darwin,linux,windows,android}-*.{tar.gz,zip}\` | Built against \`XTLS/Xray-core\` \`${XRAY_COMMIT}\` (\`v26.12.22\`). Drop into v2rayN \`bin/xray/xray[.exe]\`. |
+          | **v2rayNG (Android)** | \`v2rayNG-libv2ray-mirage-${TAG}-android.aar\` | Built via \`AndroidLibXrayLite\` \`${ANDROID_XRAY_COMMIT}\` + patched Xray-core. Use \`CUSTOM\` full JSON config in v2rayNG. |
+
+          ### Checksums
+          - \`SHA256SUMS.txt\`: digests of all release archives and \`.aar\`.
+          - \`BINARY_SHA256SUMS.txt\`: digests of extracted executables (for Clash Verge Rev Service Mode verification).
+
+          ### Notes on Other Clients
+          - **FlClash**: current FlClash HEAD uses the Rust Concord core rather than Go \`mihomo\`; see \`docs/integrations/mihomo.md\`.
+          - **Hiddify**: uses forked \`hiddify-sing-box\` and \`ray2sing\` submodules; see \`docs/integrations/singbox.md\`.
+          EOF
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber
+            gh release edit "$TAG" --title "Mirage ${TAG}" --notes-file notes.md
+          else
+            gh release create "$TAG" release-assets/* --title "Mirage ${TAG}" --notes-file notes.md
+          fi
