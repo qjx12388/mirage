@@ -29,6 +29,14 @@ const (
 	UDPOverTCP UDPMode = "over_tcp"
 )
 
+type TransportMode string
+
+const (
+	TransportTCP  TransportMode = "tcp"
+	TransportRUDP TransportMode = "rudp"
+	TransportAuto TransportMode = "auto"
+)
+
 type CipherPreference string
 
 const (
@@ -207,6 +215,10 @@ type Config struct {
 	Camouflage       CamouflageMode
 	TLSSNI           string
 	UDPMode          UDPMode
+	Transport        TransportMode
+	UpMbps           int
+	DownMbps         int
+	FEC              string
 	Cipher           CipherPreference
 	MaxClockSkewSecs uint64
 	ShapingProfile   string
@@ -358,6 +370,48 @@ func ParseURI(raw string) (*Config, error) {
 		udpPort = uint16(up)
 	}
 
+	var transport TransportMode
+	if v := q.Get("transport"); v != "" {
+		switch strings.ToLower(strings.TrimSpace(v)) {
+		case "tcp":
+			transport = TransportTCP
+		case "rudp":
+			transport = TransportRUDP
+		case "auto":
+			transport = TransportAuto
+		default:
+			return nil, fmt.Errorf("mirage: invalid transport %q (expected tcp, rudp, or auto)", v)
+		}
+	}
+
+	var upMbps int
+	if v := q.Get("up"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 0 || n > 10000 {
+			return nil, fmt.Errorf("mirage: invalid up %q (must be in [0, 10000])", v)
+		}
+		upMbps = n
+	}
+
+	var downMbps int
+	if v := q.Get("down"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 0 || n > 10000 {
+			return nil, fmt.Errorf("mirage: invalid down %q (must be in [0, 10000])", v)
+		}
+		downMbps = n
+	}
+
+	var fec string
+	if v := q.Get("fec"); v != "" {
+		switch strings.ToLower(strings.TrimSpace(v)) {
+		case "auto", "on", "off":
+			fec = strings.ToLower(strings.TrimSpace(v))
+		default:
+			return nil, fmt.Errorf("mirage: invalid fec %q (expected auto, on, or off)", v)
+		}
+	}
+
 	cfg := &Config{
 		ServerHost:       host,
 		TCPPort:          uint16(portNum),
@@ -370,6 +424,10 @@ func ParseURI(raw string) (*Config, error) {
 		Camouflage:       camo,
 		TLSSNI:           sni,
 		UDPMode:          udpMode,
+		Transport:        transport,
+		UpMbps:           upMbps,
+		DownMbps:         downMbps,
+		FEC:              fec,
 		MaxClockSkewSecs: 60,
 		Shaping:          DefaultShapingConfig(),
 		Tag:              u.Fragment,
@@ -455,6 +513,22 @@ func (c *Config) Validate() error {
 	default:
 		return fmt.Errorf("mirage: invalid udp mode %q", c.UDPMode)
 	}
+	switch c.Transport {
+	case "", TransportTCP, TransportRUDP, TransportAuto:
+	default:
+		return fmt.Errorf("mirage: invalid transport mode %q", c.Transport)
+	}
+	if c.UpMbps < 0 || c.UpMbps > 10000 {
+		return errors.New("mirage: up_mbps must be in [0, 10000]")
+	}
+	if c.DownMbps < 0 || c.DownMbps > 10000 {
+		return errors.New("mirage: down_mbps must be in [0, 10000]")
+	}
+	switch c.FEC {
+	case "", "auto", "on", "off":
+	default:
+		return fmt.Errorf("mirage: invalid fec mode %q", c.FEC)
+	}
 	switch c.Cipher {
 	case "", CipherAuto, CipherAES256GCM, CipherChaCha20Poly1305:
 	default:
@@ -528,6 +602,27 @@ func (c *Config) EncodeURI() string {
 	}
 	if c.HopInterval > 0 {
 		s += fmt.Sprintf("&hop_interval=%d", int(c.HopInterval/time.Second))
+	}
+	if c.Transport == TransportTCP {
+		s += "&transport=tcp"
+	} else if c.Transport == TransportRUDP ||
+		(c.UpMbps > 0 && c.UpMbps != 20) ||
+		(c.DownMbps > 0 && c.DownMbps != 50) ||
+		(c.FEC != "" && c.FEC != "auto") {
+		t := c.Transport
+		if t == "" {
+			t = TransportAuto
+		}
+		s += "&transport=" + string(t)
+		if c.UpMbps > 0 {
+			s += fmt.Sprintf("&up=%d", c.UpMbps)
+		}
+		if c.DownMbps > 0 {
+			s += fmt.Sprintf("&down=%d", c.DownMbps)
+		}
+		if c.FEC != "" && c.FEC != "auto" {
+			s += "&fec=" + c.FEC
+		}
 	}
 	if c.Tag != "" {
 		s += "#" + url.PathEscape(c.Tag)

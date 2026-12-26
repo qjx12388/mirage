@@ -324,6 +324,8 @@ func readServerInit(r io.Reader, state handshakeState, psk [32]byte, mode Camouf
 type Conn struct {
 	pooled      *pooledConn
 	mux         *muxStream
+	rudp        *rudpStream
+	stutter     *tcpStutterTracker
 	raw         net.Conn
 	mode        CamouflageMode
 	cipherSuite byte
@@ -618,6 +620,9 @@ func (c *Conn) writeFrame(ftype byte, payload []byte) error {
 }
 
 func (c *Conn) Write(p []byte) (int, error) {
+	if c.rudp != nil {
+		return c.rudp.Write(p)
+	}
 	if c.mux != nil {
 		return c.mux.Write(p)
 	}
@@ -825,11 +830,22 @@ func (c *Conn) readFrameLocked() (byte, []byte, bool, error) {
 }
 
 func (c *Conn) Read(p []byte) (int, error) {
+	if c.rudp != nil {
+		return c.rudp.Read(p)
+	}
 	if c.mux != nil {
-		return c.mux.Read(p)
+		n, err := c.mux.Read(p)
+		if n > 0 && c.stutter != nil {
+			c.stutter.onRead(n, time.Now())
+		}
+		return n, err
 	}
 	if c.pooled != nil {
-		return c.pooled.Read(p)
+		n, err := c.pooled.Read(p)
+		if n > 0 && c.stutter != nil {
+			c.stutter.onRead(n, time.Now())
+		}
+		return n, err
 	}
 	c.readMu.Lock()
 	defer c.readMu.Unlock()
@@ -838,6 +854,9 @@ func (c *Conn) Read(p []byte) (int, error) {
 		c.readBuf = c.readBuf[n:]
 		if len(c.readBuf) == 0 {
 			c.readBuf = nil
+		}
+		if n > 0 && c.stutter != nil {
+			c.stutter.onRead(n, time.Now())
 		}
 		return n, nil
 	}
@@ -860,11 +879,17 @@ func (c *Conn) Read(p []byte) (int, error) {
 		if n < len(data) {
 			c.readBuf = append([]byte(nil), data[n:]...)
 		}
+		if n > 0 && c.stutter != nil {
+			c.stutter.onRead(n, time.Now())
+		}
 		return n, nil
 	}
 }
 
 func (c *Conn) CloseWrite() error {
+	if c.rudp != nil {
+		return c.rudp.CloseWrite()
+	}
 	if c.mux != nil {
 		return c.mux.CloseWrite()
 	}
@@ -890,6 +915,9 @@ func (c *Conn) CloseWrite() error {
 }
 
 func (c *Conn) Close() error {
+	if c.rudp != nil {
+		return c.rudp.Close()
+	}
 	if c.mux != nil {
 		return c.mux.Close()
 	}
@@ -900,6 +928,9 @@ func (c *Conn) Close() error {
 }
 
 func (c *Conn) LocalAddr() net.Addr {
+	if c.rudp != nil {
+		return c.rudp.LocalAddr()
+	}
 	if c.mux != nil {
 		return c.mux.LocalAddr()
 	}
@@ -910,6 +941,9 @@ func (c *Conn) LocalAddr() net.Addr {
 }
 
 func (c *Conn) RemoteAddr() net.Addr {
+	if c.rudp != nil {
+		return c.rudp.RemoteAddr()
+	}
 	if c.mux != nil {
 		return c.mux.RemoteAddr()
 	}
@@ -920,6 +954,9 @@ func (c *Conn) RemoteAddr() net.Addr {
 }
 
 func (c *Conn) SetDeadline(t time.Time) error {
+	if c.rudp != nil {
+		return c.rudp.SetDeadline(t)
+	}
 	if c.mux != nil {
 		return c.mux.SetDeadline(t)
 	}
@@ -930,6 +967,9 @@ func (c *Conn) SetDeadline(t time.Time) error {
 }
 
 func (c *Conn) SetReadDeadline(t time.Time) error {
+	if c.rudp != nil {
+		return c.rudp.SetReadDeadline(t)
+	}
 	if c.mux != nil {
 		return c.mux.SetReadDeadline(t)
 	}
@@ -940,6 +980,9 @@ func (c *Conn) SetReadDeadline(t time.Time) error {
 }
 
 func (c *Conn) SetWriteDeadline(t time.Time) error {
+	if c.rudp != nil {
+		return c.rudp.SetWriteDeadline(t)
+	}
 	if c.mux != nil {
 		return c.mux.SetWriteDeadline(t)
 	}
@@ -1126,7 +1169,7 @@ func decodeUDPDatagramCached(cache *udpEpochCache, wire []byte, now, maxSkew uin
 		return udpPacket{}, errors.New("mirage: UDP authentication failed")
 	}
 	dir := pt[0]
-	if dir != udpDirC2S && dir != udpDirS2C && dir != udpDirChaff {
+	if dir != udpDirC2S && dir != udpDirS2C && dir != udpDirChaff && dir != udpDirRUDPInit && dir != udpDirRUDPAccept {
 		return udpPacket{}, errors.New("mirage: invalid UDP direction")
 	}
 	sid := binary.BigEndian.Uint64(pt[1:9])

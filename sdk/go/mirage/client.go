@@ -32,6 +32,8 @@ type Client struct {
 	dialer     net.Dialer
 	udpCache   *udpEpochCache
 	mux        *muxPool
+	rudp       *rudpClient
+	auto       *autoTransport
 
 	poolMu        sync.Mutex
 	poolIdle      []idleSession
@@ -55,6 +57,12 @@ func NewClient(cfg *Config) (*Client, error) {
 	}
 	if cp.UDPMode == "" {
 		cp.UDPMode = UDPAuto
+	}
+	if cp.Transport == "" {
+		cp.Transport = TransportAuto
+	}
+	if cp.FEC == "" {
+		cp.FEC = "auto"
 	}
 	if cp.MaxClockSkewSecs == 0 {
 		cp.MaxClockSkewSecs = 60
@@ -108,6 +116,12 @@ func NewClient(cfg *Config) (*Client, error) {
 	}
 	if cp.Mux.MaxConns > 0 {
 		client.mux = newMuxPool(client, cp.Mux)
+	}
+	if cp.Transport == TransportRUDP || cp.Transport == TransportAuto {
+		client.rudp = newRUDPClient(client)
+	}
+	if cp.Transport == TransportAuto {
+		client.auto = newAutoTransport(defaultAutoTransportConfig())
 	}
 	return client, nil
 }
@@ -189,7 +203,25 @@ func jitteredHop(interval time.Duration) time.Duration {
 
 // Warmup asynchronously pre-warms 1 mux session and/or triggers pool refill.
 // Safe to call repeatedly; never blocks or fails NewClient.
+func (c *Client) prewarmRUDP() {
+	if c.rudp == nil || c.poolCtx.Err() != nil {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(c.poolCtx, 5*time.Second)
+		defer cancel()
+		if _, err := c.rudp.getOrConnect(ctx); err != nil && c.auto != nil && ctx.Err() == nil {
+			c.auto.recordRUDPFailure(time.Now(), c.auto.cfg.udpBackoff)
+		}
+	}()
+}
+
+// Warmup asynchronously pre-warms RUDP (when transport=rudp) or TCP mux/pool.
+// Safe to call repeatedly; never blocks or fails NewClient.
 func (c *Client) Warmup() {
+	if c.rudp != nil && c.cfg.Transport == TransportRUDP {
+		c.prewarmRUDP()
+	}
 	if c.mux != nil {
 		c.mux.warmupOne()
 	}
@@ -198,9 +230,12 @@ func (c *Client) Warmup() {
 	}
 }
 
-// Close stops background pool refills and closes mux and idle pooled connections.
+// Close stops background pool refills and closes RUDP, mux, and idle pooled connections.
 func (c *Client) Close() error {
 	c.poolCancel()
+	if c.rudp != nil {
+		c.rudp.Close()
+	}
 	if c.mux != nil {
 		_ = c.mux.Close()
 	}
@@ -385,6 +420,15 @@ func (c *Client) openStreamHedged(ctx context.Context, flags byte, target Target
 }
 
 func (c *Client) openStreamOnce(ctx context.Context, flags byte, target TargetAddr) (*Conn, error) {
+	dialStart := time.Now()
+	reportDial := func(err error) {
+		if c.auto != nil {
+			now := time.Now()
+			if c.auto.recordDial(now.Sub(dialStart), err, ctx.Err(), now) {
+				c.prewarmRUDP()
+			}
+		}
+	}
 	addr := c.pickTCPAddr()
 	var raw net.Conn
 	var err error
@@ -394,10 +438,13 @@ func (c *Client) openStreamOnce(ctx context.Context, flags byte, target TargetAd
 		raw, err = c.dialer.DialContext(ctx, "tcp", addr)
 	}
 	if err != nil {
+		reportDial(err)
 		return nil, err
 	}
 	if raw == nil {
-		return nil, errors.New("mirage: dialer returned nil conn")
+		err = errors.New("mirage: dialer returned nil conn")
+		reportDial(err)
+		return nil, err
 	}
 	stop := context.AfterFunc(ctx, func() {
 		_ = raw.Close()
@@ -417,11 +464,13 @@ func (c *Client) openStreamOnce(ctx context.Context, flags byte, target TargetAd
 	}
 	if _, err := raw.Write(wire); err != nil {
 		closeOnErr()
+		reportDial(err)
 		return nil, err
 	}
 	keys, suite, err := readServerInit(raw, state, c.cfg.PSK, c.cfg.Camouflage)
 	if err != nil {
 		closeOnErr()
+		reportDial(err)
 		return nil, err
 	}
 	conn, err := newMirageConn(raw, keys, suite, c.cfg.Camouflage, c.cfg.Shaping)
@@ -431,9 +480,11 @@ func (c *Client) openStreamOnce(ctx context.Context, flags byte, target TargetAd
 	}
 	if !stop() {
 		_ = raw.Close()
+		reportDial(ctx.Err())
 		return nil, ctx.Err()
 	}
 	_ = raw.SetDeadline(time.Time{})
+	reportDial(nil)
 	return conn, nil
 }
 
@@ -442,14 +493,42 @@ func (c *Client) DialTCP(ctx context.Context, targetAddr string) (*Conn, error) 
 	if err != nil {
 		return nil, err
 	}
+	useRUDP := c.rudp != nil && (c.cfg.Transport == TransportRUDP || (c.auto != nil && c.auto.useRUDP(time.Now(), c.rudp.current())))
+	if useRUDP {
+		sess, err := c.rudp.getOrConnect(ctx)
+		if err == nil {
+			st, serr := sess.openStream(target)
+			if serr == nil {
+				return &Conn{
+					rudp:        st,
+					mode:        c.cfg.Camouflage,
+					cipherSuite: sess.cipherSuite,
+				}, nil
+			}
+			err = serr
+		}
+		if c.cfg.Transport == TransportRUDP || ctx.Err() != nil {
+			return nil, err
+		}
+		if c.auto != nil {
+			c.auto.recordRUDPFailure(time.Now(), c.auto.cfg.udpBackoff)
+		}
+		// TransportAuto falls back to mux / warm pool / direct TCP when RUDP is unavailable.
+	}
+	attachStutter := func(conn *Conn) *Conn {
+		if c.auto != nil && conn != nil {
+			conn.stutter = newTCPStutterTracker(c.auto, c.prewarmRUDP)
+		}
+		return conn
+	}
 	if c.mux != nil {
 		ms, err := c.mux.openStream(ctx, target)
 		if err == nil {
-			return &Conn{
+			return attachStutter(&Conn{
 				mux:         ms,
 				mode:        ms.sess.conn.mode,
 				cipherSuite: ms.sess.conn.cipherSuite,
-			}, nil
+			}), nil
 		}
 		if ctx.Err() != nil {
 			return nil, err
@@ -487,13 +566,17 @@ func (c *Client) DialTCP(ctx context.Context, targetAddr string) (*Conn, error) 
 			if err := picked.writeConnect(target); err == nil {
 				_ = picked.SetWriteDeadline(time.Time{})
 				c.schedulePoolRefill()
-				return newPooledConn(picked, c, target), nil
+				return attachStutter(newPooledConn(picked, c, target)), nil
 			}
 			_ = picked.Close()
 		}
 		c.schedulePoolRefill()
 	}
-	return c.openStream(ctx, flagTCPStream, target)
+	conn, err := c.openStream(ctx, flagTCPStream, target)
+	if err != nil {
+		return nil, err
+	}
+	return attachStutter(conn), nil
 }
 
 type udpReply struct {
@@ -520,6 +603,8 @@ type PacketConn struct {
 	nativeConn net.Conn
 	draining   map[net.Conn]struct{}
 	uotConn    *Conn
+	rudpSess   *rudpSession
+	rudpSID    uint32
 	replyCh    chan udpReply
 	done       chan struct{}
 	dlWake     chan struct{}
@@ -555,6 +640,26 @@ func (c *Client) DialUDP(ctx context.Context) (*PacketConn, error) {
 			return nil, err
 		}
 		return pc, nil
+	}
+
+	if c.rudp != nil && (c.cfg.Transport == TransportRUDP || (c.auto != nil && c.auto.useRUDP(time.Now(), c.rudp.current()))) {
+		sess, err := c.rudp.getOrConnect(ctx)
+		if err == nil {
+			rsid := c.rudp.udpSeq.Add(1)
+			if rsid == 0 {
+				rsid = c.rudp.udpSeq.Add(1)
+			}
+			sess.registerUDP(rsid, pc.replyCh)
+			pc.rudpSess = sess
+			pc.rudpSID = rsid
+			return pc, nil
+		}
+		if c.cfg.Transport == TransportRUDP {
+			return nil, err
+		}
+		if c.auto != nil {
+			c.auto.recordRUDPFailure(time.Now(), c.auto.cfg.udpBackoff)
+		}
 	}
 
 	nativeConn, err := c.dialNativeUDP(ctx)
@@ -693,6 +798,15 @@ func (p *PacketConn) WriteToTarget(payload []byte, target TargetAddr) (int, erro
 	if p.closed {
 		p.mu.Unlock()
 		return 0, net.ErrClosed
+	}
+	if p.rudpSess != nil {
+		rs := p.rudpSess
+		rsid := p.rudpSID
+		p.mu.Unlock()
+		if err := rs.sendUDP(rsid, target, payload); err != nil {
+			return 0, err
+		}
+		return len(payload), nil
 	}
 	p.seq++
 	seq := p.seq
@@ -894,6 +1008,10 @@ func (p *PacketConn) ReadFrom(buf []byte) (int, net.Addr, error) {
 			timer = t.C
 		}
 
+		var sessDone <-chan struct{}
+		if p.rudpSess != nil {
+			sessDone = p.rudpSess.done
+		}
 		select {
 		case rep := <-p.replyCh:
 			if t != nil {
@@ -908,6 +1026,11 @@ func (p *PacketConn) ReadFrom(buf []byte) (int, net.Addr, error) {
 				t.Stop()
 			}
 			continue
+		case <-sessDone:
+			if t != nil {
+				t.Stop()
+			}
+			return 0, nil, errRUDPClosed
 		case <-p.done:
 			if t != nil {
 				t.Stop()
@@ -927,6 +1050,9 @@ func (p *PacketConn) Close() error {
 	nc := p.nativeConn
 	uc := p.uotConn
 	p.uotConn = nil
+	rs := p.rudpSess
+	rsid := p.rudpSID
+	p.rudpSess = nil
 	var draining []net.Conn
 	for c := range p.draining {
 		draining = append(draining, c)
@@ -935,6 +1061,9 @@ func (p *PacketConn) Close() error {
 	close(p.done)
 	p.mu.Unlock()
 
+	if rs != nil {
+		rs.unregisterUDP(rsid)
+	}
 	if nc != nil {
 		_ = nc.Close()
 	}
