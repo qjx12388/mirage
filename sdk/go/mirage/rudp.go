@@ -45,11 +45,21 @@ const (
 	rudpSocketBufBytes  = 4 * 1024 * 1024
 	rudpMaxAckRanges    = 32
 	rudpFECRecvGroups   = 16
-	rudpReorderThresh   = uint64(4)
+	rudpReorderThresh   = uint64(3)
 	rudpBrutalBuckets   = 5
 	rudpBrutalMinSample = uint64(20)
 	rudpBrutalMinAck    = 0.60
+	rudpMaxLossCompAck  = 0.75
 	rudpBrutalInitCap   = 10_000_000.0
+	rudpMinRTTWinDur    = 120 * time.Second
+	rudpMaxCwndBytes    = 1536 * 1024
+	rudpInteractiveMax  = 4096
+	rudpMaxPendingPar   = 8
+	rudpSmallTailDupLen = 512
+	rudpPTOCooldown     = 40 * time.Millisecond
+	rudpPTOMaxBatch     = 6
+	rudpMaxRXDrain      = 8
+	rudpMaxTXBurst      = 8
 	rudpAutoReprobe     = 60 * time.Second
 	rudpMaxPending      = 512 * 1024
 
@@ -603,15 +613,16 @@ type brutalBucket struct {
 }
 
 type brutalController struct {
-	targetBPS  float64
-	srtt       time.Duration
-	minRTT     time.Duration
-	minRTTAt   time.Time
-	rttSamples uint32
-	buckets    [rudpBrutalBuckets]brutalBucket
-	tokens     float64
-	lastRefill time.Time
-	startedAt  time.Time
+	targetBPS      float64
+	srtt           time.Duration
+	minRTTCur      time.Duration
+	minRTTPrev     time.Duration
+	minRTTWinStart time.Time
+	rttSamples     uint32
+	buckets        [rudpBrutalBuckets]brutalBucket
+	tokens         float64
+	lastRefill     time.Time
+	startedAt      time.Time
 }
 
 func newBrutalController(targetKBPS uint32, now time.Time) *brutalController {
@@ -619,19 +630,24 @@ func newBrutalController(targetKBPS uint32, now time.Time) *brutalController {
 		targetKBPS = 500
 	}
 	bps := float64(targetKBPS) * 1000.0
-	burst := 8.0 * float64(maxRUDPWired)
-	if b2 := bps / 8.0 * 0.002; b2 > burst {
-		burst = b2
-	}
+	burst := 2.0 * float64(maxRUDPWired)
 	return &brutalController{
-		targetBPS:  bps,
-		srtt:       200 * time.Millisecond,
-		minRTT:     200 * time.Millisecond,
-		minRTTAt:   now,
-		tokens:     burst,
-		lastRefill: now,
-		startedAt:  now,
+		targetBPS:      bps,
+		srtt:           200 * time.Millisecond,
+		minRTTCur:      200 * time.Millisecond,
+		minRTTPrev:     200 * time.Millisecond,
+		minRTTWinStart: now,
+		tokens:         burst,
+		lastRefill:     now,
+		startedAt:      now,
 	}
+}
+
+func (b *brutalController) minRTT() time.Duration {
+	if b.minRTTPrev < b.minRTTCur {
+		return b.minRTTPrev
+	}
+	return b.minRTTCur
 }
 
 func (b *brutalController) bucket(now time.Time) *brutalBucket {
@@ -655,13 +671,17 @@ func (b *brutalController) updateRTT(sample time.Duration, now time.Time) {
 	}
 	if b.rttSamples == 0 {
 		b.srtt = sample
-		b.minRTT = sample
-		b.minRTTAt = now
+		b.minRTTCur = sample
+		b.minRTTPrev = sample
+		b.minRTTWinStart = now
 	} else {
 		b.srtt = time.Duration(0.75*float64(b.srtt) + 0.25*float64(sample))
-		if sample <= b.minRTT || now.Sub(b.minRTTAt) > 60*time.Second {
-			b.minRTT = sample
-			b.minRTTAt = now
+		if now.Sub(b.minRTTWinStart) >= rudpMinRTTWinDur {
+			b.minRTTPrev = b.minRTTCur
+			b.minRTTCur = sample
+			b.minRTTWinStart = now
+		} else if sample < b.minRTTCur {
+			b.minRTTCur = sample
 		}
 	}
 	b.rttSamples++
@@ -706,11 +726,11 @@ func (b *brutalController) delayScale() float64 {
 		return 1.0
 	}
 	srttMS := float64(b.srtt) / float64(time.Millisecond)
-	minMS := float64(b.minRTT) / float64(time.Millisecond)
-	if srttMS > minMS+120.0 {
-		s := (minMS + 60.0) / srttMS
-		if s < 0.50 {
-			return 0.50
+	minMS := float64(b.minRTT()) / float64(time.Millisecond)
+	if srttMS > minMS+40.0 {
+		s := (minMS + 25.0) / srttMS
+		if s < 0.25 {
+			return 0.25
 		}
 		if s > 1.0 {
 			return 1.0
@@ -721,7 +741,18 @@ func (b *brutalController) delayScale() float64 {
 }
 
 func (b *brutalController) paceBPS(now time.Time) float64 {
-	full := (b.targetBPS / b.ackRate(now)) * b.delayScale()
+	ds := b.delayScale()
+	var full float64
+	if ds < 1.0 {
+		// Do not amplify send rate into a bloated queue.
+		full = b.targetBPS * ds
+	} else {
+		compAck := b.ackRate(now)
+		if compAck < rudpMaxLossCompAck {
+			compAck = rudpMaxLossCompAck
+		}
+		full = b.targetBPS / compAck
+	}
 	ramp := b.srtt
 	if ramp < 80*time.Millisecond {
 		ramp = 80 * time.Millisecond
@@ -738,16 +769,16 @@ func (b *brutalController) paceBPS(now time.Time) float64 {
 }
 
 func (b *brutalController) cwndBytes(now time.Time) int {
-	rtt := b.srtt
+	rtt := b.minRTT()
 	if rtt < 80*time.Millisecond {
 		rtt = 80 * time.Millisecond
 	}
-	bdp := int((b.paceBPS(now) / 8.0) * rtt.Seconds() * 2.0)
+	bdp := int((b.paceBPS(now) / 8.0) * rtt.Seconds() * 1.5)
 	if bdp < 64*1024 {
 		return 64 * 1024
 	}
-	if bdp > 4*1024*1024 {
-		return 4 * 1024 * 1024
+	if bdp > rudpMaxCwndBytes {
+		return rudpMaxCwndBytes
 	}
 	return bdp
 }
@@ -772,10 +803,7 @@ func (b *brutalController) tryConsume(n int, now time.Time) time.Duration {
 	}
 	b.lastRefill = now
 	bps := b.paceBPS(now) / 8.0
-	burst := 8.0 * float64(maxRUDPWired)
-	if b2 := bps * 0.002; b2 > burst {
-		burst = b2
-	}
+	burst := 2.0 * float64(maxRUDPWired)
 	b.tokens += bps * dt
 	if b.tokens > burst {
 		b.tokens = burst
@@ -992,7 +1020,6 @@ type rudpStream struct {
 	dlMu    sync.Mutex
 
 	mu          sync.Mutex
-	openQueued  *TargetAddr
 	pending     []byte
 	nextOffset  uint64
 	maxSendOff  uint64
@@ -1268,10 +1295,11 @@ type rudpSession struct {
 	udpQ        []rudpFrame
 	winUpdates  map[uint32]uint64
 	nextSID     uint32
-	nextPktNum  uint64
-	inFlight    map[uint64]rudpInFlight
-	bytesInFly  int
-	highestAck  uint64
+	nextPktNum    uint64
+	inFlight      map[uint64]rudpInFlight
+	bytesInFly    int
+	highestAck    uint64
+	pendingParity [][]byte
 
 	recvWin     rudpReplayWindow
 	recvSet     map[uint64]struct{}
@@ -1377,13 +1405,13 @@ func (s *rudpSession) openStream(target TargetAddr) (*rudpStream, error) {
 		writeCh:     make(chan struct{}, 1),
 		readCh:      make(chan struct{}, 1),
 		dlWake:      make(chan struct{}),
-		openQueued:  &tgt,
 		maxSendOff:  rudpServerInitWin,
 		recvOOO:     make(map[uint64][]byte),
 		lastMaxSent: rudpClientInitWin,
 	}
 	s.streams[sid] = st
-	s.sendRR = append(s.sendRR, sid)
+	// Prioritize STREAM_OPEN in ctrlQ so new connections bypass bulk queues and cwnd.
+	s.ctrlQ = append(s.ctrlQ, rudpFrame{typ: frameStreamOpen, streamID: sid, target: tgt})
 	s.mu.Unlock()
 	s.signal()
 	return st, nil
@@ -1459,9 +1487,10 @@ func (s *rudpSession) handleIncoming(wire []byte, now time.Time, decBuf *[]byte)
 			}
 		}
 	}
+	sawGap := s.recvLargest > 0 && (pn > s.recvLargest+1 || pn < s.recvLargest)
 	accepted := true
 	if len(framesBytes) > 0 {
-		accepted = s.processFrames(framesBytes, now, true)
+		accepted = s.processFrames(framesBytes, now, true, sawGap)
 	}
 	if accepted {
 		s.recvAckTot++
@@ -1489,20 +1518,18 @@ func (s *rudpSession) handleIncoming(wire []byte, now time.Time, decBuf *[]byte)
 			}
 		}
 	}
-	if len(recovered) > 0 && s.processFrames(recovered, now, false) {
+	if len(recovered) > 0 && s.processFrames(recovered, now, false, false) {
 		s.recvAckTot++
 	}
 }
 
-func (s *rudpSession) processFrames(raw []byte, now time.Time, countForAck bool) bool {
+func (s *rudpSession) processFrames(raw []byte, now time.Time, countForAck, sawGap bool) bool {
 	frames, err := decodeRUDPFrames(raw)
 	if err != nil {
 		return false
 	}
 	sawReliable := false
 	allAccepted := true
-	_, hasPrev := s.recvSet[s.recvLargest-1]
-	sawGap := s.recvLargest > 1 && len(s.recvSet) > 1 && !hasPrev
 	for _, f := range frames {
 		switch f.typ {
 		case frameAck:
@@ -1619,46 +1646,61 @@ func (s *rudpSession) processACK(ack rudpAckFrame, now time.Time) {
 	if rttSample > 0 {
 		s.cc.updateRTT(rttSample, now)
 	}
+	// RFC 9002 packet-threshold (3) + time-threshold (9/8 * srtt, min 25ms) loss detection.
+	lossDelay := time.Duration(float64(s.cc.srtt) * 9.0 / 8.0)
+	if lossDelay < 25*time.Millisecond {
+		lossDelay = 25 * time.Millisecond
+	}
+	parityExpire := s.cc.pto() * 2
+	var pktCutoff uint64
 	if s.highestAck > rudpReorderThresh {
-		cutoff := s.highestAck - rudpReorderThresh
-		var lostPNs []uint64
-		for pn := range s.inFlight {
-			if pn <= cutoff {
-				lostPNs = append(lostPNs, pn)
+		pktCutoff = s.highestAck - rudpReorderThresh
+	}
+	var lostPNs []uint64
+	for pn, pkt := range s.inFlight {
+		if pkt.isParity && now.Sub(pkt.sentAt) >= parityExpire {
+			lostPNs = append(lostPNs, pn)
+			continue
+		}
+		if (s.highestAck > rudpReorderThresh && pn <= pktCutoff) ||
+			(pn < s.highestAck && now.Sub(pkt.sentAt) >= lossDelay) {
+			lostPNs = append(lostPNs, pn)
+		}
+	}
+	if len(lostPNs) > 0 {
+		sort.Slice(lostPNs, func(i, j int) bool { return lostPNs[i] < lostPNs[j] })
+		s.mu.Lock()
+		for _, pn := range lostPNs {
+			pkt := s.inFlight[pn]
+			delete(s.inFlight, pn)
+			s.bytesInFly -= pkt.size
+			if s.bytesInFly < 0 {
+				s.bytesInFly = 0
+			}
+			if !pkt.isParity {
+				s.retransQ = append(s.retransQ, pkt.frames...)
 			}
 		}
-		if len(lostPNs) > 0 {
-			sort.Slice(lostPNs, func(i, j int) bool { return lostPNs[i] < lostPNs[j] })
-			s.mu.Lock()
-			for _, pn := range lostPNs {
-				pkt := s.inFlight[pn]
-				delete(s.inFlight, pn)
-				s.bytesInFly -= pkt.size
-				if s.bytesInFly < 0 {
-					s.bytesInFly = 0
-				}
-				if !pkt.isParity {
-					s.retransQ = append(s.retransQ, pkt.frames...)
-				}
-			}
-			s.mu.Unlock()
-			s.cc.recordLoss(uint64(len(lostPNs)), now)
-		}
+		s.mu.Unlock()
+		s.cc.recordLoss(uint64(len(lostPNs)), now)
 	}
 	s.recordAckStats(now)
 	s.updatePTODeadline()
 }
 
 func (s *rudpSession) updatePTODeadline() {
-	if len(s.inFlight) == 0 {
-		s.ptoDeadline = time.Time{}
-		return
-	}
 	var oldest time.Time
 	for _, p := range s.inFlight {
+		if p.isParity {
+			continue
+		}
 		if oldest.IsZero() || p.sentAt.Before(oldest) {
 			oldest = p.sentAt
 		}
+	}
+	if oldest.IsZero() {
+		s.ptoDeadline = time.Time{}
+		return
 	}
 	s.ptoDeadline = oldest.Add(s.cc.pto())
 }
@@ -1668,15 +1710,25 @@ func (s *rudpSession) handlePTO(now time.Time) {
 		s.ptoDeadline = time.Time{}
 		return
 	}
-	if now.Sub(s.lastRetrans) < 80*time.Millisecond {
-		s.ptoDeadline = now.Add(80 * time.Millisecond)
+	parityExpire := s.cc.pto() * 2
+	for pn, p := range s.inFlight {
+		if p.isParity && now.Sub(p.sentAt) >= parityExpire {
+			delete(s.inFlight, pn)
+			s.bytesInFly -= p.size
+			if s.bytesInFly < 0 {
+				s.bytesInFly = 0
+			}
+		}
+	}
+	if now.Sub(s.lastRetrans) < rudpPTOCooldown {
+		s.ptoDeadline = now.Add(rudpPTOCooldown)
 		return
 	}
 	s.lastRetrans = now
 	cutoff := now.Add(-s.cc.pto())
 	var exp []uint64
 	for pn, p := range s.inFlight {
-		if !p.sentAt.After(cutoff) {
+		if !p.isParity && !p.sentAt.After(cutoff) {
 			exp = append(exp, pn)
 		}
 	}
@@ -1685,8 +1737,8 @@ func (s *rudpSession) handlePTO(now time.Time) {
 		return
 	}
 	sort.Slice(exp, func(i, j int) bool { return exp[i] < exp[j] })
-	if len(exp) > 2 {
-		exp = exp[:2]
+	if len(exp) > rudpPTOMaxBatch {
+		exp = exp[:rudpPTOMaxBatch]
 	}
 	s.mu.Lock()
 	for _, pn := range exp {
@@ -1696,9 +1748,7 @@ func (s *rudpSession) handlePTO(now time.Time) {
 		if s.bytesInFly < 0 {
 			s.bytesInFly = 0
 		}
-		if !pkt.isParity {
-			s.retransQ = append(s.retransQ, pkt.frames...)
-		}
+		s.retransQ = append(s.retransQ, pkt.frames...)
 	}
 	s.mu.Unlock()
 	s.cc.recordLoss(uint64(len(exp)), now)
@@ -1828,11 +1878,30 @@ func (s *rudpSession) collectPacket(now time.Time) ([]rudpFrame, bool) {
 		s.udpQ = s.udpQ[1:]
 		used += n
 	}
+	// Two-pass round-robin: interactive streams (<= 4 KiB pending) strictly ahead of bulk.
 	if canSendData {
-		tries := len(s.sendRR)
-		for i := 0; i < tries && budget-used >= 24 && len(s.sendRR) > 0; i++ {
-			sid := s.sendRR[0]
-			s.sendRR = s.sendRR[1:]
+		var interactive, bulk []uint32
+		for _, sid := range s.sendRR {
+			st := s.streams[sid]
+			if st == nil {
+				continue
+			}
+			st.mu.Lock()
+			isInt := len(st.pending) <= rudpInteractiveMax
+			st.mu.Unlock()
+			if isInt {
+				interactive = append(interactive, sid)
+			} else {
+				bulk = append(bulk, sid)
+			}
+		}
+		ordered := append(interactive, bulk...)
+		s.sendRR = s.sendRR[:0]
+		for _, sid := range ordered {
+			if budget-used < 24 {
+				s.sendRR = append(s.sendRR, sid)
+				continue
+			}
 			st := s.streams[sid]
 			if st == nil {
 				continue
@@ -1841,24 +1910,12 @@ func (s *rudpSession) collectPacket(now time.Time) ([]rudpFrame, bool) {
 			reap := false
 			st.mu.Lock()
 			if st.resetErr != nil {
-				reap = true
 				st.mu.Unlock()
 				delete(s.streams, sid)
 				continue
 			}
-			if st.openQueued != nil {
-				of := rudpFrame{typ: frameStreamOpen, streamID: sid, target: *st.openQueued}
-				need := of.lenHint()
-				if used+need <= budget {
-					st.openQueued = nil
-					used += need
-					frames = append(frames, of)
-				} else {
-					requeue = true
-				}
-			}
 			room := budget - used
-			if st.openQueued == nil && room >= 17 {
+			if room >= 17 {
 				winLeft := int(st.maxSendOff - st.nextOffset)
 				if st.maxSendOff < st.nextOffset {
 					winLeft = 0
@@ -1913,6 +1970,8 @@ func (s *rudpSession) collectPacket(now time.Time) ([]rudpFrame, bool) {
 				} else if len(st.pending) > 0 {
 					requeue = true
 				}
+			} else {
+				requeue = true
 			}
 			st.mu.Unlock()
 			if reap {
@@ -1953,9 +2012,45 @@ func (s *rudpSession) collectPacket(now time.Time) ([]rudpFrame, bool) {
 	return frames, pureAck
 }
 
+func (s *rudpSession) hasQueuedData() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.ctrlQ) > 0 || len(s.retransQ) > 0 || len(s.sendRR) > 0
+}
+
+func estimateRUDPWireSize(frames []rudpFrame) int {
+	sz := 40
+	for _, f := range frames {
+		sz += f.lenHint()
+	}
+	if sz < 64 {
+		return 64
+	}
+	if sz > maxRUDPWired {
+		return maxRUDPWired
+	}
+	return sz
+}
+
+func (s *rudpSession) sendParityPacket(conn net.Conn, parity []byte, now time.Time, wbuf *[]byte) {
+	ppn := s.nextPktNum
+	s.nextPktNum++
+	pw, err := sealRUDPPacket(s.sendAEAD, s.connID, ppn, parity, *wbuf)
+	if err != nil {
+		return
+	}
+	*wbuf = pw
+	if _, err := conn.Write(pw); err == nil {
+		s.bytesInFly += len(pw)
+		s.inFlight[ppn] = rudpInFlight{sentAt: now, size: len(pw), isParity: true}
+	}
+}
+
 func (s *rudpSession) sendFrames(conn net.Conn, frames []rudpFrame, pureAck bool, now time.Time, fbuf, wbuf *[]byte) {
 	*fbuf = (*fbuf)[:0]
 	hasReliable := false
+	hasCtrl := false
+	hasStreamData := false
 	for _, f := range frames {
 		var err error
 		*fbuf, err = f.encode(*fbuf)
@@ -1964,6 +2059,12 @@ func (s *rudpSession) sendFrames(conn net.Conn, frames []rudpFrame, pureAck bool
 		}
 		if f.isRetransmittable() {
 			hasReliable = true
+		}
+		switch f.typ {
+		case frameStreamOpen, frameStreamReset, frameStreamWindow:
+			hasCtrl = true
+		case frameStreamData:
+			hasStreamData = true
 		}
 	}
 	var pt, parity []byte
@@ -1997,16 +2098,17 @@ func (s *rudpSession) sendFrames(conn net.Conn, frames []rudpFrame, pureAck bool
 			}
 		}
 	}
-	if len(parity) > 0 {
-		ppn := s.nextPktNum
-		s.nextPktNum++
-		pw, err := sealRUDPPacket(s.sendAEAD, s.connID, ppn, parity, *wbuf)
-		if err == nil {
-			*wbuf = pw
-			if _, err := conn.Write(pw); err == nil {
-				s.bytesInFly += len(pw)
-				s.inFlight[ppn] = rudpInFlight{sentAt: now, size: len(pw), isParity: true}
-			}
+	// Enqueue FEC parity for paced transmission (never burst unpaced).
+	if len(parity) > 0 && len(s.pendingParity) < rudpMaxPendingPar {
+		s.pendingParity = append(s.pendingParity, parity)
+	}
+	// Proactive paced duplicate for critical control/tail packets under >=3% loss.
+	if !pureAck && s.fecMode != "off" && 1.0-s.cc.ackRate(now) >= 0.03 && len(s.pendingParity) < rudpMaxPendingPar {
+		if hasCtrl || (hasStreamData && len(*fbuf) <= rudpSmallTailDupLen && !s.hasQueuedData()) {
+			dup := make([]byte, 1+len(*fbuf))
+			dup[0] = pktFlagNormal
+			copy(dup[1:], *fbuf)
+			s.pendingParity = append(s.pendingParity, dup)
 		}
 	}
 }
@@ -2097,7 +2199,7 @@ func (s *rudpSession) run(initConn net.Conn) {
 			blackout := len(s.inFlight) > 0 && now.Sub(s.lastRecvAt) >= 6*time.Second
 			choked := s.cc.sampleCount(now) >= rudpBrutalMinSample &&
 				s.cc.ackRate(now) <= 0.62 &&
-				s.cc.srtt > s.cc.minRTT+300*time.Millisecond
+				s.cc.srtt > s.cc.minRTT()+300*time.Millisecond
 			if blackout {
 				s.client.auto.recordRUDPFailure(now, s.client.auto.cfg.rudpStallBackoff)
 				return
@@ -2150,25 +2252,59 @@ func (s *rudpSession) run(initConn net.Conn) {
 			s.mu.Unlock()
 		}
 
-		for i := 0; i < 64; i++ {
+		for i := 0; i < rudpMaxRXDrain; i++ {
 			select {
 			case pkt := <-s.inCh:
-				s.handleIncoming(pkt, time.Now(), &decBuf)
+				rxNow := time.Now()
+				s.handleIncoming(pkt, rxNow, &decBuf)
+				if !s.ackDeadline.IsZero() && !rxNow.Before(s.ackDeadline) {
+					i = rudpMaxRXDrain
+				}
 			default:
-				i = 64
+				i = rudpMaxRXDrain
 			}
 		}
 
 		sentAny := false
-		for i := 0; i < 32 && !s.closed.Load(); i++ {
-			frames, pureAck := s.collectPacket(time.Now())
+		for i := 0; i < rudpMaxTXBurst && !s.closed.Load(); i++ {
+			now := time.Now()
+			ackDue := !s.ackDeadline.IsZero() && !now.Before(s.ackDeadline)
+			if !ackDue && len(s.pendingParity) > 0 {
+				parity := s.pendingParity[0]
+				s.pendingParity = s.pendingParity[1:]
+				sentAny = true
+				est := len(parity) + rudpHdrLen + aeadTagLen
+				if est > maxRUDPWired {
+					est = maxRUDPWired
+				}
+				for {
+					wait := s.cc.tryConsume(est, time.Now())
+					if wait == 0 {
+						break
+					}
+					t := time.NewTimer(wait)
+					select {
+					case <-s.done:
+						t.Stop()
+						return
+					case pkt := <-s.inCh:
+						t.Stop()
+						s.handleIncoming(pkt, time.Now(), &decBuf)
+					case <-t.C:
+					}
+				}
+				s.sendParityPacket(active, parity, time.Now(), &wbuf)
+				continue
+			}
+			frames, pureAck := s.collectPacket(now)
 			if len(frames) == 0 {
 				break
 			}
 			sentAny = true
 			if !pureAck {
+				est := estimateRUDPWireSize(frames)
 				for {
-					wait := s.cc.tryConsume(maxRUDPWired, time.Now())
+					wait := s.cc.tryConsume(est, time.Now())
 					if wait == 0 {
 						break
 					}

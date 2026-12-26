@@ -38,8 +38,98 @@ func TestRUDPBrutalCCLossAndDelayGuard(t *testing.T) {
 	for i := 0; i < 8; i++ {
 		cc.updateRTT(500*time.Millisecond, t1)
 	}
-	if ds := cc.delayScale(); ds >= 0.85 || ds < 0.50 {
-		t.Fatalf("expected delayScale in [0.50, 0.85), got %f", ds)
+	if ds := cc.delayScale(); ds >= 0.85 || ds < 0.25 {
+		t.Fatalf("expected delayScale in [0.25, 0.85), got %f", ds)
+	}
+}
+
+func TestRUDPBrutalCCRollingMinRTTNoAmplifyAndCwndCap(t *testing.T) {
+	t0 := time.Now()
+	cc := newBrutalController(50_000, t0)
+	cc.updateRTT(200*time.Millisecond, t0)
+	// Sustained congestion past 60s must not overwrite rolling minRTT.
+	for s := 1; s <= 90; s++ {
+		cc.updateRTT(550*time.Millisecond, t0.Add(time.Duration(s)*time.Second))
+	}
+	t90 := t0.Add(90 * time.Second)
+	if cc.minRTT() != 200*time.Millisecond {
+		t.Fatalf("expected rolling minRTT=200ms, got %v", cc.minRTT())
+	}
+	cc.recordAck(60, t90)
+	cc.recordLoss(40, t90)
+	ds := cc.delayScale()
+	if ds >= 0.50 {
+		t.Fatalf("expected ds < 0.50, got %f", ds)
+	}
+	if pace := cc.paceBPS(t90); pace > 50_000_000*ds+1 {
+		t.Fatalf("expected no loss amplification while bloated, got pace=%f ds=%f", pace, ds)
+	}
+	if cwnd := cc.cwndBytes(t90); cwnd > rudpMaxCwndBytes {
+		t.Fatalf("cwnd=%d exceeds cap=%d", cwnd, rudpMaxCwndBytes)
+	}
+	cc2 := newBrutalController(20_000, t0)
+	t2 := t0.Add(time.Second)
+	cc2.updateRTT(200*time.Millisecond, t2)
+	cc2.recordAck(60, t2)
+	cc2.recordLoss(40, t2)
+	if math.Abs(cc2.paceBPS(t2)-20_000_000/0.75) > 100_000 {
+		t.Fatalf("expected loss comp capped at 1/0.75, got %f", cc2.paceBPS(t2))
+	}
+}
+
+func TestRUDPPrioritySchedulingAndTimeBasedLoss(t *testing.T) {
+	now := time.Now()
+	sess := &rudpSession{
+		cc:         newBrutalController(20_000, now),
+		fecMode:    "auto",
+		streams:    make(map[uint32]*rudpStream),
+		winUpdates: make(map[uint32]uint64),
+		inFlight:   make(map[uint64]rudpInFlight),
+		recvSet:    make(map[uint64]struct{}),
+		startedAt:  now,
+	}
+	sess.streams[1] = &rudpStream{
+		sess:       sess,
+		id:         1,
+		writeCh:    make(chan struct{}, 1),
+		readCh:     make(chan struct{}, 1),
+		dlWake:     make(chan struct{}),
+		pending:    bytes.Repeat([]byte{'B'}, 100*1024),
+		maxSendOff: rudpServerInitWin,
+	}
+	sess.streams[3] = &rudpStream{
+		sess:       sess,
+		id:         3,
+		writeCh:    make(chan struct{}, 1),
+		readCh:     make(chan struct{}, 1),
+		dlWake:     make(chan struct{}),
+		pending:    bytes.Repeat([]byte{'I'}, 512),
+		maxSendOff: rudpServerInitWin,
+	}
+	sess.sendRR = []uint32{1, 3}
+	sess.ctrlQ = append(sess.ctrlQ, rudpFrame{
+		typ:      frameStreamOpen,
+		streamID: 5,
+		target:   TargetAddr{IP: net.IPv4(127, 0, 0, 1), Port: 443},
+	})
+	frames, _ := sess.collectPacket(now)
+	if len(frames) < 2 || frames[0].typ != frameStreamOpen || frames[0].streamID != 5 {
+		t.Fatalf("expected StreamOpen sid=5 first, got %+v", frames)
+	}
+	if frames[1].typ != frameStreamData || frames[1].streamID != 3 {
+		t.Fatalf("expected interactive StreamData sid=3 second, got %+v", frames[1])
+	}
+
+	sess.cc.updateRTT(80*time.Millisecond, now)
+	sess.inFlight[1] = rudpInFlight{sentAt: now.Add(-120 * time.Millisecond), size: 1000, frames: []rudpFrame{{typ: framePing, tsMS: 1}}}
+	sess.inFlight[2] = rudpInFlight{sentAt: now.Add(-80 * time.Millisecond), size: 1000, frames: []rudpFrame{{typ: framePing, tsMS: 2}}}
+	sess.bytesInFly = 2000
+	sess.processACK(rudpAckFrame{largestAcked: 2}, now)
+	if _, ok := sess.inFlight[1]; ok {
+		t.Fatal("expected pkt 1 declared lost by RFC 9002 time threshold")
+	}
+	if len(sess.retransQ) == 0 {
+		t.Fatal("expected lost pkt 1 frame queued for retransmit")
 	}
 }
 
