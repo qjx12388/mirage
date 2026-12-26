@@ -74,8 +74,18 @@ const FEC_RECV_GROUPS: usize = 16;
 const BRUTAL_BUCKETS: usize = 5;
 const BRUTAL_MIN_SAMPLES: u64 = 20;
 const BRUTAL_MIN_ACK_RATE: f64 = 0.60;
+const BRUTAL_MAX_LOSS_COMP_ACK_RATE: f64 = 0.75;
 const BRUTAL_INITIAL_CAP_BPS: f64 = 10_000_000.0; // 10 Mbps initial ramp cap
-const REORDER_PKT_THRESHOLD: u64 = 4;
+const MIN_RTT_WINDOW_SECS: u64 = 120;
+const MAX_CWND_BYTES: usize = 1536 * 1024; // 1.5 MiB cap prevents ISP queue bloat
+const INTERACTIVE_PENDING_THRESHOLD: usize = 4096;
+const MAX_PENDING_PARITY: usize = 8;
+const SMALL_TAIL_DUP_BYTES: usize = 512;
+const REORDER_PKT_THRESHOLD: u64 = 3;
+const PTO_COOLDOWN: Duration = Duration::from_millis(40);
+const PTO_MAX_BATCH: usize = 6;
+const MAX_RX_DRAIN_PER_ITER: usize = 8;
+const MAX_TX_BURST_PER_ITER: usize = 8;
 const MAX_CLOSED_STREAMS: usize = 1024;
 const MAX_EARLY_STREAM_ENTRIES: usize = 64;
 const MAX_EARLY_DATA_BYTES: usize = 1024 * 1024;
@@ -727,8 +737,9 @@ impl RudpFrame {
 pub struct BrutalController {
     target_bps: f64,
     srtt: Duration,
-    min_rtt: Duration,
-    min_rtt_at: Instant,
+    min_rtt_cur: Duration,
+    min_rtt_prev: Duration,
+    min_rtt_win_start: Instant,
     rtt_samples: u32,
     buckets: [(u64, u64, u64); BRUTAL_BUCKETS], // (epoch_sec, acked, lost)
     tokens: f64,
@@ -739,18 +750,23 @@ pub struct BrutalController {
 impl BrutalController {
     pub fn new(target_kbps: u32, now: Instant) -> Self {
         let target_bps = (target_kbps.max(500) as f64) * 1000.0;
-        let init_burst = (8.0 * MAX_RUDP_WIRE as f64).max(target_bps / 8.0 * 0.002);
+        let init_burst = 2.0 * MAX_RUDP_WIRE as f64;
         Self {
             target_bps,
             srtt: Duration::from_millis(200),
-            min_rtt: Duration::from_millis(200),
-            min_rtt_at: now,
+            min_rtt_cur: Duration::from_millis(200),
+            min_rtt_prev: Duration::from_millis(200),
+            min_rtt_win_start: now,
             rtt_samples: 0,
             buckets: [(0, 0, 0); BRUTAL_BUCKETS],
             tokens: init_burst,
             last_refill: now,
             started_at: now,
         }
+    }
+
+    pub fn min_rtt(&self) -> Duration {
+        self.min_rtt_cur.min(self.min_rtt_prev)
     }
 
     fn bucket_mut(&mut self, now: Instant) -> &mut (u64, u64, u64) {
@@ -774,17 +790,20 @@ impl BrutalController {
         let clamped = sample.clamp(Duration::from_millis(1), Duration::from_secs(5));
         if self.rtt_samples == 0 {
             self.srtt = clamped;
-            self.min_rtt = clamped;
-            self.min_rtt_at = now;
+            self.min_rtt_cur = clamped;
+            self.min_rtt_prev = clamped;
+            self.min_rtt_win_start = now;
         } else {
             // Jacobson-style EWMA (alpha = 1/4 for responsive evening-peak tracking)
             let s = self.srtt.as_secs_f64();
             let r = clamped.as_secs_f64();
             self.srtt = Duration::from_secs_f64(0.75 * s + 0.25 * r);
-            if clamped <= self.min_rtt || now.duration_since(self.min_rtt_at) > Duration::from_secs(60)
-            {
-                self.min_rtt = clamped;
-                self.min_rtt_at = now;
+            if now.duration_since(self.min_rtt_win_start).as_secs() >= MIN_RTT_WINDOW_SECS {
+                self.min_rtt_prev = self.min_rtt_cur;
+                self.min_rtt_cur = clamped;
+                self.min_rtt_win_start = now;
+            } else if clamped < self.min_rtt_cur {
+                self.min_rtt_cur = clamped;
             }
         }
         self.rtt_samples = self.rtt_samples.saturating_add(1);
@@ -827,18 +846,23 @@ impl BrutalController {
             return 1.0;
         }
         let srtt_ms = self.srtt.as_secs_f64() * 1000.0;
-        let min_ms = self.min_rtt.as_secs_f64() * 1000.0;
-        if srtt_ms > min_ms + 120.0 {
-            ((min_ms + 60.0) / srtt_ms).clamp(0.50, 1.0)
+        let min_ms = self.min_rtt().as_secs_f64() * 1000.0;
+        if srtt_ms > min_ms + 40.0 {
+            ((min_ms + 25.0) / srtt_ms).clamp(0.25, 1.0)
         } else {
             1.0
         }
     }
 
     pub fn pace_bps(&self, now: Instant) -> f64 {
-        let ack_rate = self.ack_rate(now);
         let delay_scale = self.delay_scale();
-        let full_bps = (self.target_bps / ack_rate) * delay_scale;
+        let full_bps = if delay_scale < 1.0 {
+            // Do not amplify send rate into a bloated queue.
+            self.target_bps * delay_scale
+        } else {
+            let comp_ack = self.ack_rate(now).max(BRUTAL_MAX_LOSS_COMP_ACK_RATE);
+            self.target_bps / comp_ack
+        };
         let ramp_dur = self.srtt.max(Duration::from_millis(80));
         let elapsed = now.duration_since(self.started_at);
         if elapsed < ramp_dur {
@@ -851,8 +875,10 @@ impl BrutalController {
     }
 
     pub fn cwnd_bytes(&self, now: Instant) -> usize {
-        let bdp = (self.pace_bps(now) / 8.0) * self.srtt.max(Duration::from_millis(80)).as_secs_f64() * 2.0;
-        (bdp as usize).clamp(64 * 1024, 4 * 1024 * 1024)
+        let bdp = (self.pace_bps(now) / 8.0)
+            * self.min_rtt().max(Duration::from_millis(80)).as_secs_f64()
+            * 1.5;
+        (bdp as usize).clamp(64 * 1024, MAX_CWND_BYTES)
     }
 
     pub fn pto(&self) -> Duration {
@@ -864,7 +890,7 @@ impl BrutalController {
         let dt = now.duration_since(self.last_refill).as_secs_f64().clamp(0.0, 0.25);
         self.last_refill = now;
         let bytes_per_sec = self.pace_bps(now) / 8.0;
-        let burst = (8.0 * MAX_RUDP_WIRE as f64).max(bytes_per_sec * 0.002);
+        let burst = 2.0 * MAX_RUDP_WIRE as f64;
         self.tokens = (self.tokens + bytes_per_sec * dt).min(burst);
     }
 
@@ -1109,7 +1135,6 @@ struct SendStream {
     pending: VecDeque<u8>,
     fin_queued: bool,
     fin_sent: bool,
-    open_queued: Option<TargetAddr>,
     reset: bool,
     space_notify: Arc<Notify>,
 }
@@ -1363,12 +1388,15 @@ impl RudpSession {
                     pending: VecDeque::new(),
                     fin_queued: false,
                     fin_sent: false,
-                    open_queued: Some(target),
                     reset: false,
                     space_notify: Arc::clone(&space_notify),
                 },
             );
-            g.enqueue_rr(sid);
+            // Prioritize STREAM_OPEN in ctrl_q so new connections bypass bulk queues and cwnd.
+            g.ctrl_q.push_back(RudpFrame::StreamOpen {
+                stream_id: sid,
+                target,
+            });
             g.recv_streams.insert(
                 sid,
                 RecvStream {
@@ -1409,7 +1437,6 @@ impl RudpSession {
                 pending: VecDeque::new(),
                 fin_queued: false,
                 fin_sent: false,
-                open_queued: None,
                 reset: false,
                 space_notify: Arc::clone(&sn),
             });
@@ -1791,15 +1818,17 @@ impl SessionDriver {
             }
             _ => None,
         };
+        let saw_gap = self.recv_largest > 0
+            && (pn > self.recv_largest + 1 || pn < self.recv_largest);
         let accepted = match frames_slice {
-            Some(fr) => self.process_frames(fr, now, true),
+            Some(fr) => self.process_frames(fr, now, true, saw_gap),
             None => true,
         };
         if accepted {
             self.record_recv_pn(pn, now);
         }
         if let Some(rec) = recovered
-            && self.process_frames(&rec, now, false)
+            && self.process_frames(&rec, now, false, false)
         {
             self.recv_acked_total = self.recv_acked_total.wrapping_add(1);
         }
@@ -1827,15 +1856,18 @@ impl SessionDriver {
         let _ = out_of_order;
     }
 
-    fn process_frames(&mut self, raw: &[u8], now: Instant, count_for_ack: bool) -> bool {
+    fn process_frames(
+        &mut self,
+        raw: &[u8],
+        now: Instant,
+        count_for_ack: bool,
+        saw_gap: bool,
+    ) -> bool {
         let Ok(frames) = RudpFrame::decode_all(raw) else {
             return false;
         };
         let mut saw_reliable = false;
         let mut all_accepted = true;
-        let mut saw_gap = self.recv_largest > 1
-            && self.recv_set.len() > 1
-            && !self.recv_set.contains_key(&(self.recv_largest - 1));
         for frame in frames {
             match frame {
                 RudpFrame::Ack(ack) => self.process_ack(ack, now),
@@ -1926,7 +1958,6 @@ impl SessionDriver {
                 self.ack_deadline = Some(now + RUDP_ACK_DELAY);
             }
         }
-        let _ = &mut saw_gap;
         all_accepted
     }
 
@@ -1960,31 +1991,44 @@ impl SessionDriver {
             self.cc.update_rtt(r, now);
         }
 
-        // Fast retransmit: any unacked packet skipped by >= REORDER_PKT_THRESHOLD packets.
-        let loss_cutoff = self.highest_acked.saturating_sub(REORDER_PKT_THRESHOLD);
-        if self.highest_acked > REORDER_PKT_THRESHOLD {
-            let lost_pns: Vec<u64> = self
-                .in_flight
-                .range(..=loss_cutoff)
-                .map(|(&k, _)| k)
-                .collect();
-            if !lost_pns.is_empty() {
-                let mut g = self.shared.lock().expect("rudp lock");
-                let mut lost_count = 0u64;
-                for pn in lost_pns {
-                    if let Some(pkt) = self.in_flight.remove(&pn) {
-                        self.bytes_in_flight = self.bytes_in_flight.saturating_sub(pkt.size);
-                        lost_count += 1;
-                        if !pkt.is_parity {
-                            for fr in pkt.frames {
-                                g.retrans_q.push_back(fr);
-                            }
+        // RFC 9002 packet-threshold (3) + time-threshold (9/8 * srtt, min 25ms) loss detection.
+        let loss_delay = self
+            .cc
+            .srtt
+            .mul_f64(9.0 / 8.0)
+            .max(Duration::from_millis(25));
+        let pkt_cutoff = self.highest_acked.saturating_sub(REORDER_PKT_THRESHOLD);
+        let parity_expire = self.cc.pto().mul_f64(2.0);
+        let lost_pns: Vec<u64> = self
+            .in_flight
+            .iter()
+            .filter(|(pn, pkt)| {
+                let pn = **pn;
+                if pkt.is_parity && now.saturating_duration_since(pkt.sent_at) >= parity_expire {
+                    return true;
+                }
+                (self.highest_acked > REORDER_PKT_THRESHOLD && pn <= pkt_cutoff)
+                    || (pn < self.highest_acked
+                        && now.saturating_duration_since(pkt.sent_at) >= loss_delay)
+            })
+            .map(|(&pn, _)| pn)
+            .collect();
+        if !lost_pns.is_empty() {
+            let mut g = self.shared.lock().expect("rudp lock");
+            let mut lost_count = 0u64;
+            for pn in lost_pns {
+                if let Some(pkt) = self.in_flight.remove(&pn) {
+                    self.bytes_in_flight = self.bytes_in_flight.saturating_sub(pkt.size);
+                    lost_count += 1;
+                    if !pkt.is_parity {
+                        for fr in pkt.frames {
+                            g.retrans_q.push_back(fr);
                         }
                     }
                 }
-                if lost_count > 0 {
-                    self.cc.record_loss(lost_count, now);
-                }
+            }
+            if lost_count > 0 {
+                self.cc.record_loss(lost_count, now);
             }
         }
         self.record_ack_stats(now);
@@ -2000,11 +2044,13 @@ impl SessionDriver {
     }
 
     fn update_pto_deadline(&mut self) {
-        if let Some((_, oldest)) = self.in_flight.iter().next() {
-            self.pto_deadline = Some(oldest.sent_at + self.cc.pto());
-        } else {
-            self.pto_deadline = None;
-        }
+        self.pto_deadline = self
+            .in_flight
+            .values()
+            .filter(|p| !p.is_parity)
+            .map(|p| p.sent_at)
+            .min()
+            .map(|oldest| oldest + self.cc.pto());
     }
 
     fn handle_pto(&mut self, now: Instant) {
@@ -2012,17 +2058,29 @@ impl SessionDriver {
             self.pto_deadline = None;
             return;
         }
+        let parity_expire = self.cc.pto().mul_f64(2.0);
+        let stale_parity: Vec<u64> = self
+            .in_flight
+            .iter()
+            .filter(|(_, p)| p.is_parity && now.saturating_duration_since(p.sent_at) >= parity_expire)
+            .map(|(&pn, _)| pn)
+            .collect();
+        for pn in stale_parity {
+            if let Some(pkt) = self.in_flight.remove(&pn) {
+                self.bytes_in_flight = self.bytes_in_flight.saturating_sub(pkt.size);
+            }
+        }
         let cutoff = now.checked_sub(self.cc.pto()).unwrap_or(now);
-        if now.duration_since(self.last_retrans_at) < Duration::from_millis(80) {
-            self.pto_deadline = Some(now + Duration::from_millis(80));
+        if now.duration_since(self.last_retrans_at) < PTO_COOLDOWN {
+            self.pto_deadline = Some(now + PTO_COOLDOWN);
             return;
         }
         self.last_retrans_at = now;
         let expired: Vec<u64> = self
             .in_flight
             .iter()
-            .filter(|(_, p)| p.sent_at <= cutoff)
-            .take(2)
+            .filter(|(_, p)| !p.is_parity && p.sent_at <= cutoff)
+            .take(PTO_MAX_BATCH)
             .map(|(&pn, _)| pn)
             .collect();
         if expired.is_empty() {
@@ -2035,10 +2093,8 @@ impl SessionDriver {
             if let Some(pkt) = self.in_flight.remove(&pn) {
                 self.bytes_in_flight = self.bytes_in_flight.saturating_sub(pkt.size);
                 lost_count += 1;
-                if !pkt.is_parity {
-                    for fr in pkt.frames {
-                        g.retrans_q.push_back(fr);
-                    }
+                for fr in pkt.frames {
+                    g.retrans_q.push_back(fr);
                 }
             }
         }
@@ -2229,38 +2285,37 @@ impl SessionDriver {
             frames.push(fr);
         }
 
-        // Round-robin new stream data
+        // Two-pass round-robin: interactive streams (<= 4 KiB pending) strictly ahead of bulk.
         if can_send_data {
-            let tries = g.send_rr.len();
-            for _ in 0..tries {
-                if budget.saturating_sub(used) < 24 {
-                    break;
+            let mut interactive = VecDeque::new();
+            let mut bulk = VecDeque::new();
+            while let Some(sid) = g.send_rr.pop_front() {
+                let is_interactive = g
+                    .send_streams
+                    .get(&sid)
+                    .is_some_and(|st| st.pending.len() <= INTERACTIVE_PENDING_THRESHOLD);
+                if is_interactive {
+                    interactive.push_back(sid);
+                } else {
+                    bulk.push_back(sid);
                 }
-                let Some(sid) = g.send_rr.pop_front() else {
-                    break;
-                };
+            }
+            let mut ordered = Vec::with_capacity(interactive.len() + bulk.len());
+            ordered.extend(interactive);
+            ordered.extend(bulk);
+            for sid in ordered {
+                if budget.saturating_sub(used) < 24 {
+                    g.send_rr.push_back(sid);
+                    continue;
+                }
                 let mut requeue = false;
                 let mut reap = false;
                 if let Some(st) = g.send_streams.get_mut(&sid) {
                     if st.reset {
                         reap = true;
                     } else {
-                        if let Some(target) = st.open_queued.clone() {
-                            let open_fr = RudpFrame::StreamOpen {
-                                stream_id: sid,
-                                target,
-                            };
-                            let need = open_fr.encoded_len_hint();
-                            if used + need <= budget {
-                                st.open_queued = None;
-                                used += need;
-                                frames.push(open_fr);
-                            } else {
-                                requeue = true;
-                            }
-                        }
                         let room = budget.saturating_sub(used);
-                        if st.open_queued.is_none() && room >= 17 {
+                        if room >= 17 {
                             let win_left = st.max_send_offset.saturating_sub(st.next_offset) as usize;
                             let max_chunk = (room - 16).min(RUDP_MAX_STREAM_DATA).min(win_left);
                             if !st.pending.is_empty() && max_chunk > 0 {
@@ -2303,6 +2358,8 @@ impl SessionDriver {
                             } else if !st.pending.is_empty() {
                                 requeue = true;
                             }
+                        } else {
+                            requeue = true;
                         }
                     }
                 }
@@ -2332,31 +2389,48 @@ impl SessionDriver {
         (frames, is_pure_ack_or_pong)
     }
 
-    async fn flush_pending_parity(&mut self, sock: &UdpSocket, peer: Option<SocketAddr>) {
-        while let Some(parity_pt) = self.pending_parity.pop_front() {
-            let pn = self.next_pkt_num;
-            self.next_pkt_num += 1;
-            if seal_rudp_packet(&self.send_cipher, self.conn_id, pn, &parity_pt, &mut self.wire_buf)
-                .is_ok()
-            {
-                let res = match peer {
-                    Some(addr) => sock.send_to(&self.wire_buf, addr).await,
-                    None => sock.send(&self.wire_buf).await,
-                };
-                if res.is_ok() {
-                    let now = Instant::now();
-                    let sz = self.wire_buf.len();
-                    self.bytes_in_flight += sz;
-                    self.in_flight.insert(
-                        pn,
-                        InFlightPacket {
-                            sent_at: now,
-                            size: sz,
-                            is_parity: true,
-                            frames: Vec::new(),
-                        },
-                    );
-                }
+    fn has_queued_data(&self) -> bool {
+        let g = self.shared.lock().expect("rudp lock");
+        !g.ctrl_q.is_empty() || !g.retrans_q.is_empty() || !g.send_rr.is_empty()
+    }
+
+    fn estimate_wire_size(frames: &[RudpFrame]) -> usize {
+        frames
+            .iter()
+            .map(RudpFrame::encoded_len_hint)
+            .sum::<usize>()
+            .saturating_add(40)
+            .clamp(64, MAX_RUDP_WIRE)
+    }
+
+    async fn send_parity_packet(
+        &mut self,
+        sock: &UdpSocket,
+        peer: Option<SocketAddr>,
+        parity_pt: &[u8],
+    ) {
+        let pn = self.next_pkt_num;
+        self.next_pkt_num += 1;
+        if seal_rudp_packet(&self.send_cipher, self.conn_id, pn, parity_pt, &mut self.wire_buf)
+            .is_ok()
+        {
+            let res = match peer {
+                Some(addr) => sock.send_to(&self.wire_buf, addr).await,
+                None => sock.send(&self.wire_buf).await,
+            };
+            if res.is_ok() {
+                let now = Instant::now();
+                let sz = self.wire_buf.len();
+                self.bytes_in_flight += sz;
+                self.in_flight.insert(
+                    pn,
+                    InFlightPacket {
+                        sent_at: now,
+                        size: sz,
+                        is_parity: true,
+                        frames: Vec::new(),
+                    },
+                );
             }
         }
     }
@@ -2376,6 +2450,17 @@ impl SessionDriver {
             }
         }
         let has_reliable = frames.iter().any(RudpFrame::is_retransmittable);
+        let has_ctrl = frames.iter().any(|f| {
+            matches!(
+                f,
+                RudpFrame::StreamOpen { .. }
+                    | RudpFrame::StreamReset { .. }
+                    | RudpFrame::StreamWindow { .. }
+            )
+        });
+        let has_stream_data = frames
+            .iter()
+            .any(|f| matches!(f, RudpFrame::StreamData { .. }));
         let (pt, parity_opt) = if has_reliable && !is_pure_ack_or_pong {
             let k = self.cc.fec_k(self.fec_mode, now);
             self.fec_enc.push_data(&self.frame_buf, k)
@@ -2416,9 +2501,26 @@ impl SessionDriver {
                 }
             }
         }
-        if let Some(p) = parity_opt {
+        // Enqueue FEC parity for paced transmission (never burst unpaced).
+        if let Some(p) = parity_opt
+            && self.pending_parity.len() < MAX_PENDING_PARITY
+        {
             self.pending_parity.push_back(p);
-            self.flush_pending_parity(sock, peer).await;
+        }
+        // Proactive paced duplicate for critical control/tail packets under >=3% loss.
+        if !is_pure_ack_or_pong
+            && self.fec_mode != FecMode::Off
+            && self.cc.loss_rate(now) >= 0.03
+            && self.pending_parity.len() < MAX_PENDING_PARITY
+            && (has_ctrl
+                || (has_stream_data
+                    && self.frame_buf.len() <= SMALL_TAIL_DUP_BYTES
+                    && !self.has_queued_data()))
+        {
+            let mut dup = Vec::with_capacity(1 + self.frame_buf.len());
+            dup.push(PKT_FLAG_NORMAL);
+            dup.extend_from_slice(&self.frame_buf);
+            self.pending_parity.push_back(dup);
         }
     }
 
@@ -2779,30 +2881,33 @@ impl ServerRudpManager {
                         .push_back(RudpFrame::Ping { ts_ms: drv.now_ms() });
                 }
 
-                // Drain bursts of incoming packets first so ACKs/data are processed promptly.
+                // Drain small bursts of incoming packets, flushing early when an ACK is due.
                 let mut drained = 0;
-                while drained < 64 {
+                while drained < MAX_RX_DRAIN_PER_ITER {
                     match pkt_rx.try_recv() {
                         Ok((pkt, src)) => {
-                            if drv.handle_incoming(&pkt, Instant::now()) {
+                            let rx_now = Instant::now();
+                            if drv.handle_incoming(&pkt, rx_now) {
                                 cur_peer = src;
                             }
                             drained += 1;
+                            if drv.ack_deadline.is_some_and(|d| rx_now >= d) {
+                                break;
+                            }
                         }
                         Err(_) => break,
                     }
                 }
 
-                let now = Instant::now();
                 let mut sent_any = false;
-                for _ in 0..32 {
-                    let (frames, pure_ack) = drv.collect_next_packet(now);
-                    if frames.is_empty() {
-                        break;
-                    }
-                    sent_any = true;
-                    if !pure_ack {
-                        let est = MAX_RUDP_WIRE;
+                for _ in 0..MAX_TX_BURST_PER_ITER {
+                    let now = Instant::now();
+                    let ack_due = drv.ack_deadline.is_some_and(|d| now >= d);
+                    if !ack_due
+                        && let Some(parity_pt) = drv.pending_parity.pop_front()
+                    {
+                        sent_any = true;
+                        let est = (parity_pt.len() + RUDP_HDR_LEN + AEAD_TAG_LEN).min(MAX_RUDP_WIRE);
                         let mut cancelled = false;
                         while let Some(wait) = drv.cc.try_consume(est, Instant::now()) {
                             tokio::select! {
@@ -2820,9 +2925,37 @@ impl ServerRudpManager {
                         if cancelled || drv.closed.load(Ordering::Relaxed) {
                             break;
                         }
+                        drv.send_parity_packet(&drv_sock, Some(cur_peer), &parity_pt)
+                            .await;
+                    } else {
+                        let (frames, pure_ack) = drv.collect_next_packet(now);
+                        if frames.is_empty() {
+                            break;
+                        }
+                        sent_any = true;
+                        if !pure_ack {
+                            let est = SessionDriver::estimate_wire_size(&frames);
+                            let mut cancelled = false;
+                            while let Some(wait) = drv.cc.try_consume(est, Instant::now()) {
+                                tokio::select! {
+                                    _ = drv_shut.cancelled() => { cancelled = true; break; }
+                                    _ = tokio::time::sleep(wait) => {}
+                                    pkt = pkt_rx.recv() => {
+                                        if let Some((b, src)) = pkt
+                                            && drv.handle_incoming(&b, Instant::now())
+                                        {
+                                            cur_peer = src;
+                                        }
+                                    }
+                                }
+                            }
+                            if cancelled || drv.closed.load(Ordering::Relaxed) {
+                                break;
+                            }
+                        }
+                        drv.send_frames(&drv_sock, Some(cur_peer), frames, pure_ack, Instant::now())
+                            .await;
                     }
-                    drv.send_frames(&drv_sock, Some(cur_peer), frames, pure_ack, Instant::now())
-                        .await;
                     if drv.closed.load(Ordering::Relaxed) {
                         break;
                     }
@@ -3204,27 +3337,31 @@ impl MirageRudpClient {
                 }
 
                 let mut drained = 0;
-                while drained < 64 {
+                while drained < MAX_RX_DRAIN_PER_ITER {
                     match in_rx.try_recv() {
                         Ok(pkt) => {
-                            let _ = drv.handle_incoming(&pkt, Instant::now());
+                            let rx_now = Instant::now();
+                            let _ = drv.handle_incoming(&pkt, rx_now);
                             drained += 1;
+                            if drv.ack_deadline.is_some_and(|d| rx_now >= d) {
+                                break;
+                            }
                         }
                         Err(_) => break,
                     }
                 }
 
-                let now = Instant::now();
                 let mut sent_any = false;
-                for _ in 0..32 {
-                    let (frames, pure_ack) = drv.collect_next_packet(now);
-                    if frames.is_empty() {
-                        break;
-                    }
-                    sent_any = true;
-                    if !pure_ack {
+                for _ in 0..MAX_TX_BURST_PER_ITER {
+                    let now = Instant::now();
+                    let ack_due = drv.ack_deadline.is_some_and(|d| now >= d);
+                    if !ack_due
+                        && let Some(parity_pt) = drv.pending_parity.pop_front()
+                    {
+                        sent_any = true;
+                        let est = (parity_pt.len() + RUDP_HDR_LEN + AEAD_TAG_LEN).min(MAX_RUDP_WIRE);
                         let mut cancelled = false;
-                        while let Some(wait) = drv.cc.try_consume(MAX_RUDP_WIRE, Instant::now()) {
+                        while let Some(wait) = drv.cc.try_consume(est, Instant::now()) {
                             tokio::select! {
                                 _ = drv_shut.cancelled() => { cancelled = true; break; }
                                 _ = tokio::time::sleep(wait) => {}
@@ -3238,9 +3375,34 @@ impl MirageRudpClient {
                         if cancelled || drv.closed.load(Ordering::Relaxed) {
                             break;
                         }
+                        drv.send_parity_packet(&active_sock, None, &parity_pt).await;
+                    } else {
+                        let (frames, pure_ack) = drv.collect_next_packet(now);
+                        if frames.is_empty() {
+                            break;
+                        }
+                        sent_any = true;
+                        if !pure_ack {
+                            let est = SessionDriver::estimate_wire_size(&frames);
+                            let mut cancelled = false;
+                            while let Some(wait) = drv.cc.try_consume(est, Instant::now()) {
+                                tokio::select! {
+                                    _ = drv_shut.cancelled() => { cancelled = true; break; }
+                                    _ = tokio::time::sleep(wait) => {}
+                                    pkt = in_rx.recv() => {
+                                        if let Some(b) = pkt {
+                                            let _ = drv.handle_incoming(&b, Instant::now());
+                                        }
+                                    }
+                                }
+                            }
+                            if cancelled || drv.closed.load(Ordering::Relaxed) {
+                                break;
+                            }
+                        }
+                        drv.send_frames(&active_sock, None, frames, pure_ack, Instant::now())
+                            .await;
                     }
-                    drv.send_frames(&active_sock, None, frames, pure_ack, Instant::now())
-                        .await;
                     if drv.closed.load(Ordering::Relaxed) {
                         break;
                     }
@@ -3536,11 +3698,153 @@ mod tests {
         assert!((pace - 25_000_000.0).abs() < 100_000.0, "pace={pace}");
         assert_eq!(cc.fec_k(FecMode::Auto, t1), Some(4));
 
-        // Bufferbloat: srtt spikes > min_rtt + 150ms -> delay_scale < 1.0
+        // Bufferbloat: srtt spikes > min_rtt + 40ms -> delay_scale < 1.0
         for _ in 0..8 {
             cc.update_rtt(Duration::from_millis(500), t1);
         }
         assert!(cc.delay_scale() < 0.85, "delay_scale={}", cc.delay_scale());
+    }
+
+    #[test]
+    fn brutal_cc_rolling_min_rtt_no_bloat_amplification_and_cwnd_cap() {
+        let t0 = Instant::now();
+        let mut cc = BrutalController::new(50_000, t0);
+        cc.update_rtt(Duration::from_millis(200), t0);
+        // Sustained congestion past 60s must NOT overwrite rolling min_rtt.
+        for s in 1..=90 {
+            let now = t0 + Duration::from_secs(s);
+            cc.update_rtt(Duration::from_millis(550), now);
+        }
+        let t90 = t0 + Duration::from_secs(90);
+        assert_eq!(cc.min_rtt(), Duration::from_millis(200));
+        // Heavy loss while bloated must scale down without 1/ack_rate amplification.
+        cc.record_ack(60, t90);
+        cc.record_loss(40, t90);
+        let ds = cc.delay_scale();
+        assert!(ds < 0.50, "ds={ds}");
+        let pace = cc.pace_bps(t90);
+        assert!(pace <= 50_000_000.0 * ds + 1.0, "pace={pace} ds={ds}");
+        // cwnd stays bounded by min_rtt * 1.5 and MAX_CWND_BYTES.
+        assert!(cc.cwnd_bytes(t90) <= MAX_CWND_BYTES);
+        // Unbloated heavy loss caps loss compensation at 1/0.75.
+        let mut cc2 = BrutalController::new(20_000, t0);
+        let t2 = t0 + Duration::from_secs(1);
+        cc2.update_rtt(Duration::from_millis(200), t2);
+        cc2.record_ack(60, t2);
+        cc2.record_loss(40, t2);
+        assert!((cc2.pace_bps(t2) - 20_000_000.0 / 0.75).abs() < 100_000.0);
+    }
+
+    #[test]
+    fn rudp_priority_scheduling_and_time_based_loss_detection() {
+        let now = Instant::now();
+        let psk = SecretKey::from_bytes([1u8; 32]);
+        let keys = derive_rudp_keys(
+            &psk,
+            &[2u8; 32],
+            99,
+            &[3u8; 24],
+            &[4u8; 16],
+            &[5u8; 32],
+            &[6u8; 32],
+            CipherSuite::Aes256Gcm,
+        );
+        let shared = Arc::new(StdMutex::new(SharedState::new(
+            RUDP_SERVER_INIT_WINDOW,
+            RUDP_CLIENT_INIT_WINDOW,
+        )));
+        let notify = Arc::new(Notify::new());
+        let closed = Arc::new(AtomicBool::new(false));
+        let last_active = Arc::new(AtomicU64::new(0));
+        let last_ack_bits = Arc::new(AtomicU64::new(1.0f64.to_bits()));
+        let has_samples = Arc::new(AtomicBool::new(false));
+        let mut drv = SessionDriver::new(
+            99,
+            false,
+            DataCipher::new(keys.cipher, &keys.c2s),
+            DataCipher::new(keys.cipher, &keys.s2c),
+            20_000,
+            FecMode::Auto,
+            Arc::clone(&shared),
+            notify,
+            closed,
+            last_active,
+            last_ack_bits,
+            has_samples,
+            None,
+        );
+        {
+            let mut g = shared.lock().unwrap();
+            let sn1 = Arc::new(Notify::new());
+            let sn2 = Arc::new(Notify::new());
+            g.send_streams.insert(
+                1,
+                SendStream {
+                    next_offset: 0,
+                    max_send_offset: RUDP_SERVER_INIT_WINDOW,
+                    pending: VecDeque::from(vec![b'B'; 100 * 1024]),
+                    fin_queued: false,
+                    fin_sent: false,
+                    reset: false,
+                    space_notify: sn1,
+                },
+            );
+            g.send_rr.push_back(1);
+            g.send_streams.insert(
+                3,
+                SendStream {
+                    next_offset: 0,
+                    max_send_offset: RUDP_SERVER_INIT_WINDOW,
+                    pending: VecDeque::from(vec![b'I'; 512]),
+                    fin_queued: false,
+                    fin_sent: false,
+                    reset: false,
+                    space_notify: sn2,
+                },
+            );
+            g.send_rr.push_back(3);
+            g.ctrl_q.push_back(RudpFrame::StreamOpen {
+                stream_id: 5,
+                target: TargetAddr::V4(std::net::Ipv4Addr::LOCALHOST, 443),
+            });
+        }
+        let (frames, _) = drv.collect_next_packet(now);
+        assert!(matches!(frames[0], RudpFrame::StreamOpen { stream_id: 5, .. }));
+        assert!(matches!(frames[1], RudpFrame::StreamData { stream_id: 3, .. }));
+
+        // RFC 9002 time-based loss detection: pkt 1 skipped by only pkt 2 (>= 9/8*srtt old).
+        drv.cc.update_rtt(Duration::from_millis(80), now);
+        let old = now - Duration::from_millis(120);
+        drv.in_flight.insert(
+            1,
+            InFlightPacket {
+                sent_at: old,
+                size: 1000,
+                is_parity: false,
+                frames: vec![RudpFrame::Ping { ts_ms: 1 }],
+            },
+        );
+        drv.in_flight.insert(
+            2,
+            InFlightPacket {
+                sent_at: now - Duration::from_millis(80),
+                size: 1000,
+                is_parity: false,
+                frames: vec![RudpFrame::Ping { ts_ms: 2 }],
+            },
+        );
+        drv.bytes_in_flight = 2000;
+        let ack = AckFrame {
+            largest_acked: 2,
+            ack_delay_ms: 0,
+            first_ack_range: 0,
+            ranges: vec![],
+            recv_acked_total: 1,
+            recv_lost_total: 0,
+        };
+        drv.process_ack(ack, now);
+        assert!(!drv.in_flight.contains_key(&1), "pkt 1 must be declared lost by time threshold");
+        assert!(!shared.lock().unwrap().retrans_q.is_empty());
     }
 
     #[test]
