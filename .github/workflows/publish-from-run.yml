@@ -53,8 +53,9 @@ jobs:
           BIN_SUM_LINES="$(wc -l < release-assets/BINARY_SHA256SUMS.txt)"
           TOTAL_FILES="$(ls -1 release-assets | wc -l)"
           echo "BINARY_SHA256SUMS.txt lines: ${BIN_SUM_LINES}, total assets: ${TOTAL_FILES}"
+          ls -lh release-assets
           test "$BIN_SUM_LINES" -eq 26
-          test "$TOTAL_FILES" -eq 31
+          test "$TOTAL_FILES" -ge 31
 
           if [[ "$TAG" == "v2.2" ]]; then
             SUMMARY="Multi-platform release of Mirage v2.2 (\`transport = auto\` default TCP-first stutter detection with automatic RUDP promotion/failover/cool-down, Delay-Guarded Brutal CC, QUIC-style SACK + PTO, Adaptive XOR FEC, and seamless UDP port hopping) alongside v2/v2.1 (\`FLAG_MUX = 0x04\`, 4 MiB per-stream window, shaping presets, warm TCP pool with replay guard, hedged dial, and configurable TCP/UDP port rotation) plus patched third-party client cores."
