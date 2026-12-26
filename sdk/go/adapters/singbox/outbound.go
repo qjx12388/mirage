@@ -24,6 +24,10 @@ type Options struct {
 	Camouflage     string                                                            `json:"camouflage,omitempty"`
 	TLSSNI         string                                                            `json:"tls_sni,omitempty"`
 	UDPMode        string                                                            `json:"udp_mode,omitempty"`
+	Transport      string                                                            `json:"transport,omitempty"`
+	UpMbps         int                                                               `json:"up_mbps,omitempty"`
+	DownMbps       int                                                               `json:"down_mbps,omitempty"`
+	FEC            string                                                            `json:"fec,omitempty"`
 	Shaping        string                                                            `json:"shaping,omitempty"`
 	PoolMinIdle    int                                                               `json:"pool_min_idle,omitempty"`
 	PoolIdleTTL    int                                                               `json:"pool_idle_ttl,omitempty"`
@@ -72,6 +76,10 @@ func NewOutbound(tag string, opts Options) (*Outbound, error) {
 		Camouflage:     camo,
 		TLSSNI:         sni,
 		UDPMode:        udpMode,
+		Transport:      mirage.TransportMode(strings.ToLower(strings.TrimSpace(opts.Transport))),
+		UpMbps:         opts.UpMbps,
+		DownMbps:       opts.DownMbps,
+		FEC:            strings.ToLower(strings.TrimSpace(opts.FEC)),
 		ShapingProfile: opts.Shaping,
 		Pool: mirage.PoolConfig{
 			MinIdle: opts.PoolMinIdle,

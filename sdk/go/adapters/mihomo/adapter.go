@@ -25,6 +25,10 @@ type Option struct {
 	SNI            string                                                            `proxy:"sni,omitempty"`
 	UDPMode        string                                                            `proxy:"udp-mode,omitempty"`
 	UDP            bool                                                              `proxy:"udp,omitempty"`
+	Transport      string                                                            `proxy:"transport,omitempty" json:"transport,omitempty"`
+	UpMbps         int                                                               `proxy:"up-mbps,omitempty" json:"up-mbps,omitempty"`
+	DownMbps       int                                                               `proxy:"down-mbps,omitempty" json:"down-mbps,omitempty"`
+	FEC            string                                                            `proxy:"fec,omitempty" json:"fec,omitempty"`
 	Shaping        string                                                            `proxy:"shaping,omitempty"`
 	PoolMinIdle    int                                                               `proxy:"pool-min-idle,omitempty"`
 	PoolIdleTTL    int                                                               `proxy:"pool-idle-ttl,omitempty"`
@@ -75,6 +79,10 @@ func NewAdapter(opt Option) (*Adapter, error) {
 		Camouflage:     camo,
 		TLSSNI:         sni,
 		UDPMode:        udpMode,
+		Transport:      mirage.TransportMode(strings.ToLower(strings.TrimSpace(opt.Transport))),
+		UpMbps:         opt.UpMbps,
+		DownMbps:       opt.DownMbps,
+		FEC:            strings.ToLower(strings.TrimSpace(opt.FEC)),
 		ShapingProfile: opt.Shaping,
 		Pool: mirage.PoolConfig{
 			MinIdle: opt.PoolMinIdle,

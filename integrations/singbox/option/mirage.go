@@ -11,6 +11,10 @@ type MirageOutboundOptions struct {
 	Camouflage     string      `json:"camouflage,omitempty"`
 	TLSSNI         string      `json:"tls_sni,omitempty"`
 	UDPMode        string      `json:"udp_mode,omitempty"`
+	Transport      string      `json:"transport,omitempty"`
+	UpMbps         int         `json:"up_mbps,omitempty"`
+	DownMbps       int         `json:"down_mbps,omitempty"`
+	FEC            string      `json:"fec,omitempty"`
 	Shaping        string      `json:"shaping,omitempty"`
 	PoolMinIdle    int         `json:"pool_min_idle,omitempty"`
 	PoolIdleTTL    int         `json:"pool_idle_ttl,omitempty"`

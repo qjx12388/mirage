@@ -24,6 +24,10 @@ type Settings struct {
 	Camouflage     string                                                            `json:"camouflage,omitempty"`
 	SNI            string                                                            `json:"sni,omitempty"`
 	UDPMode        string                                                            `json:"udpMode,omitempty"`
+	Transport      string                                                            `json:"transport,omitempty"`
+	UpMbps         int                                                               `json:"upMbps,omitempty"`
+	DownMbps       int                                                               `json:"downMbps,omitempty"`
+	FEC            string                                                            `json:"fec,omitempty"`
 	Cipher         string                                                            `json:"cipher,omitempty"`
 	Shaping        string                                                            `json:"shaping,omitempty"`
 	PoolMinIdle    int                                                               `json:"poolMinIdle,omitempty"`
@@ -78,6 +82,10 @@ func NewAdapter(s Settings) (*Adapter, error) {
 		Camouflage:     camo,
 		TLSSNI:         sni,
 		UDPMode:        udpMode,
+		Transport:      mirage.TransportMode(strings.ToLower(strings.TrimSpace(s.Transport))),
+		UpMbps:         s.UpMbps,
+		DownMbps:       s.DownMbps,
+		FEC:            strings.ToLower(strings.TrimSpace(s.FEC)),
 		Cipher:         cipher,
 		ShapingProfile: s.Shaping,
 		Pool: mirage.PoolConfig{
