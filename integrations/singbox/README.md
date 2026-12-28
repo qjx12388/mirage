@@ -17,7 +17,7 @@ Pinned upstream commit: `ad93cbc1c4088f025dcc57842f66e76cb8c29085` (`go 1.26.11`
 ./integrations/singbox/apply.sh /path/to/sing-box /path/to/mirage/sdk/go
 cd /path/to/sing-box
 GOTOOLCHAIN=auto go mod tidy
-GOTOOLCHAIN=auto go build ./cmd/sing-box
+GOTOOLCHAIN=auto go build -tags with_gvisor,with_tailscale ./cmd/sing-box
 ```
 
 See [docs/integrations/singbox.md](../../docs/integrations/singbox.md) for full upstream source analysis, Hiddify (`hiddify-core` / `hiddify-app`), and v2rayN (`ECoreType.sing_box`) details.

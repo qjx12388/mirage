@@ -55,4 +55,4 @@ fi
 
 echo "Done. Next step inside $SINGBOX_DIR (GOTOOLCHAIN=auto if local Go < 1.26.11):"
 echo "  GOTOOLCHAIN=auto go mod tidy"
-echo "  GOTOOLCHAIN=auto go build ./cmd/sing-box"
+echo "  GOTOOLCHAIN=auto go build -tags with_gvisor,with_tailscale ./cmd/sing-box"
