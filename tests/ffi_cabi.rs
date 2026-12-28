@@ -86,6 +86,7 @@ fn c_abi_end_to_end_and_null_safety() {
                     chaff_prob: 0.0,
                     ..Default::default()
                 },
+                tailscale: mirage::config::TailscaleConfig::default(),
             },
             CancellationToken::new(),
         )
@@ -249,6 +250,7 @@ fn c_abi_concurrent_stream_and_udp_io() {
                     chaff_prob: 0.0,
                     ..Default::default()
                 },
+                tailscale: mirage::config::TailscaleConfig::default(),
             },
             CancellationToken::new(),
         )

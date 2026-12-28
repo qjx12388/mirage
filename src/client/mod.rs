@@ -1,7 +1,9 @@
+pub mod dns;
 pub mod mux;
 pub mod netstack;
 pub mod protect;
 pub mod route;
+pub mod router;
 pub mod tcp;
 pub mod tun_dev;
 pub mod udp;
@@ -16,12 +18,13 @@ use tracing::{info, warn};
 
 use std::time::Duration;
 
-use crate::config::{ClientConfig, TransportMode, decode_psk, parse_ipv4_cidr};
+use crate::config::{ClientConfig, TransportMode, decode_psk, ipv4_in_cidr, parse_ipv4_cidr};
 use crate::client::protect::detect_default_route;
 use crate::client::route::RouteGuard;
 use crate::client::tcp::MirageTcpClient;
 use crate::client::udp::MirageUdpClient;
 use crate::rudp::{MirageRudpClient, RudpClientConfig};
+use crate::tailscale::TailscaleBridge;
 use crate::{MirageError, Result};
 
 async fn resolve_endpoint(endpoint: &str) -> Result<SocketAddr> {
@@ -135,6 +138,17 @@ pub async fn run_client(mut cfg: ClientConfig, force_auto_route: bool) -> Result
 
     let mut tasks = Vec::new();
     let mut route_guard: Option<RouteGuard> = None;
+    let tailscale = if cfg.tailscale.enabled {
+        let ts = TailscaleBridge::start(
+            cfg.tailscale.clone(),
+            outbound_iface.clone(),
+            shutdown.clone(),
+        )
+        .await?;
+        Some(Arc::new(ts))
+    } else {
+        None
+    };
 
     if cfg.tun.enabled {
         let (tun_dev, tun_name, offload_active) = tun_dev::create_tun_device(&cfg.tun)?;
@@ -328,16 +342,25 @@ pub async fn run_client(mut cfg: ClientConfig, force_auto_route: bool) -> Result
         bypass_ips.insert(server_tcp.ip());
         bypass_ips.insert(server_udp.ip());
         let mut bypass_cidrs = Vec::new();
+        let cgnat_net = std::net::Ipv4Addr::new(100, 64, 0, 0);
         for cidr in &cfg.tun.bypass_cidrs {
-            bypass_cidrs.push(parse_ipv4_cidr(cidr)?);
+            let (net, prefix) = parse_ipv4_cidr(cidr)?;
+            if tailscale.is_some() && ipv4_in_cidr(net, cgnat_net, 10) && prefix >= 10 {
+                warn!(
+                    "ignoring tun.bypass_cidrs entry '{cidr}' while [tailscale] is enabled so Tailnet and MagicDNS (100.100.100.100) stay reachable"
+                );
+                continue;
+            }
+            bypass_cidrs.push((net, prefix));
         }
 
         let ns_shutdown = shutdown.clone();
         let ns_tcp = Arc::clone(&tcp_client);
         let ns_udp = Arc::clone(&udp_client);
+        let ns_ts = tailscale.clone();
         let tcp_window_bytes = cfg.tun.tcp_window_bytes;
         tasks.push(tokio::spawn(async move {
-            if let Err(e) = netstack::run_netstack_bridge_with_window(
+            if let Err(e) = netstack::run_netstack_bridge_with_tailscale(
                 tun_in_rx,
                 tun_out_tx,
                 mtu,
@@ -346,6 +369,7 @@ pub async fn run_client(mut cfg: ClientConfig, force_auto_route: bool) -> Result
                 bypass_cidrs,
                 ns_tcp,
                 ns_udp,
+                ns_ts,
                 ns_shutdown,
             )
             .await
@@ -358,6 +382,9 @@ pub async fn run_client(mut cfg: ClientConfig, force_auto_route: bool) -> Result
     wait_for_shutdown_signal().await;
     info!("shutting down Mirage client");
     shutdown.cancel();
+    if let Some(ts) = tailscale {
+        ts.shutdown().await;
+    }
     if let Some(mut guard) = route_guard {
         guard.cleanup();
     }

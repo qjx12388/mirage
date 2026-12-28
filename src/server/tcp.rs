@@ -1,17 +1,19 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{Mutex, Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, trace, warn};
 
-use crate::config::{CamouflageMode, ServerConfig, is_target_ip_allowed};
+use crate::config::{CamouflageMode, QUAD100_IPV4, ServerConfig, is_target_ip_allowed};
 use crate::crypto::{AEAD_TAG_LEN, SecretKey, random_range_u64};
 use crate::obfs::{PRINTABLE_PREFIX_LEN, TLS_RECORD_HEADER_LEN, unwrap_client_init};
 use crate::protocol::{
@@ -23,7 +25,53 @@ use crate::protocol::{
 use crate::replay::{ReplayCache, unix_now};
 use crate::server::fallback::handle_probe_fallback;
 use crate::server::mux::handle_mux;
+use crate::tailscale::{IpcStream, TailscaleBridge};
 use crate::{MirageError, Result};
+
+pub enum UpstreamStream {
+    Direct(TcpStream),
+    Tailscale(IpcStream),
+}
+
+impl AsyncRead for UpstreamStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            UpstreamStream::Direct(s) => Pin::new(s).poll_read(cx, buf),
+            UpstreamStream::Tailscale(s) => Pin::new(s).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for UpstreamStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            UpstreamStream::Direct(s) => Pin::new(s).poll_write(cx, buf),
+            UpstreamStream::Tailscale(s) => Pin::new(s).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            UpstreamStream::Direct(s) => Pin::new(s).poll_flush(cx),
+            UpstreamStream::Tailscale(s) => Pin::new(s).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            UpstreamStream::Direct(s) => Pin::new(s).poll_shutdown(cx),
+            UpstreamStream::Tailscale(s) => Pin::new(s).poll_shutdown(cx),
+        }
+    }
+}
 
 const MAX_UOT_SESSIONS_PER_CONN: usize = 512;
 const UOT_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -190,6 +238,7 @@ pub async fn run_tcp_server(
     cfg: Arc<ServerConfig>,
     psk: Arc<SecretKey>,
     replay_cache: Arc<ReplayCache>,
+    tailscale: Option<Arc<TailscaleBridge>>,
     shutdown: CancellationToken,
 ) {
     let probe_sem = Arc::new(Semaphore::new(cfg.max_probe_tasks));
@@ -206,12 +255,13 @@ pub async fn run_tcp_server(
                         let cfg = Arc::clone(&cfg);
                         let psk = Arc::clone(&psk);
                         let replay = Arc::clone(&replay_cache);
+                        let ts = tailscale.clone();
                         let sem = Arc::clone(&probe_sem);
                         let pool_sem = Arc::clone(&pool_sem);
                         let mux_sem = Arc::clone(&mux_sem);
                         let shutdown = shutdown.clone();
                         tokio::spawn(async move {
-                            handle_client(stream, peer, cfg, psk, replay, sem, pool_sem, mux_sem, shutdown).await;
+                            handle_client(stream, peer, cfg, psk, replay, ts, sem, pool_sem, mux_sem, shutdown).await;
                         });
                     }
                     Err(e) => {
@@ -231,6 +281,7 @@ async fn handle_client(
     cfg: Arc<ServerConfig>,
     psk: Arc<SecretKey>,
     replay_cache: Arc<ReplayCache>,
+    tailscale: Option<Arc<TailscaleBridge>>,
     probe_sem: Arc<Semaphore>,
     pool_sem: Arc<Semaphore>,
     mux_sem: Arc<Semaphore>,
@@ -248,28 +299,38 @@ async fn handle_client(
 
     match parsed.flags {
         FLAG_TCP_STREAM => {
-            if let Err(e) = handle_tcp_tunnel(stream, leftover, parsed, &cfg, &psk, shutdown).await
+            if let Err(e) =
+                handle_tcp_tunnel(stream, leftover, parsed, &cfg, &psk, tailscale.as_deref(), shutdown).await
             {
                 debug!("TCP tunnel from {peer} ended: {e}");
             }
         }
         FLAG_UDP_OVER_TCP => {
             if let Err(e) =
-                handle_udp_over_tcp(stream, leftover, parsed, &cfg, &psk, shutdown).await
+                handle_udp_over_tcp(stream, leftover, parsed, &cfg, &psk, tailscale, shutdown).await
             {
                 debug!("UDP-over-TCP tunnel from {peer} ended: {e}");
             }
         }
         FLAG_POOLED_TCP => {
-            if let Err(e) =
-                handle_pooled_tcp(stream, leftover, parsed, &cfg, &psk, pool_sem, shutdown).await
+            if let Err(e) = handle_pooled_tcp(
+                stream,
+                leftover,
+                parsed,
+                &cfg,
+                &psk,
+                tailscale.as_deref(),
+                pool_sem,
+                shutdown,
+            )
+            .await
             {
                 debug!("pooled TCP session from {peer} ended: {e}");
             }
         }
         FLAG_MUX => {
             if let Err(e) =
-                handle_mux(stream, leftover, parsed, &cfg, &psk, mux_sem, shutdown).await
+                handle_mux(stream, leftover, parsed, &cfg, &psk, tailscale, mux_sem, shutdown).await
             {
                 debug!("mux session from {peer} ended: {e}");
             }
@@ -479,12 +540,106 @@ pub async fn resolve_and_check_target(
     Ok(addrs[0])
 }
 
+/// Connects to `target` over Tailscale (for Tailnet IPs, accepted subnet routes, MagicDNS
+/// names, or public IPs when `exit_node_mode = "all"`) or directly via host TCP.
+/// Preserves the SSRF guard: loopback, metadata/link-local, and non-accepted RFC1918 remain
+/// denied when `allow_private` is false even when `[tailscale]` is enabled.
+pub async fn connect_upstream_tcp(
+    target: &TargetAddr,
+    allow_private: bool,
+    ts: Option<&TailscaleBridge>,
+) -> Result<UpstreamStream> {
+    if let Some(bridge) = ts {
+        let (ip_opt, port, domain_opt) = match target {
+            TargetAddr::V4(ip, p) => (Some(IpAddr::V4(*ip)), *p, None),
+            TargetAddr::V6(ip, p) => (Some(IpAddr::V6(*ip)), *p, None),
+            TargetAddr::Domain(host, p) => match host.parse::<IpAddr>() {
+                Ok(ip) => (Some(ip), *p, None),
+                Err(_) => (None, *p, Some(host.as_str())),
+            },
+            TargetAddr::None => return Err(MirageError::Protocol("missing target address".into())),
+        };
+        if port == 0 {
+            return Err(MirageError::Protocol("target port cannot be 0".into()));
+        }
+        if let Some(ip) = ip_opt {
+            if bridge.is_tailnet_or_accepted_ip(ip) {
+                let s = bridge.dial_tcp(&SocketAddr::new(ip, port).to_string()).await?;
+                return Ok(UpstreamStream::Tailscale(s));
+            }
+            if !is_target_ip_allowed(ip, allow_private) {
+                return Err(MirageError::TargetDenied(ip));
+            }
+            if bridge.should_route_ip(ip) {
+                let s = bridge.dial_tcp(&SocketAddr::new(ip, port).to_string()).await?;
+                return Ok(UpstreamStream::Tailscale(s));
+            }
+        } else if let Some(host) = domain_opt
+            && bridge.should_route_dns_name(host)
+        {
+            let s = bridge.dial_tcp(&format!("{host}:{port}")).await?;
+            return Ok(UpstreamStream::Tailscale(s));
+        }
+    }
+
+    let target_addrs = resolve_and_check_targets(target, allow_private).await?;
+    let stream = connect_happy_eyeballs(&target_addrs, Duration::from_secs(10)).await?;
+    let _ = stream.set_nodelay(true);
+    let _ = crate::client::protect::apply_tcp_keepalive_stream(&stream);
+    Ok(UpstreamStream::Direct(stream))
+}
+
+/// Checks whether a server-side UDP target should be forwarded through Tailscale
+/// (returning `Ok(Some((target_str, is_quad100_dns)))`), rejected by SSRF guard, or
+/// handled by normal host UDP (`Ok(None)`).
+pub fn should_route_server_udp_via_tailscale(
+    target: &TargetAddr,
+    allow_private: bool,
+    ts: Option<&TailscaleBridge>,
+) -> Result<Option<(String, bool)>> {
+    let Some(bridge) = ts else {
+        return Ok(None);
+    };
+    let (ip_opt, port, domain_opt) = match target {
+        TargetAddr::V4(ip, p) => (Some(IpAddr::V4(*ip)), *p, None),
+        TargetAddr::V6(ip, p) => (Some(IpAddr::V6(*ip)), *p, None),
+        TargetAddr::Domain(host, p) => match host.parse::<IpAddr>() {
+            Ok(ip) => (Some(ip), *p, None),
+            Err(_) => (None, *p, Some(host.as_str())),
+        },
+        TargetAddr::None => return Err(MirageError::Protocol("missing target address".into())),
+    };
+    if port == 0 {
+        return Err(MirageError::Protocol("target port cannot be 0".into()));
+    }
+    if let Some(ip) = ip_opt {
+        if ip == IpAddr::V4(QUAD100_IPV4) && port == 53 && bridge.magic_dns_enabled() {
+            return Ok(Some((SocketAddr::new(ip, port).to_string(), true)));
+        }
+        if bridge.is_tailnet_or_accepted_ip(ip) {
+            return Ok(Some((SocketAddr::new(ip, port).to_string(), false)));
+        }
+        if !is_target_ip_allowed(ip, allow_private) {
+            return Err(MirageError::TargetDenied(ip));
+        }
+        if bridge.should_route_ip(ip) {
+            return Ok(Some((SocketAddr::new(ip, port).to_string(), false)));
+        }
+    } else if let Some(host) = domain_opt
+        && bridge.should_route_dns_name(host)
+    {
+        return Ok(Some((format!("{host}:{port}"), false)));
+    }
+    Ok(None)
+}
+
 async fn handle_tcp_tunnel(
     mut stream: TcpStream,
     leftover: Vec<u8>,
     parsed: ParsedClientInit,
     cfg: &ServerConfig,
     psk: &SecretKey,
+    tailscale: Option<&TailscaleBridge>,
     shutdown: CancellationToken,
 ) -> Result<()> {
     let _ = crate::crypto::select_server_cipher(
@@ -492,10 +647,7 @@ async fn handle_tcp_tunnel(
         parsed.cipher_offer,
         parsed.cipher_prefer,
     )?;
-    let target_addrs = resolve_and_check_targets(&parsed.target, cfg.allow_private_targets).await?;
-    let target = connect_happy_eyeballs(&target_addrs, Duration::from_secs(10)).await?;
-    let _ = target.set_nodelay(true);
-    let _ = crate::client::protect::apply_tcp_keepalive_stream(&target);
+    let target = connect_upstream_tcp(&parsed.target, cfg.allow_private_targets, tailscale).await?;
 
     let (srv_wire, keys) = build_server_init(&parsed, psk, cfg.camouflage, cfg.cipher)?;
     stream.write_all(&srv_wire).await?;
@@ -522,12 +674,14 @@ async fn handle_tcp_tunnel(
     pump_mirage_stream(target, m_reader, m_writer, Some(shutdown)).await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_pooled_tcp(
     mut stream: TcpStream,
     leftover: Vec<u8>,
     parsed: ParsedClientInit,
     cfg: &ServerConfig,
     psk: &SecretKey,
+    tailscale: Option<&TailscaleBridge>,
     pool_sem: Arc<Semaphore>,
     shutdown: CancellationToken,
 ) -> Result<()> {
@@ -595,22 +749,14 @@ async fn handle_pooled_tcp(
     }
     drop(permit);
 
-    let target_addrs = match resolve_and_check_targets(&target_addr, cfg.allow_private_targets).await {
-        Ok(addrs) => addrs,
-        Err(e) => {
-            let _ = m_writer.write_close().await;
-            return Err(e);
-        }
-    };
-    let target = match connect_happy_eyeballs(&target_addrs, Duration::from_secs(10)).await {
+    let target = match connect_upstream_tcp(&target_addr, cfg.allow_private_targets, tailscale).await
+    {
         Ok(s) => s,
         Err(e) => {
             let _ = m_writer.write_close().await;
             return Err(e);
         }
     };
-    let _ = target.set_nodelay(true);
-    let _ = crate::client::protect::apply_tcp_keepalive_stream(&target);
 
     pump_mirage_stream(target, m_reader, m_writer, Some(shutdown)).await
 }
@@ -627,6 +773,7 @@ async fn handle_udp_over_tcp(
     parsed: ParsedClientInit,
     cfg: &ServerConfig,
     psk: &SecretKey,
+    tailscale: Option<Arc<TailscaleBridge>>,
     shutdown: CancellationToken,
 ) -> Result<()> {
     let (srv_wire, keys) = build_server_init(&parsed, psk, cfg.camouflage, cfg.cipher)?;
@@ -670,6 +817,7 @@ async fn handle_udp_over_tcp(
     // Key by (session_id, is_ipv6) so dual-stack traffic under one session never mixes families.
     let sessions: Arc<Mutex<HashMap<(u64, bool), UotEntry>>> =
         Arc::new(Mutex::new(HashMap::new()));
+    let ts_udp_sem = Arc::new(Semaphore::new(64));
     let mut evict_tick = tokio::time::interval(Duration::from_secs(15));
 
     loop {
@@ -696,6 +844,45 @@ async fn handle_udp_over_tcp(
                 let Ok(pkt) = UdpOverTcpPacket::decode(&payload) else {
                     continue;
                 };
+                match should_route_server_udp_via_tailscale(
+                    &pkt.addr,
+                    cfg.allow_private_targets,
+                    tailscale.as_deref(),
+                ) {
+                    Ok(Some((target_str, is_dns))) => {
+                        if let Some(ts) = tailscale.clone()
+                            && let Ok(permit) = Arc::clone(&ts_udp_sem).try_acquire_owned()
+                        {
+                            let tx = reply_tx.clone();
+                            let sid = pkt.session_id;
+                            let reply_addr = pkt.addr;
+                            let data = pkt.payload;
+                            tokio::spawn(async move {
+                                let _permit = permit;
+                                let res = if is_dns {
+                                    ts.query_dns(&data).await
+                                } else {
+                                    ts.send_udp(&target_str, &data, 5000).await
+                                };
+                                if let Ok(resp) = res {
+                                    let reply = UdpOverTcpPacket {
+                                        session_id: sid,
+                                        addr: reply_addr,
+                                        payload: resp,
+                                    };
+                                    if let Ok(encoded) = reply.encode()
+                                        && encoded.len() <= crate::protocol::MAX_FRAME_PAYLOAD
+                                    {
+                                        let _ = tx.send(encoded).await;
+                                    }
+                                }
+                            });
+                        }
+                        continue;
+                    }
+                    Err(_) => continue,
+                    Ok(None) => {}
+                }
                 let Ok(dst) = resolve_and_check_target(&pkt.addr, cfg.allow_private_targets).await else {
                     continue;
                 };

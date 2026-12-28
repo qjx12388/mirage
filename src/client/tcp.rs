@@ -714,6 +714,7 @@ mod tests {
                 cipher: CipherPreference::Auto,
                 shaping_profile: Some(ShapingProfile::Fast),
                 shaping: ShapingConfig::default(),
+                tailscale: crate::config::TailscaleConfig::default(),
             },
             CancellationToken::new(),
         )

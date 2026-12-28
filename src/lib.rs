@@ -8,6 +8,7 @@ pub mod protocol;
 pub mod replay;
 pub mod rudp;
 pub mod server;
+pub mod tailscale;
 pub mod uri;
 
 use std::net::IpAddr;

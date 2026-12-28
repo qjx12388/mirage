@@ -137,6 +137,7 @@ async fn tcp_proxy_all_modes_multimb_and_half_close() {
             cipher: CipherPreference::Auto,
             shaping_profile: None,
             shaping: fast_shaping(),
+            tailscale: mirage::config::TailscaleConfig::default(),
         };
         let srv = start_server(cfg, CancellationToken::new()).await.unwrap();
         let client = MirageTcpClient::new(
@@ -194,6 +195,7 @@ async fn native_udp_ooo_nat_rebinding_and_silent_drop() {
         cipher: CipherPreference::Auto,
         shaping_profile: None,
         shaping: fast_shaping(),
+        tailscale: mirage::config::TailscaleConfig::default(),
     };
     let srv = start_server(cfg, CancellationToken::new()).await.unwrap();
 
@@ -298,6 +300,7 @@ async fn udp_over_tcp_and_auto_blackhole_failover() {
         cipher: CipherPreference::Auto,
         shaping_profile: None,
         shaping: fast_shaping(),
+        tailscale: mirage::config::TailscaleConfig::default(),
     };
     let srv = start_server(cfg, CancellationToken::new()).await.unwrap();
     let tcp_client = Arc::new(MirageTcpClient::new(
@@ -413,6 +416,7 @@ async fn active_probe_decoy_replay_expired_and_ssrf_guard() {
             cipher: CipherPreference::Auto,
             shaping_profile: None,
             shaping: fast_shaping(),
+            tailscale: mirage::config::TailscaleConfig::default(),
         },
         CancellationToken::new(),
     )
@@ -477,6 +481,7 @@ async fn active_probe_decoy_replay_expired_and_ssrf_guard() {
             cipher: CipherPreference::Auto,
             shaping_profile: None,
             shaping: fast_shaping(),
+            tailscale: mirage::config::TailscaleConfig::default(),
         },
         CancellationToken::new(),
     )
@@ -549,6 +554,7 @@ async fn active_probe_decoy_replay_expired_and_ssrf_guard() {
             cipher: CipherPreference::Auto,
             shaping_profile: None,
             shaping: fast_shaping(),
+            tailscale: mirage::config::TailscaleConfig::default(),
         },
         CancellationToken::new(),
     )
@@ -586,6 +592,7 @@ async fn active_probe_decoy_replay_expired_and_ssrf_guard() {
             cipher: CipherPreference::Auto,
             shaping_profile: None,
             shaping: fast_shaping(),
+            tailscale: mirage::config::TailscaleConfig::default(),
         },
         CancellationToken::new(),
     )
@@ -674,6 +681,7 @@ fn mirage_uri_export_and_import_round_trip() {
         tun: Default::default(),
         pool: PoolConfig::default(),
         mux: MuxConfig::default(),
+        tailscale: mirage::config::TailscaleConfig::default(),
     };
 
     let uri = export_uri(&cfg).unwrap();
@@ -741,6 +749,7 @@ async fn tcp_abrupt_reset_does_not_hang() {
             cipher: CipherPreference::Auto,
             shaping_profile: None,
             shaping: fast_shaping(),
+            tailscale: mirage::config::TailscaleConfig::default(),
         },
         CancellationToken::new(),
     )
@@ -806,6 +815,7 @@ async fn udp_auto_failover_resists_replayed_s2c_packets() {
             cipher: CipherPreference::Auto,
             shaping_profile: None,
             shaping: fast_shaping(),
+            tailscale: mirage::config::TailscaleConfig::default(),
         },
         CancellationToken::new(),
     )
@@ -949,6 +959,7 @@ async fn concurrent_tcp_and_udp_stress() {
             cipher: CipherPreference::Auto,
             shaping_profile: None,
             shaping: fast_shaping(),
+            tailscale: mirage::config::TailscaleConfig::default(),
         },
         CancellationToken::new(),
     )
@@ -1059,6 +1070,7 @@ async fn udp_large_datagram_oversized_uot_isolation_and_dns_override() {
             cipher: CipherPreference::Auto,
             shaping_profile: None,
             shaping: fast_shaping(),
+            tailscale: mirage::config::TailscaleConfig::default(),
         },
         CancellationToken::new(),
     )
@@ -1245,6 +1257,7 @@ async fn cipher_negotiation_and_mismatch_rejection() {
             cipher: CipherPreference::Auto,
             shaping_profile: None,
             shaping: fast_shaping(),
+            tailscale: mirage::config::TailscaleConfig::default(),
         },
         CancellationToken::new(),
     )
@@ -1324,6 +1337,7 @@ async fn cipher_negotiation_and_mismatch_rejection() {
             cipher: CipherPreference::ChaCha20Poly1305,
             shaping_profile: None,
             shaping: fast_shaping(),
+            tailscale: mirage::config::TailscaleConfig::default(),
         },
         CancellationToken::new(),
     )
@@ -1383,6 +1397,7 @@ async fn udp_closed_port_econnrefused_does_not_fail_send() {
             cipher: CipherPreference::Auto,
             shaping_profile: None,
             shaping: fast_shaping(),
+            tailscale: mirage::config::TailscaleConfig::default(),
         },
         CancellationToken::new(),
     )
@@ -1565,6 +1580,7 @@ async fn udp_auto_recovery_rotates_ephemeral_port() {
             cipher: CipherPreference::Auto,
             shaping_profile: None,
             shaping: fast_shaping(),
+            tailscale: mirage::config::TailscaleConfig::default(),
         },
         CancellationToken::new(),
     )
@@ -1698,6 +1714,7 @@ async fn pooled_tcp_warm_sessions_ssrf_and_idle_timeout() {
             cipher: CipherPreference::Auto,
             shaping_profile: None,
             shaping: fast_shaping(),
+            tailscale: mirage::config::TailscaleConfig::default(),
         },
         CancellationToken::new(),
     )
@@ -1764,6 +1781,7 @@ async fn pooled_tcp_warm_sessions_ssrf_and_idle_timeout() {
             cipher: CipherPreference::Auto,
             shaping_profile: None,
             shaping: fast_shaping(),
+            tailscale: mirage::config::TailscaleConfig::default(),
         },
         CancellationToken::new(),
     )
@@ -1852,6 +1870,7 @@ async fn mux_multi_stream_window_update_ssrf_fin_drain_rotation_and_fallback() {
             cipher: CipherPreference::Auto,
             shaping_profile: Some(ShapingProfile::Fast),
             shaping: fast_shaping(),
+            tailscale: mirage::config::TailscaleConfig::default(),
         },
         CancellationToken::new(),
     )
@@ -2002,6 +2021,7 @@ async fn mux_multi_stream_window_update_ssrf_fin_drain_rotation_and_fallback() {
             cipher: CipherPreference::Auto,
             shaping_profile: Some(ShapingProfile::Fast),
             shaping: fast_shaping(),
+            tailscale: mirage::config::TailscaleConfig::default(),
         },
         CancellationToken::new(),
     )
@@ -2095,6 +2115,7 @@ async fn mux_multi_stream_window_update_ssrf_fin_drain_rotation_and_fallback() {
             cipher: CipherPreference::Auto,
             shaping_profile: Some(ShapingProfile::Fast),
             shaping: fast_shaping(),
+            tailscale: mirage::config::TailscaleConfig::default(),
         },
         CancellationToken::new(),
     )
@@ -2305,6 +2326,7 @@ async fn rudp_lossy_multistream_porthop_and_auto_fallback() {
             cipher: CipherPreference::Auto,
             shaping_profile: Some(ShapingProfile::Fast),
             shaping: fast_shaping(),
+            tailscale: mirage::config::TailscaleConfig::default(),
         },
         CancellationToken::new(),
     )
@@ -2446,6 +2468,7 @@ async fn rudp_lossy_multistream_porthop_and_auto_fallback() {
             cipher: CipherPreference::Auto,
             shaping_profile: Some(ShapingProfile::Fast),
             shaping: fast_shaping(),
+            tailscale: mirage::config::TailscaleConfig::default(),
         },
         CancellationToken::new(),
     )
@@ -2507,6 +2530,7 @@ async fn rudp_lossy_multistream_porthop_and_auto_fallback() {
             cipher: CipherPreference::Auto,
             shaping_profile: Some(ShapingProfile::Fast),
             shaping: fast_shaping(),
+            tailscale: mirage::config::TailscaleConfig::default(),
         },
         CancellationToken::new(),
     )
@@ -2591,6 +2615,7 @@ async fn rudp_auto_tcp_first_stutter_promotes_to_rudp() {
             cipher: CipherPreference::Auto,
             shaping_profile: Some(ShapingProfile::Fast),
             shaping: fast_shaping(),
+            tailscale: mirage::config::TailscaleConfig::default(),
         },
         CancellationToken::new(),
     )

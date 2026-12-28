@@ -15,19 +15,22 @@ use crate::protocol::{
     decode_mux_open, decode_mux_stream_id, decode_mux_window_update, encode_mux_stream_id,
     pump_mux_stream, recycle_mux_chunk,
 };
-use crate::server::tcp::{connect_happy_eyeballs, resolve_and_check_targets};
+use crate::server::tcp::connect_upstream_tcp;
+use crate::tailscale::TailscaleBridge;
 use crate::{MirageError, Result};
 
 const MUX_DATA_QUEUE_CAPACITY: usize = 256;
 const MUX_BATCH_BYTES: usize = 64 * 1024;
 const MUX_SERVER_IDLE_MIN_SECS: u64 = 240;
 
+#[allow(clippy::too_many_arguments)]
 pub async fn handle_mux(
     mut stream: TcpStream,
     leftover: Vec<u8>,
     parsed: ParsedClientInit,
     cfg: &ServerConfig,
     psk: &SecretKey,
+    tailscale: Option<Arc<TailscaleBridge>>,
     mux_sem: Arc<Semaphore>,
     shutdown: CancellationToken,
 ) -> Result<()> {
@@ -166,19 +169,13 @@ pub async fn handle_mux(
                         };
                         let mux_stream = MuxStream::new(inner);
                         let reg_clone = Arc::clone(&registry);
+                        let ts_clone = tailscale.clone();
                         let stream_stop = stop.child_token();
                         tokio::spawn(async move {
-                            let target_addrs = match resolve_and_check_targets(&target, allow_private).await {
-                                Ok(addrs) => addrs,
-                                Err(e) => {
-                                    debug!("mux stream {stream_id} target denied/unresolved: {e}");
-                                    reg_clone.reset_and_remove(stream_id);
-                                    return;
-                                }
-                            };
-                            let upstream = match connect_happy_eyeballs(
-                                &target_addrs,
-                                Duration::from_secs(10),
+                            let upstream = match connect_upstream_tcp(
+                                &target,
+                                allow_private,
+                                ts_clone.as_deref(),
                             )
                             .await
                             {
@@ -189,8 +186,6 @@ pub async fn handle_mux(
                                     return;
                                 }
                             };
-                            let _ = upstream.set_nodelay(true);
-                            let _ = crate::client::protect::apply_tcp_keepalive_stream(&upstream);
                             let _ = pump_mux_stream(upstream, mux_stream, Some(stream_stop)).await;
                         });
                     }

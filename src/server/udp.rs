@@ -18,7 +18,8 @@ use crate::protocol::{
 };
 use crate::replay::{ReplayCache, SlidingWindow, unix_now};
 use crate::rudp::{MAX_RUDP_WIRE, ServerRudpManager};
-use crate::server::tcp::resolve_and_check_target;
+use crate::server::tcp::{resolve_and_check_target, should_route_server_udp_via_tailscale};
+use crate::tailscale::TailscaleBridge;
 
 const MAX_UDP_SESSIONS: usize = 4096;
 const UDP_SESSION_IDLE_SECS: u64 = 60;
@@ -107,7 +108,60 @@ async fn forward_udp_packet(
     sessions: Arc<Mutex<HashMap<u64, ServerUdpSession>>>,
     cfg: Arc<ServerConfig>,
     udp_cache: Arc<UdpEpochCipherCache>,
+    tailscale: Option<Arc<TailscaleBridge>>,
+    ts_udp_sem: Arc<Semaphore>,
 ) {
+    match should_route_server_udp_via_tailscale(
+        &pkt.addr,
+        cfg.allow_private_targets,
+        tailscale.as_deref(),
+    ) {
+        Ok(Some((target_str, is_dns))) => {
+            if let Some(ts) = tailscale
+                && let Ok(permit) = ts_udp_sem.try_acquire_owned()
+            {
+                let shaping = cfg.effective_shaping();
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let res = if is_dns {
+                        ts.query_dns(&pkt.payload).await
+                    } else {
+                        ts.send_udp(&target_str, &pkt.payload, 5000).await
+                    };
+                    if let Ok(resp) = res
+                        && let Ok(mut rng) = SessionRng::from_os()
+                    {
+                        let rnow = unix_now();
+                        let mut wire = Vec::with_capacity(shaping.udp_max_wire_size);
+                        if encode_udp_datagram_into(
+                            &udp_cache,
+                            &mut rng,
+                            UDP_DIR_S2C,
+                            pkt.session_id,
+                            pkt.seq,
+                            rnow,
+                            &pkt.addr,
+                            &resp,
+                            rnow,
+                            shaping.udp_max_wire_size,
+                            shaping.udp_pad_max,
+                            &mut wire,
+                        )
+                        .is_ok()
+                        {
+                            let _ = socket.send_to(&wire, peer).await;
+                        }
+                    }
+                });
+            }
+            return;
+        }
+        Err(_) => {
+            debug!("UDP target denied for session {}", pkt.session_id);
+            return;
+        }
+        Ok(None) => {}
+    }
     let Ok(dst) = resolve_and_check_target(&pkt.addr, cfg.allow_private_targets).await else {
         debug!("UDP target denied for session {}", pkt.session_id);
         return;
@@ -206,6 +260,7 @@ pub async fn run_udp_server(
     cfg: Arc<ServerConfig>,
     psk: Arc<SecretKey>,
     replay_cache: Arc<ReplayCache>,
+    tailscale: Option<Arc<TailscaleBridge>>,
     shutdown: CancellationToken,
 ) {
     let sessions: Arc<Mutex<HashMap<u64, ServerUdpSession>>> = Arc::new(Mutex::new(HashMap::new()));
@@ -216,6 +271,7 @@ pub async fn run_udp_server(
         cfg.rudp_max_up_mbps,
     );
     let dns_sem = Arc::new(Semaphore::new(MAX_UDP_DNS_TASKS));
+    let ts_udp_sem = Arc::new(Semaphore::new(256));
     let mut buf = vec![0u8; 65535];
     let mut decode_scratch = Vec::new();
     let mut evict_tick = tokio::time::interval(Duration::from_secs(15));
@@ -285,6 +341,7 @@ pub async fn run_udp_server(
                                     cfg.cipher,
                                     cfg.allow_private_targets,
                                     cfg.effective_shaping(),
+                                    tailscale.clone(),
                                     shutdown.clone(),
                                 )
                                 .await;
@@ -294,9 +351,11 @@ pub async fn run_udp_server(
                                 let sessions = Arc::clone(&sessions);
                                 let cfg = Arc::clone(&cfg);
                                 let cache = Arc::clone(&udp_cache);
+                                let ts = tailscale.clone();
+                                let sem = Arc::clone(&ts_udp_sem);
                                 tokio::spawn(async move {
                                     let _permit = permit;
-                                    forward_udp_packet(pkt, peer, now, socket, sessions, cfg, cache).await;
+                                    forward_udp_packet(pkt, peer, now, socket, sessions, cfg, cache, ts, sem).await;
                                 });
                             } else {
                                 debug!("UDP DNS semaphore saturated; dropping datagram");
@@ -310,6 +369,8 @@ pub async fn run_udp_server(
                                 Arc::clone(&sessions),
                                 Arc::clone(&cfg),
                                 Arc::clone(&udp_cache),
+                                tailscale.clone(),
+                                Arc::clone(&ts_udp_sem),
                             )
                             .await;
                         }
@@ -372,6 +433,7 @@ mod tests {
             cipher: CipherPreference::Auto,
             shaping_profile: None,
             shaping: ShapingConfig::default(),
+            tailscale: crate::config::TailscaleConfig::default(),
         });
 
         let sessions: Arc<Mutex<HashMap<u64, ServerUdpSession>>> =
@@ -412,6 +474,8 @@ mod tests {
             Arc::clone(&sessions),
             cfg,
             cache,
+            None,
+            Arc::new(Semaphore::new(8)),
         ));
         tokio::time::sleep(Duration::from_millis(40)).await;
         // If sessions.lock() were still held across client_addr.write().await, try_lock would fail.

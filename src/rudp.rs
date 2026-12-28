@@ -26,7 +26,7 @@ use crate::protocol::{
     encode_udp_datagram_into,
 };
 use crate::replay::{SlidingWindow, unix_now};
-use crate::server::tcp::{connect_happy_eyeballs, resolve_and_check_targets};
+use crate::server::tcp::resolve_and_check_targets;
 use crate::{MirageError, Result};
 
 // --- Wire protocol constants ---
@@ -2600,6 +2600,7 @@ impl ServerRudpManager {
         cipher_pref: CipherPreference,
         allow_private_targets: bool,
         shaping: ShapingConfig,
+        tailscale: Option<Arc<crate::tailscale::TailscaleBridge>>,
         parent_shutdown: CancellationToken,
     ) {
         let Ok(init) = RudpInitPayload::decode(payload) else {
@@ -2765,6 +2766,8 @@ impl ServerRudpManager {
         // Spawn upstream dispatcher (streams + UDP datagrams)
         let disp_sess = Arc::clone(&session);
         let disp_shut = shutdown.clone();
+        let disp_ts = tailscale;
+        let ts_udp_sem = Arc::new(tokio::sync::Semaphore::new(64));
         tokio::spawn(async move {
             let udp_socks: Arc<Mutex<ServerUdpSockMap>> = Arc::new(Mutex::new(HashMap::new()));
             loop {
@@ -2775,21 +2778,52 @@ impl ServerRudpManager {
                         match ev {
                             IncomingEvent::NewStream { stream_id, target, rx } => {
                                 let sess = Arc::clone(&disp_sess);
+                                let ts = disp_ts.clone();
                                 tokio::spawn(async move {
-                                    let Ok(addrs) = resolve_and_check_targets(&target, allow_private_targets).await else {
+                                    let Ok(mut upstream) = crate::server::tcp::connect_upstream_tcp(
+                                        &target,
+                                        allow_private_targets,
+                                        ts.as_deref(),
+                                    )
+                                    .await
+                                    else {
                                         sess.reset_stream(stream_id);
                                         return;
                                     };
-                                    let Ok(mut upstream) = connect_happy_eyeballs(&addrs, Duration::from_secs(10)).await else {
-                                        sess.reset_stream(stream_id);
-                                        return;
-                                    };
-                                    let _ = upstream.set_nodelay(true);
                                     let mut rstream = sess.attach_server_stream(stream_id, rx);
                                     let _ = tokio::io::copy_bidirectional(&mut rstream, &mut upstream).await;
                                 });
                             }
                             IncomingEvent::UdpDatagram { udp_sid, target, payload } => {
+                                match crate::server::tcp::should_route_server_udp_via_tailscale(
+                                    &target,
+                                    allow_private_targets,
+                                    disp_ts.as_deref(),
+                                ) {
+                                    Ok(Some((target_str, is_dns))) => {
+                                        if let Some(ts) = disp_ts.clone()
+                                            && let Ok(permit) = Arc::clone(&ts_udp_sem).try_acquire_owned()
+                                        {
+                                            let r_sess = Arc::clone(&disp_sess);
+                                            tokio::spawn(async move {
+                                                let _permit = permit;
+                                                let res = if is_dns {
+                                                    ts.query_dns(&payload).await
+                                                } else {
+                                                    ts.send_udp(&target_str, &payload, 5000).await
+                                                };
+                                                if let Ok(resp) = res
+                                                    && resp.len() <= RUDP_MAX_STREAM_DATA
+                                                {
+                                                    let _ = r_sess.send_udp_datagram(udp_sid, target, resp);
+                                                }
+                                            });
+                                        }
+                                        continue;
+                                    }
+                                    Err(_) => continue,
+                                    Ok(None) => {}
+                                }
                                 let Ok(addrs) = resolve_and_check_targets(&target, allow_private_targets).await else {
                                     continue;
                                 };

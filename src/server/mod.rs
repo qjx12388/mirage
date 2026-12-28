@@ -14,6 +14,7 @@ use tracing::{debug, info};
 use crate::Result;
 use crate::config::{ServerConfig, decode_psk};
 use crate::replay::ReplayCache;
+use crate::tailscale::TailscaleBridge;
 
 pub const SERVER_UDP_SOCKET_BUFFER_BYTES: usize = 8 * 1024 * 1024;
 
@@ -33,22 +34,36 @@ pub struct ServerHandle {
     pub shutdown: CancellationToken,
     tcp_task: JoinHandle<()>,
     udp_task: JoinHandle<()>,
+    tailscale: Option<Arc<TailscaleBridge>>,
 }
 
 impl ServerHandle {
     pub async fn wait(self) {
         let _ = tokio::join!(self.tcp_task, self.udp_task);
+        if let Some(ts) = self.tailscale {
+            ts.shutdown().await;
+        }
     }
 
     pub async fn shutdown(self) {
         self.shutdown.cancel();
         let _ = tokio::join!(self.tcp_task, self.udp_task);
+        if let Some(ts) = self.tailscale {
+            ts.shutdown().await;
+        }
     }
 }
 
 pub async fn start_server(cfg: ServerConfig, shutdown: CancellationToken) -> Result<ServerHandle> {
     cfg.validate()?;
     let psk = Arc::new(decode_psk(&cfg.psk)?);
+    let tailscale = if cfg.tailscale.enabled {
+        Some(Arc::new(
+            TailscaleBridge::start(cfg.tailscale.clone(), None, shutdown.clone()).await?,
+        ))
+    } else {
+        None
+    };
     let tcp_listener = TcpListener::bind(cfg.tcp_listen).await?;
     let tcp_addr = tcp_listener.local_addr()?;
 
@@ -60,10 +75,11 @@ pub async fn start_server(cfg: ServerConfig, shutdown: CancellationToken) -> Res
     let cfg_arc = Arc::new(cfg);
 
     info!(
-        "Mirage server listening: TCP={tcp_addr}, UDP={udp_addr}, camouflage={}, fallback={:?}, allow_private={}",
+        "Mirage server listening: TCP={tcp_addr}, UDP={udp_addr}, camouflage={}, fallback={:?}, allow_private={}, tailscale={}",
         cfg_arc.camouflage.as_str(),
         cfg_arc.fallback_addr,
-        cfg_arc.allow_private_targets
+        cfg_arc.allow_private_targets,
+        tailscale.is_some()
     );
 
     let tcp_task = tokio::spawn(tcp::run_tcp_server(
@@ -71,6 +87,7 @@ pub async fn start_server(cfg: ServerConfig, shutdown: CancellationToken) -> Res
         Arc::clone(&cfg_arc),
         Arc::clone(&psk),
         Arc::clone(&replay_cache),
+        tailscale.clone(),
         shutdown.clone(),
     ));
     let udp_task = tokio::spawn(udp::run_udp_server(
@@ -78,6 +95,7 @@ pub async fn start_server(cfg: ServerConfig, shutdown: CancellationToken) -> Res
         cfg_arc,
         psk,
         replay_cache,
+        tailscale.clone(),
         shutdown.clone(),
     ));
 
@@ -87,6 +105,7 @@ pub async fn start_server(cfg: ServerConfig, shutdown: CancellationToken) -> Res
         shutdown,
         tcp_task,
         udp_task,
+        tailscale,
     })
 }
 

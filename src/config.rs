@@ -1,3 +1,4 @@
+use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
 
@@ -313,6 +314,8 @@ pub struct ServerConfig {
     pub shaping_profile: Option<ShapingProfile>,
     #[serde(default)]
     pub shaping: ShapingConfig,
+    #[serde(default)]
+    pub tailscale: TailscaleConfig,
 }
 
 impl ServerConfig {
@@ -369,6 +372,194 @@ impl ServerConfig {
         validate_sni(&self.tls_sni)?;
         self.shaping.validate()?;
         self.effective_shaping().validate()?;
+        self.tailscale.validate()?;
+        Ok(())
+    }
+}
+
+pub const QUAD100_IPV4: Ipv4Addr = Ipv4Addr::new(100, 100, 100, 100);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TailscaleExitNodeMode {
+    #[default]
+    TailnetOnly,
+    All,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TailscaleInboundForward {
+    pub network: String,
+    pub listen: String,
+    pub target: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TailscaleConfig {
+    pub enabled: bool,
+    pub binary_path: Option<String>,
+    pub hostname: String,
+    pub auth_key: Option<String>,
+    pub control_url: Option<String>,
+    pub state_dir: Option<String>,
+    pub ephemeral: bool,
+    pub accept_routes: bool,
+    pub advertise_routes: Vec<String>,
+    pub exit_node: Option<String>,
+    pub exit_node_mode: TailscaleExitNodeMode,
+    pub exit_node_allow_lan_access: bool,
+    pub advertise_exit_node: bool,
+    pub advertise_tags: Vec<String>,
+    pub magic_dns: bool,
+    pub dns_domains: Vec<String>,
+    pub outbound_interface: Option<String>,
+    pub inbound_forwards: Vec<TailscaleInboundForward>,
+    pub inbound_allow_ports: Vec<u16>,
+    pub dial_via_mirage: bool,
+}
+
+impl Default for TailscaleConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            binary_path: None,
+            hostname: "mirage".to_string(),
+            auth_key: None,
+            control_url: None,
+            state_dir: None,
+            ephemeral: false,
+            accept_routes: false,
+            advertise_routes: Vec::new(),
+            exit_node: None,
+            exit_node_mode: TailscaleExitNodeMode::TailnetOnly,
+            exit_node_allow_lan_access: false,
+            advertise_exit_node: false,
+            advertise_tags: Vec::new(),
+            magic_dns: true,
+            dns_domains: Vec::new(),
+            outbound_interface: None,
+            inbound_forwards: Vec::new(),
+            inbound_allow_ports: Vec::new(),
+            dial_via_mirage: false,
+        }
+    }
+}
+
+impl fmt::Debug for TailscaleConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redacted_key = self.auth_key.as_ref().map(|_| "<redacted>");
+        f.debug_struct("TailscaleConfig")
+            .field("enabled", &self.enabled)
+            .field("binary_path", &self.binary_path)
+            .field("hostname", &self.hostname)
+            .field("auth_key", &redacted_key)
+            .field("control_url", &self.control_url)
+            .field("state_dir", &self.state_dir)
+            .field("ephemeral", &self.ephemeral)
+            .field("accept_routes", &self.accept_routes)
+            .field("advertise_routes", &self.advertise_routes)
+            .field("exit_node", &self.exit_node)
+            .field("exit_node_mode", &self.exit_node_mode)
+            .field("exit_node_allow_lan_access", &self.exit_node_allow_lan_access)
+            .field("advertise_exit_node", &self.advertise_exit_node)
+            .field("advertise_tags", &self.advertise_tags)
+            .field("magic_dns", &self.magic_dns)
+            .field("dns_domains", &self.dns_domains)
+            .field("outbound_interface", &self.outbound_interface)
+            .field("inbound_forwards", &self.inbound_forwards)
+            .field("inbound_allow_ports", &self.inbound_allow_ports)
+            .field("dial_via_mirage", &self.dial_via_mirage)
+            .finish()
+    }
+}
+
+fn validate_host_port_allow_empty_host(addr: &str, field: &str) -> Result<()> {
+    let trimmed = addr.trim();
+    let (host, port_str) = if let Some(rest) = trimmed.strip_prefix('[') {
+        let (h, after) = rest
+            .split_once(']')
+            .ok_or_else(|| MirageError::Config(format!("invalid IPv6 {field}: '{addr}'")))?;
+        let p = after
+            .strip_prefix(':')
+            .ok_or_else(|| MirageError::Config(format!("missing port in {field}: '{addr}'")))?;
+        (h, p)
+    } else {
+        let (h, p) = trimmed
+            .rsplit_once(':')
+            .ok_or_else(|| MirageError::Config(format!("missing port in {field}: '{addr}'")))?;
+        if h.contains(':') {
+            return Err(MirageError::Config(format!(
+                "IPv6 host must be bracketed in {field}: '{addr}'"
+            )));
+        }
+        (h, p)
+    };
+    if host.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(MirageError::Config(format!(
+            "invalid host in {field}: '{addr}'"
+        )));
+    }
+    let port = port_str
+        .parse::<u16>()
+        .ok()
+        .filter(|&p| p > 0)
+        .ok_or_else(|| MirageError::Config(format!("invalid port in {field}: '{addr}'")))?;
+    let _ = port;
+    Ok(())
+}
+
+impl TailscaleConfig {
+    pub fn validate(&self) -> Result<()> {
+        if let Some(raw_url) = &self.control_url {
+            let trimmed = raw_url.trim();
+            let rest = trimmed
+                .strip_prefix("https://")
+                .or_else(|| trimmed.strip_prefix("http://"))
+                .ok_or_else(|| {
+                    MirageError::Config(format!(
+                        "tailscale.control_url must use http:// or https://, got '{raw_url}'"
+                    ))
+                })?;
+            let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+            if host.is_empty() || host.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                return Err(MirageError::Config(format!(
+                    "tailscale.control_url has empty or invalid host: '{raw_url}'"
+                )));
+            }
+        }
+        for cidr in &self.advertise_routes {
+            let t = cidr.trim();
+            if parse_ipv4_cidr(t).is_err() && parse_ipv6_cidr(t).is_err() {
+                return Err(MirageError::Config(format!(
+                    "invalid tailscale.advertise_routes CIDR: '{cidr}'"
+                )));
+            }
+        }
+        for (idx, fw) in self.inbound_forwards.iter().enumerate() {
+            let net = fw.network.trim().to_ascii_lowercase();
+            if net != "tcp" && net != "udp" {
+                return Err(MirageError::Config(format!(
+                    "tailscale.inbound_forwards[{idx}].network must be tcp or udp, got '{}'",
+                    fw.network
+                )));
+            }
+            validate_host_port_allow_empty_host(
+                &fw.listen,
+                &format!("tailscale.inbound_forwards[{idx}].listen"),
+            )?;
+            validate_host_port_allow_empty_host(
+                &fw.target,
+                &format!("tailscale.inbound_forwards[{idx}].target"),
+            )?;
+        }
+        for &p in &self.inbound_allow_ports {
+            if p == 0 {
+                return Err(MirageError::Config(
+                    "tailscale.inbound_allow_ports entries must be in [1, 65535]".into(),
+                ));
+            }
+        }
         Ok(())
     }
 }
@@ -598,6 +789,8 @@ pub struct ClientConfig {
     pub pool: PoolConfig,
     #[serde(default)]
     pub mux: MuxConfig,
+    #[serde(default)]
+    pub tailscale: TailscaleConfig,
 }
 
 impl ClientConfig {
@@ -695,6 +888,7 @@ impl ClientConfig {
         }
         self.shaping.validate()?;
         self.effective_shaping().validate()?;
+        self.tailscale.validate()?;
         Ok(())
     }
 }
@@ -810,6 +1004,67 @@ pub fn ipv4_in_cidr(ip: Ipv4Addr, net: Ipv4Addr, prefix: u8) -> bool {
     }
     let mask = u32::MAX << (32 - prefix);
     (u32::from(ip) & mask) == (u32::from(net) & mask)
+}
+
+pub fn parse_ipv6_cidr(cidr: &str) -> Result<(Ipv6Addr, u8)> {
+    let (ip_str, prefix_str) = cidr
+        .split_once('/')
+        .ok_or_else(|| MirageError::Config(format!("invalid IPv6 CIDR: {cidr}")))?;
+    let ip: Ipv6Addr = ip_str
+        .parse()
+        .map_err(|e| MirageError::Config(format!("invalid IPv6 CIDR IP '{cidr}': {e}")))?;
+    let prefix: u8 = prefix_str
+        .parse()
+        .map_err(|e| MirageError::Config(format!("invalid IPv6 CIDR prefix '{cidr}': {e}")))?;
+    if prefix > 128 {
+        return Err(MirageError::Config(format!(
+            "invalid IPv6 prefix length in '{cidr}'"
+        )));
+    }
+    Ok((ip, prefix))
+}
+
+pub fn ipv6_in_cidr(ip: Ipv6Addr, net: Ipv6Addr, prefix: u8) -> bool {
+    if prefix == 0 {
+        return true;
+    }
+    let mask = u128::MAX << (128 - prefix);
+    (u128::from(ip) & mask) == (u128::from(net) & mask)
+}
+
+/// Returns true for Tailscale CGNAT (`100.64.0.0/10`) and IPv6 ULA (`fd7a:115c:a1e0::/48`).
+pub fn is_tailnet_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            o[0] == 100 && (64..=127).contains(&o[1])
+        }
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_tailnet_ip(IpAddr::V4(mapped));
+            }
+            let s = v6.segments();
+            s[0] == 0xfd7a && s[1] == 0x115c && s[2] == 0xa1e0
+        }
+    }
+}
+
+/// Returns true for loopback, link-local (including cloud metadata `169.254.169.254`),
+/// and unspecified addresses (including IPv4-mapped IPv6 equivalents).
+pub fn is_loopback_or_link_local_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_loopback() || v4.is_link_local() || v4.is_unspecified() || v4.octets()[0] == 0
+        }
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_loopback_or_link_local_ip(IpAddr::V4(mapped));
+            }
+            let s = v6.segments();
+            let is_link_local = (s[0] & 0xffc0) == 0xfe80;
+            v6.is_loopback() || v6.is_unspecified() || is_link_local
+        }
+    }
 }
 
 /// Blocks loopback, link-local, RFC1918, CGNAT, multicast, broadcast,
@@ -968,6 +1223,7 @@ mod tests {
             tun: TunConfig::default(),
             pool: PoolConfig::default(),
             mux: MuxConfig::default(),
+            tailscale: TailscaleConfig::default(),
         };
         assert!(base.validate().is_ok());
 
@@ -1144,6 +1400,7 @@ mod tests {
             tun: TunConfig::default(),
             pool: PoolConfig::default(),
             mux: MuxConfig::default(),
+            tailscale: TailscaleConfig::default(),
         };
         assert!(cfg.validate().is_ok());
         assert!(!cfg.multi_port_enabled());
@@ -1169,5 +1426,75 @@ mod tests {
         assert_eq!(TransportMode::default(), TransportMode::Auto);
         assert_eq!(TransportMode::parse_str("").unwrap(), TransportMode::Auto);
         assert_eq!(TransportMode::parse_str("tcp").unwrap(), TransportMode::Tcp);
+    }
+
+    #[test]
+    fn tailscale_config_validation_redaction_and_ip_helpers() {
+        assert!(is_tailnet_ip("100.64.0.1".parse().unwrap()));
+        assert!(is_tailnet_ip("100.100.100.100".parse().unwrap()));
+        assert!(is_tailnet_ip("fd7a:115c:a1e0::42".parse().unwrap()));
+        assert!(is_tailnet_ip("::ffff:100.64.0.9".parse().unwrap()));
+        assert!(!is_tailnet_ip("192.168.1.1".parse().unwrap()));
+        assert!(!is_tailnet_ip("127.0.0.1".parse().unwrap()));
+
+        assert!(is_loopback_or_link_local_ip("127.0.0.1".parse().unwrap()));
+        assert!(is_loopback_or_link_local_ip("169.254.169.254".parse().unwrap()));
+        assert!(is_loopback_or_link_local_ip("0.0.0.0".parse().unwrap()));
+        assert!(is_loopback_or_link_local_ip("::1".parse().unwrap()));
+        assert!(is_loopback_or_link_local_ip("fe80::1".parse().unwrap()));
+        assert!(is_loopback_or_link_local_ip("::ffff:127.0.0.1".parse().unwrap()));
+        assert!(!is_loopback_or_link_local_ip("100.64.0.1".parse().unwrap()));
+        assert!(!is_loopback_or_link_local_ip("192.168.1.1".parse().unwrap()));
+
+        let (v6_zero, p0) = parse_ipv6_cidr("::/0").unwrap();
+        assert!(ipv6_in_cidr("2001:db8::1".parse().unwrap(), v6_zero, p0));
+        let (v6_ula, p48) = parse_ipv6_cidr("fd7a:115c:a1e0::/48").unwrap();
+        assert!(ipv6_in_cidr("fd7a:115c:a1e0:1::5".parse().unwrap(), v6_ula, p48));
+        assert!(!ipv6_in_cidr("fd7a:115c:a1e1::5".parse().unwrap(), v6_ula, p48));
+        let (v6_host, p128) = parse_ipv6_cidr("fd7a:115c:a1e0::7/128").unwrap();
+        assert!(ipv6_in_cidr("fd7a:115c:a1e0::7".parse().unwrap(), v6_host, p128));
+        assert!(!ipv6_in_cidr("fd7a:115c:a1e0::8".parse().unwrap(), v6_host, p128));
+        assert!(parse_ipv6_cidr("fd7a::/129").is_err());
+
+        let ts = TailscaleConfig {
+            enabled: true,
+            auth_key: Some("tskey-auth-top-secret".into()),
+            control_url: Some("https://headscale.example.com".into()),
+            advertise_routes: vec!["192.168.10.0/24".into(), "fd00:1234::/48".into()],
+            inbound_forwards: vec![TailscaleInboundForward {
+                network: "tcp".into(),
+                listen: ":2222".into(),
+                target: "127.0.0.1:22".into(),
+            }],
+            inbound_allow_ports: vec![8080],
+            ..Default::default()
+        };
+        ts.validate().unwrap();
+        let dbg = format!("{ts:?}");
+        assert!(!dbg.contains("top-secret"), "auth_key leaked in Debug: {dbg}");
+        assert!(dbg.contains("<redacted>"));
+
+        let mut bad = ts.clone();
+        bad.control_url = Some("ftp://bad.example.com".into());
+        assert!(bad.validate().is_err());
+        bad = ts.clone();
+        bad.advertise_routes = vec!["invalid-cidr".into()];
+        assert!(bad.validate().is_err());
+        bad = ts.clone();
+        bad.inbound_forwards[0].network = "icmp".into();
+        assert!(bad.validate().is_err());
+        bad = ts.clone();
+        bad.inbound_forwards[0].listen = ":0".into();
+        assert!(bad.validate().is_err());
+        bad = ts;
+        bad.inbound_allow_ports = vec![0];
+        assert!(bad.validate().is_err());
+
+        let psk = generate_psk().unwrap();
+        let toml_cfg = format!("server_tcp = \"203.0.113.10:443\"\npsk = \"{psk}\"\n");
+        let parsed: ClientConfig = toml::from_str(&toml_cfg).unwrap();
+        assert!(!parsed.tailscale.enabled);
+        assert!(parsed.tailscale.magic_dns);
+        assert_eq!(parsed.tailscale.hostname, "mirage");
     }
 }

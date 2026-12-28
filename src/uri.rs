@@ -312,6 +312,7 @@ impl MirageUri {
             tun: TunConfig::default(),
             pool: PoolConfig::default(),
             mux: MuxConfig::default(),
+            tailscale: crate::config::TailscaleConfig::default(),
         }
     }
 }
@@ -518,6 +519,7 @@ mod tests {
             tun: TunConfig::default(),
             pool: PoolConfig::default(),
             mux: MuxConfig::default(),
+            tailscale: crate::config::TailscaleConfig::default(),
         };
         let uri = MirageUri::from_client_config(&cfg, None)
             .unwrap()
@@ -560,6 +562,7 @@ mod tests {
             tun: TunConfig::default(),
             pool: PoolConfig::default(),
             mux: MuxConfig::default(),
+            tailscale: crate::config::TailscaleConfig::default(),
         };
         assert!(MirageUri::from_client_config(&cfg, None).is_err());
         assert!(split_endpoint("2001:db8::1:443").is_err());
