@@ -25,11 +25,17 @@ fi
 XRAY_DIR="$(cd "${XRAY_DIR}" && pwd)"
 MIRAGE_GO_DIR="$(cd "${MIRAGE_GO_DIR}" && pwd)"
 
-mkdir -p "${XRAY_DIR}/proxy/mirage" "${XRAY_DIR}/infra/conf"
+mkdir -p "${XRAY_DIR}/proxy/mirage" "${XRAY_DIR}/proxy/tailscale" "${XRAY_DIR}/infra/conf"
 cp "${SCRIPT_DIR}/proxy/mirage/config.proto" "${XRAY_DIR}/proxy/mirage/config.proto"
 cp "${SCRIPT_DIR}/proxy/mirage/config.pb.go" "${XRAY_DIR}/proxy/mirage/config.pb.go"
 cp "${SCRIPT_DIR}/proxy/mirage/client.go" "${XRAY_DIR}/proxy/mirage/client.go"
 cp "${SCRIPT_DIR}/infra/conf/mirage.go" "${XRAY_DIR}/infra/conf/mirage.go"
+cp "${SCRIPT_DIR}/proxy/tailscale/config.proto" "${XRAY_DIR}/proxy/tailscale/config.proto"
+cp "${SCRIPT_DIR}/proxy/tailscale/config.pb.go" "${XRAY_DIR}/proxy/tailscale/config.pb.go"
+cp "${SCRIPT_DIR}/proxy/tailscale/registry.go" "${XRAY_DIR}/proxy/tailscale/registry.go"
+cp "${SCRIPT_DIR}/proxy/tailscale/client.go" "${XRAY_DIR}/proxy/tailscale/client.go"
+cp "${SCRIPT_DIR}/proxy/tailscale/server.go" "${XRAY_DIR}/proxy/tailscale/server.go"
+cp "${SCRIPT_DIR}/infra/conf/tailscale.go" "${XRAY_DIR}/infra/conf/tailscale.go"
 
 PATCH="${SCRIPT_DIR}/patches/xray-core.patch"
 if git -C "${XRAY_DIR}" apply --check "${PATCH}" 2>/dev/null; then
@@ -46,9 +52,11 @@ fi
   cd "${XRAY_DIR}"
   go mod edit \
     -require=github.com/mirage-protocol/mirage-go@v0.0.0 \
-    -replace="github.com/mirage-protocol/mirage-go=${MIRAGE_GO_DIR}"
+    -replace="github.com/mirage-protocol/mirage-go=${MIRAGE_GO_DIR}" \
+    -require=github.com/mirage-protocol/mirage-go/tailnet@v0.0.0 \
+    -replace="github.com/mirage-protocol/mirage-go/tailnet=${MIRAGE_GO_DIR}/tailnet"
 )
 
-echo "Applied Mirage v2 outbound to ${XRAY_DIR} (replacing mirage-go => ${MIRAGE_GO_DIR})."
+echo "Applied Mirage v2 + Tailscale integrations to ${XRAY_DIR} (replacing mirage-go => ${MIRAGE_GO_DIR}, tailnet => ${MIRAGE_GO_DIR}/tailnet)."
 echo "Note: Xray-core v26.12.22 requires Go 1.27 (GOTOOLCHAIN=auto handles this from Go 1.26.x)."
 echo "Next: cd \"${XRAY_DIR}\" && go mod tidy && go build -o xray ./main"

@@ -1,0 +1,45 @@
+syntax = "proto3";
+
+package xray.proxy.tailscale;
+option csharp_namespace = "Xray.Proxy.Tailscale";
+option go_package = "github.com/xtls/xray-core/proxy/tailscale";
+option java_package = "com.xray.proxy.tailscale";
+option java_multiple_files = true;
+
+message InboundForward {
+  string network = 1;
+  string listen = 2;
+  string target = 3;
+}
+
+message ClientConfig {
+  string hostname = 1;
+  string auth_key = 2;
+  string control_url = 3;
+  string state_dir = 4;
+  bool ephemeral = 5;
+  bool accept_routes = 6;
+  repeated string advertise_routes = 7;
+  string exit_node = 8;
+  bool exit_node_allow_lan_access = 9;
+  bool advertise_exit_node = 10;
+  repeated string advertise_tags = 11;
+  bool magic_dns = 12;
+  string outbound_interface = 13;
+  repeated InboundForward inbound_forwards = 14;
+  repeated uint32 inbound_allow_ports = 15;
+}
+
+message ServerConfig {
+  string hostname = 1;
+  string auth_key = 2;
+  string control_url = 3;
+  string state_dir = 4;
+  bool ephemeral = 5;
+  bool accept_routes = 6;
+  repeated string advertise_routes = 7;
+  bool advertise_exit_node = 8;
+  repeated string advertise_tags = 9;
+  repeated InboundForward inbound_forwards = 10;
+  repeated uint32 inbound_allow_ports = 11;
+}

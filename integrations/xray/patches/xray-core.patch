@@ -1,23 +1,68 @@
 diff --git a/core/creators.go b/core/creators.go
-index 0000000..0000000 100644
+index 8f66fe9..ea7e57f 100644
 --- a/core/creators.go
 +++ b/core/creators.go
-@@ -20,3 +20,4 @@ import (
+@@ -19,9 +19,11 @@ import (
+ 	"github.com/xtls/xray-core/proxy/hysteria"
  	"github.com/xtls/xray-core/proxy/loopback"
  	"github.com/xtls/xray-core/proxy/masque"
 +	"github.com/xtls/xray-core/proxy/mirage"
  	"github.com/xtls/xray-core/proxy/shadowsocks"
-@@ -76,3 +77,4 @@ var ProxyOutbounds = map[string]ProxyOutboundCreator{
+ 	"github.com/xtls/xray-core/proxy/shadowsocks_2022"
+ 	"github.com/xtls/xray-core/proxy/socks"
++	"github.com/xtls/xray-core/proxy/tailscale"
+ 	"github.com/xtls/xray-core/proxy/trojan"
+ 	"github.com/xtls/xray-core/proxy/tun"
+ 	vlessinbound "github.com/xtls/xray-core/proxy/vless/inbound"
+@@ -55,6 +57,7 @@ var ProxyInbounds = map[string]ProxyInboundCreator{
+ 	serial.GetMessageType((*shadowsocks_2022.MultiUserServerConfig)(nil)): inboundCreator(shadowsocks_2022.NewMultiServer),
+ 	serial.GetMessageType((*shadowsocks_2022.RelayServerConfig)(nil)):     inboundCreator(shadowsocks_2022.NewRelayServer),
+ 	serial.GetMessageType((*socks.ServerConfig)(nil)):                     inboundCreator(socks.NewServer),
++	serial.GetMessageType((*tailscale.ServerConfig)(nil)):                 inboundCreator(tailscale.NewServer),
+ 	serial.GetMessageType((*trojan.ServerConfig)(nil)):                    inboundCreator(trojan.NewServer),
+ 	serial.GetMessageType((*tun.Config)(nil)):                             inboundCreator(tun.New),
+ 	serial.GetMessageType((*vlessinbound.Config)(nil)):                    inboundCreator(vlessinbound.New),
+@@ -75,9 +78,11 @@ var ProxyOutbounds = map[string]ProxyOutboundCreator{
+ 	serial.GetMessageType((*hysteria.ClientConfig)(nil)):         outboundCreator(hysteria.NewClient),
  	serial.GetMessageType((*loopback.Config)(nil)):               outboundCreator(loopback.New),
  	serial.GetMessageType((*masque.ClientConfig)(nil)):           outboundCreator(masque.NewClient),
 +	serial.GetMessageType((*mirage.ClientConfig)(nil)):           outboundCreator(mirage.NewClient),
  	serial.GetMessageType((*shadowsocks.ClientConfig)(nil)):      outboundCreator(shadowsocks.NewClient),
+ 	serial.GetMessageType((*shadowsocks_2022.ClientConfig)(nil)): outboundCreator(shadowsocks_2022.NewClient),
+ 	serial.GetMessageType((*socks.ClientConfig)(nil)):            outboundCreator(socks.NewClient),
++	serial.GetMessageType((*tailscale.ClientConfig)(nil)):        outboundCreator(tailscale.NewClient),
+ 	serial.GetMessageType((*trojan.ClientConfig)(nil)):           outboundCreator(trojan.NewClient),
+ 	serial.GetMessageType((*vlessoutbound.Config)(nil)):          outboundCreator(vlessoutbound.New),
+ 	serial.GetMessageType((*vmessoutbound.Config)(nil)):          outboundCreator(vmessoutbound.New),
 diff --git a/infra/conf/xray.go b/infra/conf/xray.go
-index 0000000..0000000 100644
+index 1515948..88c7d34 100644
 --- a/infra/conf/xray.go
 +++ b/infra/conf/xray.go
-@@ -56,3 +56,4 @@ var (
+@@ -38,6 +38,7 @@ var (
+ 		"wireguard":     func() interface{} { return &WireGuardConfig{IsClient: false} },
+ 		"hysteria":      func() interface{} { return new(HysteriaServerConfig) },
+ 		"masque":        func() interface{} { return new(MasqueServerConfig) },
++		"tailscale":     func() interface{} { return new(TailscaleServerConfig) },
+ 		"tun":           func() interface{} { return new(TunConfig) },
+ 	}, "protocol", "settings")
+ 
+@@ -55,6 +56,8 @@ var (
+ 		"trojan":      func() interface{} { return new(TrojanClientConfig) },
  		"hysteria":    func() interface{} { return new(HysteriaClientConfig) },
  		"masque":      func() interface{} { return new(MasqueClientConfig) },
 +		"mirage":      func() interface{} { return new(MirageClientConfig) },
++		"tailscale":   func() interface{} { return new(TailscaleClientConfig) },
  		"dns":         func() interface{} { return new(DNSOutboundConfig) },
+ 		"wireguard":   func() interface{} { return &WireGuardConfig{IsClient: true} },
+ 	}, "protocol", "settings")
+@@ -121,8 +124,8 @@ type InboundDetourConfig struct {
+ func (c *InboundDetourConfig) Build() (*configpb.InboundHandlerConfig, error) {
+ 	receiverSettings := &proxyman.ReceiverConfig{}
+ 
+-	// TUN inbound doesn't need port configuration as it uses network interface instead
+-	if strings.ToLower(c.Protocol) == "tun" {
++	// TUN and Tailscale inbounds don't need OS port configuration.
++	if strings.ToLower(c.Protocol) == "tun" || strings.ToLower(c.Protocol) == "tailscale" {
+ 		// Skip port validation for TUN
+ 	} else if c.ListenOn == nil || len(c.ListenOn.String()) == 0 {
+ 		// Listen on anyip, must set PortList
