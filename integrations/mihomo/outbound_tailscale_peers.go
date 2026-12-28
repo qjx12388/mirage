@@ -41,6 +41,8 @@ type TailscaleNodeSnapshot struct {
 	ProxyName      string              `json:"proxy_name"`
 	BackendState   string              `json:"backend_state"`
 	AuthURL        string              `json:"auth_url,omitempty"`
+	SelfHostname   string              `json:"self_hostname,omitempty"`
+	SelfDNSName    string              `json:"self_dns_name,omitempty"`
 	SelfIPs        []string            `json:"self_ips,omitempty"`
 	MagicDNSSuffix string              `json:"magic_dns_suffix,omitempty"`
 	UpdatedAt      time.Time           `json:"updated_at"`
@@ -162,6 +164,10 @@ func (t *Tailscale) snapshotFromStatus(st *ipnstate.Status) TailscaleNodeSnapsho
 		UpdatedAt:      time.Now(),
 		Peers:          make([]TailscalePeerInfo, 0, len(st.Peer)),
 	}
+	if st.Self != nil {
+		snap.SelfHostname = st.Self.HostName
+		snap.SelfDNSName = strings.TrimSuffix(st.Self.DNSName, ".")
+	}
 	for _, ip := range st.TailscaleIPs {
 		snap.SelfIPs = append(snap.SelfIPs, ip.String())
 	}
@@ -214,17 +220,28 @@ func (t *Tailscale) snapshotFromStatus(st *ipnstate.Status) TailscaleNodeSnapsho
 	return snap
 }
 
+// ShortPeerName prefers the unique Tailscale MagicDNS short name (first label
+// of dnsName) over the OS hostname, falling back to hostname then fallback.
+func ShortPeerName(dnsName, hostname, fallback string) string {
+	dnsName = strings.TrimSuffix(strings.TrimSpace(dnsName), ".")
+	if dnsName != "" {
+		if i := strings.IndexByte(dnsName, '.'); i > 0 {
+			return dnsName[:i]
+		}
+		return dnsName
+	}
+	if hostname != "" {
+		return hostname
+	}
+	return fallback
+}
+
 func peerLabel(p TailscalePeerInfo) string {
-	if p.Hostname != "" {
-		return p.Hostname
-	}
-	if p.DNSName != "" {
-		return p.DNSName
-	}
+	fallback := p.ID
 	if len(p.TailscaleIPs) > 0 {
-		return p.TailscaleIPs[0]
+		fallback = p.TailscaleIPs[0]
 	}
-	return p.ID
+	return ShortPeerName(p.DNSName, p.Hostname, fallback)
 }
 
 // PingPeer sends a Tailscale disco (or TSMP fallback) ping to ip and returns its RTT.

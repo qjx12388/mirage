@@ -178,42 +178,13 @@ func (p *TailscaleProvider) applySnapshot(ts *outbound.Tailscale, snap outbound.
 	}
 
 	items := make([]C.Proxy, 0, len(snap.Peers)+1)
-	switch {
-	case snap.BackendState == "NeedsLogin":
-		label := fmt.Sprintf("🔑 Login Required (%s)", snap.ProxyName)
-		items = append(items, newTailscalePeerProxy(p.name, label, ts, outbound.TailscalePeerInfo{
-			Hostname: snap.ProxyName,
-			Online:   false,
-		}))
-	case len(snap.Peers) == 0:
-		online := snap.BackendState == "Running"
-		icon := "⏳"
-		suffix := "connecting..."
-		if online {
-			icon = "🟢"
-			suffix = "no peers"
-		} else if snap.BackendState != "" && snap.BackendState != "Idle" && snap.BackendState != "Starting" {
-			icon = "🔴"
-			suffix = snap.BackendState
-		}
-		label := fmt.Sprintf("%s %s (%s)", icon, snap.ProxyName, suffix)
-		items = append(items, newTailscalePeerProxy(p.name, label, ts, outbound.TailscalePeerInfo{
-			Hostname: snap.ProxyName,
-			Online:   online,
-		}))
-	default:
+	appendPeers := func() {
 		for _, peer := range snap.Peers {
 			icon := "🔴"
 			if peer.Online {
 				icon = "🟢"
 			}
-			host := peer.Hostname
-			if host == "" {
-				host = peer.DNSName
-			}
-			if host == "" {
-				host = peer.ID
-			}
+			host := outbound.ShortPeerName(peer.DNSName, peer.Hostname, peer.ID)
 			ipStr := ""
 			if len(peer.TailscaleIPs) > 0 {
 				ipStr = " (" + peer.TailscaleIPs[0] + ")"
@@ -231,6 +202,48 @@ func (p *TailscaleProvider) applySnapshot(ts *outbound.Tailscale, snap outbound.
 			}
 			items = append(items, card)
 		}
+	}
+	switch {
+	case snap.BackendState == "NeedsLogin":
+		label := fmt.Sprintf("🔑 Login Required (%s)", snap.ProxyName)
+		items = append(items, newTailscalePeerProxy(p.name, label, ts, outbound.TailscalePeerInfo{
+			Hostname: snap.ProxyName,
+			Online:   false,
+		}))
+	case snap.BackendState == "Running":
+		selfName := outbound.ShortPeerName(snap.SelfDNSName, snap.SelfHostname, snap.ProxyName)
+		selfIP := ""
+		if len(snap.SelfIPs) > 0 {
+			selfIP = " (" + snap.SelfIPs[0] + ")"
+		}
+		label := fmt.Sprintf("🟢 %s%s [self]", selfName, selfIP)
+		selfCard := newTailscalePeerProxy(p.name, label, ts, outbound.TailscalePeerInfo{
+			ID:           "__self__",
+			Hostname:     selfName,
+			DNSName:      snap.SelfDNSName,
+			TailscaleIPs: snap.SelfIPs,
+			Online:       true,
+		})
+		selfCard.isSelf = true
+		if prev := prevByID["__self__"]; prev != nil {
+			selfCard.inheritHistoryFrom(prev, true)
+		}
+		items = append(items, selfCard)
+		appendPeers()
+	case len(snap.Peers) == 0:
+		icon := "⏳"
+		suffix := "connecting..."
+		if snap.BackendState != "" && snap.BackendState != "Idle" && snap.BackendState != "Starting" {
+			icon = "🔴"
+			suffix = snap.BackendState
+		}
+		label := fmt.Sprintf("%s %s (%s)", icon, snap.ProxyName, suffix)
+		items = append(items, newTailscalePeerProxy(p.name, label, ts, outbound.TailscalePeerInfo{
+			Hostname: snap.ProxyName,
+			Online:   false,
+		}))
+	default:
+		appendPeers()
 	}
 
 	p.proxies = items
@@ -257,6 +270,7 @@ type tailscalePeerProxy struct {
 	displayName  string
 	parent       *outbound.Tailscale
 	peer         outbound.TailscalePeerInfo
+	isSelf       bool
 	alive        atomic.Bool
 	history      *queue.Queue[C.DelayHistory]
 
@@ -449,9 +463,28 @@ func (t *tailscalePeerProxy) LastDelayForTestUrl(testURL string) uint16 {
 
 func (t *tailscalePeerProxy) URLTest(ctx context.Context, testURL string, _ utils.IntRanges[uint16]) (uint16, error) {
 	rec := C.DelayHistory{Time: time.Now()}
+	if t.isSelf {
+		if t.parent == nil {
+			t.recordHistory(testURL, rec, false)
+			return 0, errors.New("tailscale proxy unavailable")
+		}
+		start := time.Now()
+		snap := t.parent.Snapshot(ctx, false)
+		if snap.BackendState != "Running" {
+			t.recordHistory(testURL, rec, false)
+			return 0, fmt.Errorf("tailscale node %s state is %s", t.peer.Hostname, snap.BackendState)
+		}
+		ms := uint16(time.Since(start).Milliseconds())
+		if ms == 0 {
+			ms = 1
+		}
+		rec.Delay = ms
+		t.recordHistory(testURL, rec, true)
+		return ms, nil
+	}
 	if !t.peer.Online || t.parent == nil || len(t.peer.TailscaleIPs) == 0 {
 		t.recordHistory(testURL, rec, false)
-		return 0, fmt.Errorf("tailscale peer %s is offline", t.peer.Hostname)
+		return 0, fmt.Errorf("tailscale peer %s is offline", outbound.ShortPeerName(t.peer.DNSName, t.peer.Hostname, t.peer.ID))
 	}
 	ip, err := netip.ParseAddr(t.peer.TailscaleIPs[0])
 	if err != nil {
