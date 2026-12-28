@@ -53,6 +53,10 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.x'
+
       - name: Build and package (Linux musl)
         if: runner.os == 'Linux'
         shell: bash
@@ -68,16 +72,19 @@ jobs:
           cargo build --release --target "$TARGET" --features pure-blake3 --bin mirage
           cargo rustc --release --target "$TARGET" --features pure-blake3 --lib -- --crate-type staticlib
 
+          GOARCH="${PKG#linux-}"
           STAGE="staging/mirage-${TAG}-${PKG}"
           mkdir -p "$STAGE/include" "$STAGE/examples" "$STAGE/scripts" dist/bin-sums
           cp "target/${TARGET}/release/mirage" "$STAGE/mirage"
           cp "target/${TARGET}/release/libmirage.a" "$STAGE/libmirage.a"
+          (cd sdk/go/tailnet && CGO_ENABLED=0 GOOS=linux GOARCH="$GOARCH" go build -trimpath -ldflags="-s -w -buildid=" -o "../../../$STAGE/mirage-tailnet" ./cmd/mirage-tailnet)
           cp include/mirage.h "$STAGE/include/mirage.h"
+          cp include/mirage_tailscale.h "$STAGE/include/mirage_tailscale.h"
           cp examples/*.toml "$STAGE/examples/"
           cp scripts/route-linux.sh "$STAGE/scripts/"
           cp README.md "$STAGE/"
           [[ -f LICENSE ]] && cp LICENSE "$STAGE/" || true
-          chmod 755 "$STAGE/mirage" "$STAGE/scripts/route-linux.sh"
+          chmod 755 "$STAGE/mirage" "$STAGE/mirage-tailnet" "$STAGE/scripts/route-linux.sh"
 
           HASH="$(sha256sum "$STAGE/mirage" | awk '{print $1}')"
           echo "${HASH}  mirage-${TAG}-${PKG}/mirage" > "dist/bin-sums/mirage-${PKG}.sha256"
@@ -100,7 +107,14 @@ jobs:
             $p = "target/$($env:TARGET)/release/$lib"
             if (Test-Path $p) { Copy-Item $p "$stage/$lib" }
           }
+          Push-Location sdk/go/tailnet
+          $env:CGO_ENABLED = "0"
+          $env:GOOS = "windows"
+          $env:GOARCH = "amd64"
+          go build -trimpath -ldflags="-s -w -buildid=" -o "../../../$stage/mirage-tailnet.exe" ./cmd/mirage-tailnet
+          Pop-Location
           Copy-Item "include/mirage.h" "$stage/include/mirage.h"
+          Copy-Item "include/mirage_tailscale.h" "$stage/include/mirage_tailscale.h"
           Copy-Item "examples/*.toml" "$stage/examples/"
           Copy-Item "README.md" "$stage/README.md"
           if (Test-Path "LICENSE") { Copy-Item "LICENSE" "$stage/LICENSE" }
@@ -132,6 +146,10 @@ jobs:
         with:
           targets: aarch64-linux-android,x86_64-linux-android
 
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.x'
+
       - name: Build Android JNI libraries
         env:
           TAG: ${{ steps.meta.outputs.tag }}
@@ -155,7 +173,18 @@ jobs:
           cp target/x86_64-linux-android/release/libmirage.so "$STAGE/jniLibs/x86_64/libmirage.so"
           cp target/aarch64-linux-android/release/libmirage.a "$STAGE/lib/arm64-v8a/libmirage.a"
           cp target/x86_64-linux-android/release/libmirage.a "$STAGE/lib/x86_64/libmirage.a"
+          (
+            cd sdk/go/tailnet
+            CGO_ENABLED=1 GOOS=android GOARCH=arm64 CC="${NDK_BIN}/aarch64-linux-android24-clang" \
+              go build -buildmode=c-shared -trimpath -ldflags="-s -w -buildid=" \
+              -o "../../../$STAGE/jniLibs/arm64-v8a/libmirage_tailnet.so" ./cabi
+            CGO_ENABLED=1 GOOS=android GOARCH=amd64 CC="${NDK_BIN}/x86_64-linux-android24-clang" \
+              go build -buildmode=c-shared -trimpath -ldflags="-s -w -buildid=" \
+              -o "../../../$STAGE/jniLibs/x86_64/libmirage_tailnet.so" ./cabi
+          )
+          rm -f "$STAGE/jniLibs/arm64-v8a/libmirage_tailnet.h" "$STAGE/jniLibs/x86_64/libmirage_tailnet.h"
           cp include/mirage.h "$STAGE/include/mirage.h"
+          cp include/mirage_tailscale.h "$STAGE/include/mirage_tailscale.h"
           tar -C staging -czf "dist/libmirage-${TAG}-android-jni.tar.gz" "libmirage-${TAG}-android-jni"
 
       - uses: actions/upload-artifact@v4
@@ -278,7 +307,7 @@ jobs:
           bash "$REPO/integrations/singbox/apply.sh" /tmp/sing-box "$REPO/sdk/go"
           (cd /tmp/sing-box && go mod edit -require=lukechampine.com/blake3@v1.4.0)
 
-          SB_TAGS="with_gvisor,with_quic,with_dhcp,with_wireguard,with_utls,with_acme,with_clash_api"
+          SB_TAGS="with_gvisor,with_quic,with_dhcp,with_wireguard,with_utls,with_acme,with_clash_api,with_tailscale"
           for pair in $TARGETS; do
             OS="${pair%/*}"
             ARCH="${pair#*/}"
@@ -435,7 +464,8 @@ jobs:
           cd /tmp/AndroidLibXrayLite
           go mod edit \
             -replace="github.com/xtls/xray-core=/tmp/xray" \
-            -replace="github.com/mirage-protocol/mirage-go=${REPO}/sdk/go"
+            -replace="github.com/mirage-protocol/mirage-go=${REPO}/sdk/go" \
+            -replace="github.com/mirage-protocol/mirage-go/tailnet=${REPO}/sdk/go/tailnet"
           go mod tidy -v
 
           go install golang.org/x/mobile/cmd/gomobile@latest golang.org/x/mobile/cmd/gobind@latest
@@ -486,17 +516,22 @@ jobs:
             codesign -f -s - "target/${TARGET}/release/mirage" "target/${TARGET}/release/libmirage.dylib"
             codesign -v --strict "target/${TARGET}/release/mirage" "target/${TARGET}/release/libmirage.dylib"
 
+            GOARCH="${PKG#darwin-}"
             STAGE="staging/mirage-${TAG}-${PKG}"
             mkdir -p "$STAGE/include" "$STAGE/examples" "$STAGE/scripts" dist/bin-sums
             cp "target/${TARGET}/release/mirage" "$STAGE/mirage"
             cp "target/${TARGET}/release/libmirage.dylib" "$STAGE/libmirage.dylib"
             cp "target/${TARGET}/release/libmirage.a" "$STAGE/libmirage.a"
+            (cd sdk/go/tailnet && CGO_ENABLED=0 GOOS=darwin GOARCH="$GOARCH" go build -trimpath -ldflags="-s -w -buildid=" -o "../../../$STAGE/mirage-tailnet" ./cmd/mirage-tailnet)
+            codesign -f -s - "$STAGE/mirage-tailnet"
+            codesign -v --strict "$STAGE/mirage-tailnet"
             cp include/mirage.h "$STAGE/include/mirage.h"
+            cp include/mirage_tailscale.h "$STAGE/include/mirage_tailscale.h"
             cp examples/*.toml "$STAGE/examples/"
             cp scripts/route-macos.sh "$STAGE/scripts/"
             cp README.md "$STAGE/"
             [[ -f LICENSE ]] && cp LICENSE "$STAGE/" || true
-            chmod 755 "$STAGE/mirage" "$STAGE/scripts/route-macos.sh"
+            chmod 755 "$STAGE/mirage" "$STAGE/mirage-tailnet" "$STAGE/scripts/route-macos.sh"
 
             HASH="$(shasum -a 256 "$STAGE/mirage" | awk '{print $1}')"
             echo "${HASH}  mirage-${TAG}-${PKG}/mirage" > "dist/bin-sums/mirage-${PKG}.sha256"
@@ -518,6 +553,33 @@ jobs:
             -output staging/libmirage.xcframework
           (cd staging && zip -r "../dist/libmirage-${TAG}-ios-xcframework.zip" libmirage.xcframework)
           rm -rf target
+
+      - name: Build iOS Tailnet XCFramework
+        shell: bash
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p staging/ts-ios staging/ts-ios-sim staging/ts-headers dist
+          cp include/mirage_tailscale.h staging/ts-headers/mirage_tailscale.h
+          IOS_SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          SIM_SDK="$(xcrun --sdk iphonesimulator --show-sdk-path)"
+          (
+            cd sdk/go/tailnet
+            CGO_ENABLED=1 GOOS=ios GOARCH=arm64 \
+              CC="$(xcrun --sdk iphoneos --find clang) -isysroot ${IOS_SDK} -arch arm64 -miphoneos-version-min=15.0" \
+              go build -buildmode=c-archive -tags ios -trimpath -ldflags="-s -w -buildid=" \
+              -o "../../../staging/ts-ios/libmirage_tailnet.a" ./cabi
+            CGO_ENABLED=1 GOOS=ios GOARCH=arm64 \
+              CC="$(xcrun --sdk iphonesimulator --find clang) -isysroot ${SIM_SDK} -arch arm64 -mios-simulator-version-min=15.0" \
+              go build -buildmode=c-archive -tags ios -trimpath -ldflags="-s -w -buildid=" \
+              -o "../../../staging/ts-ios-sim/libmirage_tailnet.a" ./cabi
+          )
+          xcodebuild -create-xcframework \
+            -library staging/ts-ios/libmirage_tailnet.a -headers staging/ts-headers \
+            -library staging/ts-ios-sim/libmirage_tailnet.a -headers staging/ts-headers \
+            -output staging/libmirage_tailnet.xcframework
+          (cd staging && zip -r "../dist/libmirage-tailnet-${TAG}-ios-xcframework.zip" libmirage_tailnet.xcframework)
 
       - name: Build and package Mihomo (macOS arm64 & amd64)
         shell: bash
@@ -572,7 +634,7 @@ jobs:
           bash "$REPO/integrations/singbox/apply.sh" /tmp/sing-box "$REPO/sdk/go"
           (cd /tmp/sing-box && go mod edit -require=lukechampine.com/blake3@v1.4.0)
 
-          SB_TAGS="with_gvisor,with_quic,with_dhcp,with_wireguard,with_utls,with_acme,with_clash_api"
+          SB_TAGS="with_gvisor,with_quic,with_dhcp,with_wireguard,with_utls,with_acme,with_clash_api,with_tailscale"
           for pair in darwin/arm64 darwin/amd64; do
             OS="${pair%/*}"
             ARCH="${pair#*/}"
@@ -681,11 +743,11 @@ jobs:
 
           | Target / Client | Packages | Notes |
           | :--- | :--- | :--- |
-          | **Mirage CLI / Server / TUN + C-ABI** | \`mirage-${TAG}-{linux-amd64,linux-arm64,darwin-arm64,darwin-amd64}.tar.gz\`, \`mirage-${TAG}-windows-amd64.zip\` | Linux binaries are static musl (\`--features pure-blake3\`). Includes \`libmirage\` + \`include/mirage.h\`, examples, and route scripts. |
-          | **libmirage Mobile SDK** | \`libmirage-${TAG}-ios-xcframework.zip\`, \`libmirage-${TAG}-android-jni.tar.gz\` | iOS device+sim XCFramework and Android \`arm64-v8a\`/\`x86_64\` JNI \`.so\` + static \`.a\`. |
-          | **Clash Verge Rev / Mihomo (\`Meta\`)** | \`mihomo-mirage-${TAG}-{darwin,linux,windows,android}-*.{tar.gz,zip}\` | Built against \`MetaCubeX/mihomo\` \`${MIHOMO_COMMIT}\` (\`-tags with_gvisor\`). On Clash Verge Rev Service Mode, stage the raw binary SHA-256 from \`BINARY_SHA256SUMS.txt\` via \`clash-verge-service-install --install-core ... --sha256 <HASH>\`. |
-          | **v2rayN / sing-box** | \`sing-box-mirage-${TAG}-{darwin,linux,windows,android}-*.{tar.gz,zip}\` | Built against \`SagerNet/sing-box\` \`${SINGBOX_COMMIT}\`. Drop into v2rayN \`bin/sing_box/sing-box[.exe]\`. |
-          | **v2rayN / Xray-core** | \`xray-mirage-${TAG}-{darwin,linux,windows,android}-*.{tar.gz,zip}\` | Built against \`XTLS/Xray-core\` \`${XRAY_COMMIT}\` (\`v26.12.22\`). Drop into v2rayN \`bin/xray/xray[.exe]\`. |
+          | **Mirage CLI / Server / TUN + C-ABI** | \`mirage-${TAG}-{linux-amd64,linux-arm64,darwin-arm64,darwin-amd64}.tar.gz\`, \`mirage-${TAG}-windows-amd64.zip\` | Linux binaries are static musl (\`--features pure-blake3\`). Includes \`mirage-tailnet\` Tailscale/Headscale companion, \`libmirage\` + \`include/mirage.h\` + \`include/mirage_tailscale.h\`, examples, and route scripts. |
+          | **libmirage Mobile SDK** | \`libmirage-${TAG}-ios-xcframework.zip\`, \`libmirage-tailnet-${TAG}-ios-xcframework.zip\`, \`libmirage-${TAG}-android-jni.tar.gz\` | iOS device+sim XCFrameworks (\`libmirage\` + 24 MiB-capped \`libmirage_tailnet\`) and Android \`arm64-v8a\`/\`x86_64\` JNI \`.so\` (incl. \`libmirage_tailnet.so\`) + static \`.a\`. |
+          | **Clash Verge Rev / Mihomo (\`Meta\`)** | \`mihomo-mirage-${TAG}-{darwin,linux,windows,android}-*.{tar.gz,zip}\` | Built against \`MetaCubeX/mihomo\` \`${MIHOMO_COMMIT}\` (\`-tags with_gvisor\`) with extended \`type: tailscale\` (\`advertise-routes\`, \`advertise-exit-node\`, \`inbound-forwards\`). On Clash Verge Rev Service Mode, stage the raw binary SHA-256 from \`BINARY_SHA256SUMS.txt\` via \`clash-verge-service-install --install-core ... --sha256 <HASH>\`. |
+          | **v2rayN / sing-box** | \`sing-box-mirage-${TAG}-{darwin,linux,windows,android}-*.{tar.gz,zip}\` | Built against \`SagerNet/sing-box\` \`${SINGBOX_COMMIT}\` (with \`with_tailscale\`). Drop into v2rayN \`bin/sing_box/sing-box[.exe]\`. |
+          | **v2rayN / Xray-core** | \`xray-mirage-${TAG}-{darwin,linux,windows,android}-*.{tar.gz,zip}\` | Built against \`XTLS/Xray-core\` \`${XRAY_COMMIT}\` (\`v26.12.22\`) with native \`tailscale\` outbound & inbound. Drop into v2rayN \`bin/xray/xray[.exe]\`. |
           | **v2rayNG (Android)** | \`v2rayNG-libv2ray-mirage-${TAG}-android.aar\` | Built via \`AndroidLibXrayLite\` \`${ANDROID_XRAY_COMMIT}\` + patched Xray-core. Use \`CUSTOM\` full JSON config in v2rayNG. |
 
           ### Checksums

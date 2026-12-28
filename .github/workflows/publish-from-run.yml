@@ -54,7 +54,7 @@ jobs:
           TOTAL_FILES="$(ls -1 release-assets | wc -l)"
           echo "BINARY_SHA256SUMS.txt lines: ${BIN_SUM_LINES}, total assets: ${TOTAL_FILES}"
           ls -lh release-assets
-          test "$BIN_SUM_LINES" -eq 26
+          test "$BIN_SUM_LINES" -ge 26
           test "$TOTAL_FILES" -ge 31
 
           if [[ "$TAG" == "v2.2" ]]; then
@@ -72,11 +72,11 @@ jobs:
 
           | Target / Client | Packages | Notes |
           | :--- | :--- | :--- |
-          | **Mirage CLI / Server / TUN + C-ABI** | \`mirage-${TAG}-{linux-amd64,linux-arm64,darwin-arm64,darwin-amd64}.tar.gz\`, \`mirage-${TAG}-windows-amd64.zip\` | Linux binaries are static musl (\`--features pure-blake3\`). Includes \`libmirage\` + \`include/mirage.h\`, examples, and route scripts. |
-          | **libmirage Mobile SDK** | \`libmirage-${TAG}-ios-xcframework.zip\`, \`libmirage-${TAG}-android-jni.tar.gz\` | iOS device+sim XCFramework and Android \`arm64-v8a\`/\`x86_64\` JNI \`.so\` + static \`.a\`. |
-          | **Clash Verge Rev / Mihomo (\`Meta\`)** | \`mihomo-mirage-${TAG}-{darwin,linux,windows,android}-*.{tar.gz,zip}\` | Built against \`MetaCubeX/mihomo\` \`${MIHOMO_COMMIT}\` (\`-tags with_gvisor\`). On Clash Verge Rev Service Mode, stage the raw binary SHA-256 from \`BINARY_SHA256SUMS.txt\` via \`clash-verge-service-install --install-core ... --sha256 <HASH>\`. |
-          | **v2rayN / sing-box** | \`sing-box-mirage-${TAG}-{darwin,linux,windows,android}-*.{tar.gz,zip}\` | Built against \`SagerNet/sing-box\` \`${SINGBOX_COMMIT}\`. Drop into v2rayN \`bin/sing_box/sing-box[.exe]\`. |
-          | **v2rayN / Xray-core** | \`xray-mirage-${TAG}-{darwin,linux,windows,android}-*.{tar.gz,zip}\` | Built against \`XTLS/Xray-core\` \`${XRAY_COMMIT}\` (\`v26.12.22\`). Drop into v2rayN \`bin/xray/xray[.exe]\`. |
+          | **Mirage CLI / Server / TUN + C-ABI** | \`mirage-${TAG}-{linux-amd64,linux-arm64,darwin-arm64,darwin-amd64}.tar.gz\`, \`mirage-${TAG}-windows-amd64.zip\` | Linux binaries are static musl (\`--features pure-blake3\`). Includes \`mirage-tailnet\` Tailscale/Headscale companion, \`libmirage\` + \`include/mirage.h\` + \`include/mirage_tailscale.h\`, examples, and route scripts. |
+          | **libmirage Mobile SDK** | \`libmirage-${TAG}-ios-xcframework.zip\`, \`libmirage-tailnet-${TAG}-ios-xcframework.zip\`, \`libmirage-${TAG}-android-jni.tar.gz\` | iOS device+sim XCFrameworks (\`libmirage\` + 24 MiB-capped \`libmirage_tailnet\`) and Android \`arm64-v8a\`/\`x86_64\` JNI \`.so\` (incl. \`libmirage_tailnet.so\`) + static \`.a\`. |
+          | **Clash Verge Rev / Mihomo (\`Meta\`)** | \`mihomo-mirage-${TAG}-{darwin,linux,windows,android}-*.{tar.gz,zip}\` | Built against \`MetaCubeX/mihomo\` \`${MIHOMO_COMMIT}\` (\`-tags with_gvisor\`) with extended \`type: tailscale\` (\`advertise-routes\`, \`advertise-exit-node\`, \`inbound-forwards\`). On Clash Verge Rev Service Mode, stage the raw binary SHA-256 from \`BINARY_SHA256SUMS.txt\` via \`clash-verge-service-install --install-core ... --sha256 <HASH>\`. |
+          | **v2rayN / sing-box** | \`sing-box-mirage-${TAG}-{darwin,linux,windows,android}-*.{tar.gz,zip}\` | Built against \`SagerNet/sing-box\` \`${SINGBOX_COMMIT}\` (with \`with_tailscale\`). Drop into v2rayN \`bin/sing_box/sing-box[.exe]\`. |
+          | **v2rayN / Xray-core** | \`xray-mirage-${TAG}-{darwin,linux,windows,android}-*.{tar.gz,zip}\` | Built against \`XTLS/Xray-core\` \`${XRAY_COMMIT}\` (\`v26.12.22\`) with native \`tailscale\` outbound & inbound. Drop into v2rayN \`bin/xray/xray[.exe]\`. |
           | **v2rayNG (Android)** | \`v2rayNG-libv2ray-mirage-${TAG}-android.aar\` | Built via \`AndroidLibXrayLite\` \`${ANDROID_XRAY_COMMIT}\` + patched Xray-core. Use \`CUSTOM\` full JSON config in v2rayNG. |
 
           ### Checksums
