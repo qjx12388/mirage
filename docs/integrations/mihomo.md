@@ -182,3 +182,9 @@ Contrary to older documentation (and one stale line in `FlClash/README.md` menti
 
 1. **Current FlClash HEAD (Concord-based):** implement Mirage in **Rust** inside the `concord` submodule (`crates/config/src/proxy/` + `crates/proxy/`, either porting or linking this repository's Rust Mirage crate / `libmirage` C ABI), then regenerate `concord/schema/config-schema.json` (`make core-schema`), regenerate `lib/features/editor/generated/concord_tiers.dart` (`dart run tool/generate_concord_tiers.dart`), and add `'mirage'` to `lib/models/clash_config.dart` and `lib/features/editor/clash_schema.dart`. Build packages with `dart run tool/package.dart <platform>`.
 2. **Legacy pre-Concord FlClash forks (Go `mihomo`-based):** those older tags/forks that still compile Go `mihomo` into `libclash` (desktop shared library / Android `.aar` or JNI) can apply `integrations/mihomo/` directly to their `mihomo` source/replace tree and rebuild `libclash` via their Go/gomobile build script. (Not cloned or verified here; commit analysis above covers HEAD `3bd22c49` only.)
+
+---
+
+## Tailscale / Headscale Support
+
+`integrations/mihomo/mihomo.patch` extends Mihomo's upstream `adapter/outbound/tailscale.go` (`with_gvisor && !no_tailscale`) with `advertise-routes`, `advertise-exit-node`, `inbound-forwards`, and `inbound-allow-ports` (deny-by-default two-way TCP/UDP mesh, lazy startup so `mihomo -t` never dials). It also adds an in-process `type: tailscale` proxy-provider (`adapter/provider/tailscale.go`) so Clash Verge Rev's **Proxies** tab shows live `🟢`/`🔴` peer cards with RTT ping, **Logs** prints online/offline transitions, and `GET /tailscale/peers` serves JSON over the Unix socket or TCP controller. Export coexisting configs with `mirage export -c client.toml --format mihomo`; see [docs/tailscale.md](../tailscale.md).

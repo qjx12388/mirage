@@ -197,3 +197,9 @@ Copy the resulting `libv2ray.aar` into v2rayNG's Android libs directory when bui
 - `V2rayNG/app/src/main/java/com/v2ray/ang/dto/V2rayConfig.kt` — extend `OutSettingsBean` with `udpPort`, `multiPort`, `ports`, `hopInterval`, `psk`, `camouflage`, `sni`, `udpMode`, `cipher`, `shaping`, `poolMinIdle`, `poolIdleTtl`, `muxConns`, `muxMaxStreams`, and `muxMaxLifetime` (which also fixes `CUSTOM_OUTBOUND`)
 - `V2rayNG/app/src/main/java/com/v2ray/ang/fmt/MirageFmt.kt` (new) + register in `AngConfigManager.kt` (`configFmtParsers`, lines 44-58)
 - `V2rayNG/app/src/main/java/com/v2ray/ang/core/CoreOutboundBuilder.kt` (`convert`, lines 25-38) — add `toOutboundMirage(profileItem)`
+
+---
+
+## Tailscale / Headscale Support
+
+`integrations/xray/proxy/tailscale` adds native `"tailscale"` outbound and inbound handlers (plus `infra/conf/tailscale.go`) sharing a refcounted `tsnet` node registry backed by `sdk/go/tailnet`. Outbound dials route through Xray's `FinalMask` / `DialSystem` pipeline so Android `VpnService.protect` applies automatically; `infra/conf/xray.go` exempts `"tailscale"` inbounds from OS `port` validation. Export coexisting configs with `mirage export -c client.toml --format xray`; see [docs/tailscale.md](../tailscale.md).

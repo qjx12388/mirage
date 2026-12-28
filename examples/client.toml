@@ -72,3 +72,23 @@ jitter_max_ms = 12
 chaff_prob = 0.15
 udp_max_wire_size = 1280
 udp_pad_max = 96
+
+# Optional built-in Tailscale / Headscale userspace tailnet (runs alongside Mirage TUN).
+# Requires the `mirage-tailnet` companion binary (or set `binary_path` / `MIRAGE_TAILNET_BIN`).
+# [tailscale]
+# enabled = false
+# hostname = "mirage-client"
+# auth_key = "tskey-auth-REPLACE_ME"         # Omit for interactive `mirage tailscale login`
+# control_url = "https://headscale.example"  # Omit for login.tailscale.com
+# accept_routes = true
+# advertise_routes = []
+# exit_node = ""
+# exit_node_mode = "tailnet_only"            # or "all"
+# exit_node_allow_lan_access = true
+# advertise_exit_node = false
+# magic_dns = true
+# dns_domains = ["corp.internal"]
+# [[tailscale.inbound_forwards]]
+# network = "tcp"
+# listen = ":2222"
+# target = "127.0.0.1:22"

@@ -610,3 +610,9 @@ MIRAGE_E2E_CONFIG=client.toml MIRAGE_E2E_EXPECT_IP=<server-ip> \
 | マルチポートローテーション（`30000-35000`）がタイムアウト | `iptables` / `nftables` `REDIRECT` 未設定、またはファイアウォール未開放 | `sudo iptables -t nat -L PREROUTING -n -v` のカウンタ増加と、`ufw`・クラウドセキュリティグループでの `30000:35000` TCP+UDP 開放を確認。 |
 | 一部 Wi-Fi / 回線で UDP が通らない | ネットワークがアウトバウンド UDP を遮断／制限 | `udp_mode = "auto"`（`UDP-over-TCP` へ自動切替）または `udp_mode = "over_tcp"` を指定。 |
 | v2rayNG インポートで Mirage 項目が消える | `CUSTOM` ではなく `CUSTOM_OUTBOUND` を使用した | `inbounds`＋`outbounds`＋`routing` を含むフル Xray JSON を **`CUSTOM`** でインポート。 |
+
+---
+
+## Tailscale / Headscale 同時利用
+
+Mirage は Shadowrocket 風の組み込み **Tailscale / Headscale** 互換機能を備え、OS の VPN/TUN 競合なしで Mirage プロキシと同時に利用できます。ネイティブ Rust（`mirage-tailnet` + `mirage tailscale login|status|peers`）、Mihomo、sing-box（`with_tailscale`）、Xray/v2rayNG、モバイル C-ABI（`libmirage_tailnet` + `include/mirage_tailscale.h`）に対応し、インバウンドメッシュはデフォルト拒否、`allow_private_targets = false` ではループバック・メタデータ・未承認の RFC1918 アドレスを引き続き遮断します。詳細は [docs/tailscale.md](docs/tailscale.md) を参照してください。

@@ -37,3 +37,17 @@ jitter_max_ms = 12
 chaff_prob = 0.15
 udp_max_wire_size = 1280
 udp_pad_max = 96
+
+# Optional built-in Tailscale / Headscale userspace tailnet on the server.
+# Note: `allow_private_targets = false` keeps loopback, metadata (169.254.169.254),
+# and non-accepted RFC1918 blocked even when [tailscale] is enabled.
+# [tailscale]
+# enabled = false
+# hostname = "mirage-server"
+# auth_key = "tskey-auth-REPLACE_ME"
+# control_url = "https://headscale.example"
+# accept_routes = true
+# advertise_routes = []
+# advertise_exit_node = false
+# magic_dns = true
+# inbound_allow_ports = []                   # Deny-all by default

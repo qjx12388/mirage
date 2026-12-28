@@ -233,3 +233,9 @@ To add first-class `mirage://` URI import, share-link export, and GUI editing (i
 4. `ServiceLib/Handler/Fmt/FmtHandler.cs`: dispatch `EConfigType.Mirage` in `GetShareUri` and `Global.ProtocolShares[EConfigType.Mirage]` in `ResolveConfig`.
 5. `ServiceLib/Services/CoreConfig/Singbox/SingboxOutboundService.cs`: add a `case EConfigType.Mirage:` branch inside `FillOutbound` emitting `udp_port`, `psk`, `camouflage`, `tls_sni`, `udp_mode`, plus optional `shaping`, `pool_min_idle`, `pool_idle_ttl`, `mux_conns`, `mux_max_streams`, and `mux_max_lifetime` (and add matching nullable properties on `Outbound4Sbox` in `ServiceLib/Models/CoreConfigs/SingboxConfig.cs`).
 6. `ServiceLib/Handler/Builder/NodeValidator.cs` & `ServiceLib/Handler/Data/ConfigDbHandler.cs`: allow `EConfigType.Mirage` on `ECoreType.sing_box` and default its `CoreType = ECoreType.sing_box`.
+
+---
+
+## Tailscale / Headscale Support
+
+Release builds enable `-tags with_tailscale` so sing-box's native Tailscale endpoint and MagicDNS server work alongside `type: "mirage"`. `mirage export -c client.toml --format sing-box` emits the sing-box 1.12+ `"endpoints"` block, `"type": "tailscale"` DNS server, and `"route"` rules; see [docs/tailscale.md](../tailscale.md).

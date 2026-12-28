@@ -613,4 +613,10 @@ MIRAGE_E2E_CONFIG=client.toml MIRAGE_E2E_EXPECT_IP=<server-ip> \
 | فشل UDP في بعض الشبكات المقيدة | الشبكة تحجب أو تحدّ UDP الصادر | استخدم `udp_mode = "auto"` (تحويل تلقائي إلى `UDP-over-TCP`) أو ثبّت `udp_mode = "over_tcp"`. |
 | فقدان حقول Mirage في v2rayNG | استخدام `CUSTOM_OUTBOUND` بدلًا من `CUSTOM` | استورد ملف JSON الكامل (`inbounds` + `outbounds` + `routing`) عبر **`CUSTOM`**. |
 
+---
+
+## التعايش مع Tailscale و Headscale
+
+يوفر Mirage دعمًا مدمجًا لـ **Tailscale و Headscale** بأسلوب Shadowrocket يعمل بالتوازي مع وكيل Mirage دون تعارضات VPN/TUN، عبر نسخة Rust الأصلية (`mirage-tailnet` + `mirage tailscale login|status|peers`) و Mihomo و sing-box (`with_tailscale`) و Xray/v2rayNG ومكتبة C-ABI للهواتف (`libmirage_tailnet` + `include/mirage_tailscale.h`). يكون الوصول الوارد مرفوضًا افتراضيًا، ويبقى خيار `allow_private_targets = false` مانعًا لعناوين الاسترجاع والبيانات الوصفية وشبكات RFC1918 غير المقبولة. راجع [docs/tailscale.md](docs/tailscale.md).
+
 </div>

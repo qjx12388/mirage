@@ -610,3 +610,9 @@ MIRAGE_E2E_CONFIG=client.toml MIRAGE_E2E_EXPECT_IP=<server-ip> \
 | Multi-port rotation (`30000-35000`) times out | Missing `iptables`/`nftables` `REDIRECT` or closed VPC/host firewall range | Verify `sudo iptables -t nat -L PREROUTING -n -v` increments packet counters and open `30000:35000` TCP+UDP in both `ufw` and cloud Security Groups. |
 | UDP fails on restrictive Wi-Fi / ISP | Network drops/throttles outbound UDP | Set `udp_mode = "auto"` (automatic failover to `UDP-over-TCP`) or pin `udp_mode = "over_tcp"`. |
 | v2rayNG strips Mirage fields on import | Imported via `CUSTOM_OUTBOUND` instead of `CUSTOM` | Import a full Xray JSON (`inbounds` + `outbounds` + `routing`) using **`CUSTOM`**. |
+
+---
+
+## Tailscale & Headscale Coexistence
+
+Mirage supports Shadowrocket-style built-in **Tailscale & Headscale** running simultaneously alongside the Mirage proxy without OS VPN/TUN conflicts across native Rust (`mirage-tailnet` companion + `mirage tailscale login|status|peers`), Mihomo, sing-box (`with_tailscale`), Xray/v2rayNG, and mobile C-ABI (`libmirage_tailnet` + `include/mirage_tailscale.h`). Inbound mesh access is deny-by-default and `allow_private_targets = false` continues to block loopback, metadata, and non-accepted RFC1918 addresses. See [docs/tailscale.md](docs/tailscale.md).

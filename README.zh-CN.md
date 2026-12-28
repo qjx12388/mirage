@@ -610,3 +610,9 @@ MIRAGE_E2E_CONFIG=client.toml MIRAGE_E2E_EXPECT_IP=<server-ip> \
 | 开启多端口轮换（`30000-35000`）后无法连通 | 缺少 `iptables` / `nftables` `REDIRECT` 规则，或云安全组/防火墙未放行端口段 | 检查 `sudo iptables -t nat -L PREROUTING -n -v` 计数是否递增，并在 `ufw` 与云厂商安全组同时放行 `30000:35000` TCP+UDP。 |
 | 某些 Wi-Fi / 运营商网络下 UDP 不通 | 网络环境拦截或限速出站 UDP | 使用 `udp_mode = "auto"`（自动切换至 `UDP-over-TCP`），或直接固定 `udp_mode = "over_tcp"`。 |
 | v2rayNG 导入后 Mirage 参数丢失 | 误选了 `CUSTOM_OUTBOUND` 模式 | 请使用 **`CUSTOM`** 模式导入包含 `inbounds` + `outbounds` + `routing` 的完整 Xray JSON。 |
+
+---
+
+## Tailscale 与 Headscale 共存模式
+
+Mirage 提供类似 Shadowrocket 的内置 **Tailscale / Headscale** 兼容性，可与 Mirage 代理同时运行而无系统 VPN/TUN 冲突，覆盖原生 Rust（`mirage-tailnet` 伴生进程 + `mirage tailscale login|status|peers`）、Mihomo、sing-box（`with_tailscale`）、Xray/v2rayNG 以及移动端 C-ABI（`libmirage_tailnet` + `include/mirage_tailscale.h`）。入站 Mesh 默认全部拒绝，且 `allow_private_targets = false` 始终阻止回环、云元数据与未接受的 RFC1918 网段。详见 [docs/tailscale.md](docs/tailscale.md)。

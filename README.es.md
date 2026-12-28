@@ -610,3 +610,9 @@ MIRAGE_E2E_CONFIG=client.toml MIRAGE_E2E_EXPECT_IP=<server-ip> \
 | La rotación de puertos (`30000-35000`) agota el tiempo | Falta `REDIRECT` de `iptables`/`nftables` o rango cerrado en el cortafuegos | Compruebe contadores con `sudo iptables -t nat -L PREROUTING -n -v` y abra `30000:35000` TCP+UDP en `ufw` y en su proveedor cloud. |
 | UDP falla en redes Wi-Fi / ISP restrictivas | La red bloquea o limita UDP saliente | Configure `udp_mode = "auto"` (conmutación a `UDP-over-TCP`) o fije `udp_mode = "over_tcp"`. |
 | v2rayNG pierde los campos de Mirage al importar | Se usó `CUSTOM_OUTBOUND` en lugar de `CUSTOM` | Importe el JSON completo (`inbounds` + `outbounds` + `routing`) con **`CUSTOM`**. |
+
+---
+
+## Coexistencia con Tailscale y Headscale
+
+Mirage incluye soporte integrado de **Tailscale y Headscale** al estilo Shadowrocket que opera simultáneamente con el proxy Mirage sin conflictos VPN/TUN del sistema operativo: cliente/servidor Rust nativo (`mirage-tailnet` + `mirage tailscale login|status|peers`), Mihomo, sing-box (`with_tailscale`), Xray/v2rayNG y C-ABI móvil (`libmirage_tailnet` + `include/mirage_tailscale.h`). La malla entrante rechaza por defecto y `allow_private_targets = false` mantiene bloqueados loopback, metadatos y redes RFC1918 no aceptadas. Consulte [docs/tailscale.md](docs/tailscale.md).
