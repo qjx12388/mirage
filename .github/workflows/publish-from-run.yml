@@ -44,11 +44,29 @@ jobs:
           TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            mkdir -p preuploaded
+            gh release download "$TAG" -D preuploaded --skip-existing
+            if [[ -f preuploaded/macos-bin-sums.txt ]]; then
+              mkdir -p release-assets/bin-sums
+              cp preuploaded/macos-bin-sums.txt release-assets/bin-sums/macos-preuploaded.sha256
+              rm -f preuploaded/macos-bin-sums.txt
+              gh release delete-asset "$TAG" macos-bin-sums.txt -y || true
+            fi
+            rm -f preuploaded/SHA256SUMS.txt preuploaded/BINARY_SHA256SUMS.txt
+            for f in preuploaded/*; do
+              [[ -f "$f" ]] || continue
+              base="$(basename "$f")"
+              [[ -e "release-assets/$base" ]] || cp "$f" "release-assets/$base"
+            done
+            rm -rf preuploaded
+          fi
           if [[ -d release-assets/bin-sums ]]; then
             sort release-assets/bin-sums/*.sha256 > release-assets/BINARY_SHA256SUMS.txt
             rm -rf release-assets/bin-sums
           fi
           (cd release-assets && sha256sum $(ls -1 | grep -v '^SHA256SUMS.txt$' | sort) > SHA256SUMS.txt)
+          (cd release-assets && sha256sum -c SHA256SUMS.txt >/dev/null)
 
           BIN_SUM_LINES="$(wc -l < release-assets/BINARY_SHA256SUMS.txt)"
           TOTAL_FILES="$(ls -1 release-assets | wc -l)"
@@ -90,7 +108,7 @@ jobs:
 
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" release-assets/* --clobber
-            gh release edit "$TAG" --title "Mirage ${TAG}" --notes-file notes.md
+            gh release edit "$TAG" --draft=false --title "Mirage ${TAG}" --notes-file notes.md
           else
             gh release create "$TAG" release-assets/* --title "Mirage ${TAG}" --notes-file notes.md
           fi
