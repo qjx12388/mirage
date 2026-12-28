@@ -257,14 +257,12 @@ pub fn export_mihomo_with_options(cfg: &ClientConfig, include_secrets: bool) -> 
     out.push_str("    type: select\n");
     out.push_str("    use:\n");
     out.push_str("      - tailscale-peers\n");
-    out.push_str("    proxies:\n");
-    out.push_str("      - tailscale-node\n");
 
     let suffixes = tailscale_dns_suffixes(ts);
     if ts.magic_dns {
         out.push_str("dns:\n  nameserver-policy:\n");
         for s in &suffixes {
-            out.push_str(&format!("    \"+.{s}\": \"100.100.100.100\"\n"));
+            out.push_str(&format!("    \"+.{s}\": \"tailscale://tailscale-node\"\n"));
         }
     }
     out.push_str("rules:\n");
