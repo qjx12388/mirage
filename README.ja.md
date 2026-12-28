@@ -44,6 +44,7 @@ Rust Edition 2024（MSRV 1.91）· 純 Go SDK（`Mihomo`、`sing-box`、`Xray-co
 - [リポジトリ構成](#リポジトリ構成)
 - [テストと検証](#テストと検証)
 - [トラブルシューティングと FAQ](#トラブルシューティングと-faq)
+- [Tailscale / Headscale 同時利用](#tailscale--headscale-同時利用)
 
 ---
 
@@ -478,7 +479,7 @@ mirage import "mirage://<BASE64URL_32BYTE_PSK>@203.0.113.10:30443?camo=tls&sni=w
    rules:
      - MATCH,PROXY
    ```
-   > **既存プロファイルにルールを重ねる場合の保存順序:** **Edit Groups → Edit Rules → Edit Merge** の順で保存し、Merge YAML では `tun.enable` を省略して UI の TUN トグルと競合しないようにしてください。ローカル検証: `verge-mihomo-alpha -t -f config.yaml`。
+   > **既存プロファイルにルールを重ねる場合の保存順序:** **Edit Groups → Edit Rules → Extend Config** の順で保存してください（プロファイルカードを右クリック → **Extend Config**。Merge YAML では `tun.enable` を省略して UI の TUN トグルと競合しないようにします）。macOS 版 Clash Verge Rev 2.6+ では設定検証（`-t`）に `/Applications/Clash Verge.app/Contents/MacOS/verge-mihomo-alpha` を、Service Mode 実行に `clash-verge-service-install --install-core` 登録版を使用するため、**両方とも `v2.2.2+` に更新**してください（`cp` で `Operation not permitted` が出る場合は「App 管理」権限を付与するか、Finder の **パッケージの内容を表示** から差し替えます）。ローカル検証: `verge-mihomo-alpha -t -f config.yaml`。
 
 ### v2rayN（`sing-box` と `Xray-core`）、v2rayNG、モバイル SDK
 
@@ -616,3 +617,115 @@ MIRAGE_E2E_CONFIG=client.toml MIRAGE_E2E_EXPECT_IP=<server-ip> \
 ## Tailscale / Headscale 同時利用
 
 Mirage は Shadowrocket 風の組み込み **Tailscale / Headscale** 互換機能を備え、OS の VPN/TUN 競合なしで Mirage プロキシと同時に利用できます。ネイティブ Rust（`mirage-tailnet` + `mirage tailscale login|status|peers`）、Mihomo、sing-box（`with_tailscale`）、Xray/v2rayNG、モバイル C-ABI（`libmirage_tailnet` + `include/mirage_tailscale.h`）に対応し、インバウンドメッシュはデフォルト拒否、`allow_private_targets = false` ではループバック・メタデータ・未承認の RFC1918 アドレスを引き続き遮断します。詳細は [docs/tailscale.md](docs/tailscale.md) を参照してください。
+
+### Clash Verge Rev（Mihomo コア）手順別セットアップ
+
+**事前準備（コア `v2.2.2+`）:** 環境に合う `mihomo-mirage-v2.2.2-*`（Apple Silicon は `darwin-arm64`、Intel Mac は `darwin-amd64`、Linux、Windows）を `verge-mihomo-alpha` に配置し、`BINARY_SHA256SUMS.txt` のハッシュで `clash-verge-service-install --install-core ... --sha256 ...` を実行します。**macOS** では設定検証（`-t`）にアプリバンドル側を使うため、`/Applications/Clash Verge.app/Contents/MacOS/verge-mihomo-alpha` も**必ず同じバイナリへ更新**してください（`Operation not permitted` が出る場合はターミナルに「App 管理」を許可するか、Finder → **パッケージの内容を表示 → `Contents/MacOS/`** から置き換え）。
+
+**Profiles** でアクティブなプロファイルカードを**右クリック**し、**次の順序どおりに 4 つの上書きを保存**してください（Clash Verge は保存のたびに即座に検証を行います）：
+
+1. **保存 1 — Edit Proxies** *（Tailscale 自身のアンダーレイを `DIRECT` に保つため `dialer-proxy` は指定しない）*：
+   ```yaml
+   prepend: []
+   append:
+     - name: tailscale-node
+       type: tailscale
+       hostname: mac-clash-verge
+       # https://login.tailscale.com/admin/settings/keys で Reusable を有効にして発行
+       # （auth-key 行を削除・コメントアウトすると Logs にブラウザログイン URL を表示）
+       auth-key: "tskey-auth-REPLACE_ME"
+       # control-url: "https://headscale.example.com"  # 任意：セルフホスト Headscale
+       accept-routes: true
+       udp: true
+   delete: []
+   ```
+2. **保存 2 — Extend Config** *（プロファイルカードを右クリック → **Extend Config**。`tailscale-node` を持たない別プロファイルを使う場合は **Global Extend Config → Merge** を避けてください）*：
+   - `tun.route-exclude-address` から **`- 100.64.0.0/10` を削除**し、TUN 経由の Tailscale 通信を `tailscale-node` に渡します。
+   - `dns.nameserver-policy` で `+.ts.net` を `tailscale://tailscale-node` に向け、`+.tailscale.com` / `+.tailscale.io` は直連 DNS に固定します（制御面・DERP の名前解決を `PROXY` へ流さないため）。
+   - トップレベルに `proxy-providers:` を追加します：
+     ```yaml
+     dns:
+       nameserver-policy:
+         "+.ts.net": "tailscale://tailscale-node"
+         "+.tailscale.com":
+           - 223.5.5.5
+           - 119.29.29.29
+         "+.tailscale.io":
+           - 223.5.5.5
+           - 119.29.29.29
+
+     proxy-providers:
+       tailscale-peers:
+         type: tailscale
+         proxy: tailscale-node
+         interval: 30
+     ```
+     *（既存の `dns:` / `tun:` / `proxy-providers:` にマージして重複キーを作らず、`tun.enable` は省略してください。）*
+3. **保存 3 — Edit Groups** *（GUI エディタで `use:` が消える場合は生 YAML ビューで編集）*：
+   ```yaml
+   prepend:
+     - name: 'PROXY'
+       type: 'select'
+       include-all-proxies: true
+       exclude-filter: '^tailscale-node$'
+     - name: 'Tailscale Peers'
+       type: 'select'
+       use:
+         - tailscale-peers
+   append: []
+   delete: []
+   ```
+   *（`exit-node` 未設定時に公開テスト URL がタイムアウトするのを防ぐため、`Tailscale Peers` に生の `proxies: [tailscale-node]` は入れないでください。）*
+4. **保存 4 — Edit Rules**：
+   ```yaml
+   prepend:
+     # DST-PORT,53 のプロキシルールより前に MagicDNS を配置
+     - IP-CIDR,100.100.100.100/32,tailscale-node,no-resolve
+     # Tailscale 制御面・DERP・STUN・WireGuard は常に DIRECT（プロキシ IP 非経由）
+     - DOMAIN-SUFFIX,tailscale.io,DIRECT
+     - DOMAIN-SUFFIX,tailscale.com,DIRECT
+     - AND,((NETWORK,UDP),(DST-PORT,3478)),DIRECT
+     - AND,((NETWORK,UDP),(DST-PORT,41641)),DIRECT
+     # tailnet ピアと MagicDNS ドメインを内蔵 tailscale-node へルーティング
+     - DOMAIN-SUFFIX,ts.net,tailscale-node
+     - IP-CIDR,100.64.0.0/10,tailscale-node,no-resolve
+     - IP-CIDR6,fd7a:115c:a1e0::/48,tailscale-node,no-resolve
+     # ... 既存ルールと MATCH,PROXY ...
+   append: []
+   delete: []
+   ```
+
+**確認方法：**
+- **Logs タブ**：`[Tailscale](tailscale-node) connected (100.x.y.z): N/M peers online` を確認（`auth-key` 省略時は表示される `https://login.tailscale.com/a/...` をブラウザで開く）。
+- **Proxies → Tailscale Peers**：`🟢 <self> (<ip>) [self]` と各ピアの `🟢`/`🔴` MagicDNS カードを表示。`[self]` の遅延テストでバックエンド状態、オンライン `🟢` ピアの遅延テストで disco/TSMP RTT を確認できます。
+- **REST API**：External Controller または Service Mode Unix ソケットで `GET /tailscale/peers` を照会できます（例：`curl -s --unix-socket <socket> -H "Authorization: Bearer <secret>" http://localhost/tailscale/peers`）。
+
+### ネイティブ Mirage CLI + `mirage-tailnet`
+
+`client.toml` の `[tailscale]` を有効化します（[examples/client.toml](examples/client.toml) 参照）：
+
+```toml
+[tailscale]
+enabled = true
+hostname = "my-laptop"
+# auth_key を省略すると `mirage tailscale login` でブラウザ認証
+# auth_key = "tskey-auth-REPLACE_ME"
+# control_url = "https://headscale.example.com"  # 任意：Headscale
+accept_routes = true
+magic_dns = true
+```
+
+```bash
+mirage tailscale login  -c client.toml            # Running になるまでブラウザ AuthURL を表示
+mirage tailscale status -c client.toml            # 状態・自己 IP・MagicDNS サフィックス・サブネット
+mirage tailscale peers  -c client.toml            # オンライン／オフラインと [exit:available]
+mirage export -c client.toml --format mihomo      # sing-box / xray 形式にも対応
+```
+
+### Tailscale トラブルシューティング
+
+| 症状 | 原因 | 対処方法 |
+| :--- | :--- | :--- |
+| `parse proxy provider tailscale-peers error: unsupport vehicle type: tailscale` | アプリバンドル内 `/Applications/Clash Verge.app/Contents/MacOS/verge-mihomo-alpha` または Service Mode コアが `v2.2.2` 未満 | **両方**を `mihomo-mirage-v2.2.2-*` に更新し、`clash-verge-service-install --install-core ... --sha256 ...` を再実行。 |
+| `proxy group[0]: Tailscale Peers: 'use' or 'proxies' missing` | **Extend Config**（`proxy-providers.tailscale-peers`）保存前に **Edit Groups** を保存したか、GUI エディタで `use:` が欠落・インデント崩れ | 生 YAML ビューで `1. Edit Proxies → 2. Extend Config → 3. Edit Groups → 4. Edit Rules` の順に保存。 |
+| `🔑 Login Required` / `TryLogin: invalid key: API key ... not valid` | キーの失効・入力ミス・使い切り、または未一致タグ | **Reusable** キーを再発行（または `auth-key` を削除してブラウザ認証）。なおオフライン `🔴` ピアは起動するまで遅延テストに失敗します。 |

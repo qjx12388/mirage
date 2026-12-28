@@ -44,6 +44,7 @@ Rust Edition 2024（MSRV 1.91）· 纯 Go SDK（`Mihomo`、`sing-box`、`Xray-co
 - [仓库结构](#仓库结构)
 - [测试与验证](#测试与验证)
 - [常见问题与排障](#常见问题与排障)
+- [Tailscale 与 Headscale 共存模式](#tailscale-与-headscale-共存模式)
 
 ---
 
@@ -478,7 +479,7 @@ mirage import "mirage://<BASE64URL_32BYTE_PSK>@203.0.113.10:30443?camo=tls&sni=w
    rules:
      - MATCH,PROXY
    ```
-   > **叠加已有订阅规则时的保存顺序：** 依次保存 **Edit Groups（编辑代理组） → Edit Rules（编辑规则） → Edit Merge（编辑覆写）**（Merge YAML 中不要写死 `tun.enable`，避免覆盖界面 TUN 开关）。本地校验命令：`verge-mihomo-alpha -t -f config.yaml`。
+   > **叠加已有订阅规则时的保存顺序：** 依次保存 **Edit Groups（编辑代理组） → Edit Rules（编辑规则） → Extend Config（扩展配置）** *（右键订阅卡片选择 **Extend Config**；YAML 中不要写死 `tun.enable`，避免覆盖界面 TUN 开关）*。在 macOS Clash Verge Rev 2.6+ 上，配置校验（`-t`）调用 `/Applications/Clash Verge.app/Contents/MacOS/verge-mihomo-alpha`，而 Service Mode 运行 `clash-verge-service-install --install-core` 登记的副本，因此**两处都必须更新到 `v2.2.2+`**（若 `cp` 报 `Operation not permitted`，请授予终端“App 管理”权限或通过访达 → **显示包内容** 替换）。本地校验命令：`verge-mihomo-alpha -t -f config.yaml`。
 
 ### v2rayN（`sing-box` 与 `Xray-core`）、v2rayNG 与移动端 SDK
 
@@ -616,3 +617,115 @@ MIRAGE_E2E_CONFIG=client.toml MIRAGE_E2E_EXPECT_IP=<server-ip> \
 ## Tailscale 与 Headscale 共存模式
 
 Mirage 提供类似 Shadowrocket 的内置 **Tailscale / Headscale** 兼容性，可与 Mirage 代理同时运行而无系统 VPN/TUN 冲突，覆盖原生 Rust（`mirage-tailnet` 伴生进程 + `mirage tailscale login|status|peers`）、Mihomo、sing-box（`with_tailscale`）、Xray/v2rayNG 以及移动端 C-ABI（`libmirage_tailnet` + `include/mirage_tailscale.h`）。入站 Mesh 默认全部拒绝，且 `allow_private_targets = false` 始终阻止回环、云元数据与未接受的 RFC1918 网段。详见 [docs/tailscale.md](docs/tailscale.md)。
+
+### Clash Verge Rev（Mihomo 内核）分步配置
+
+**前置要求（内核 `v2.2.2+`）：** 下载对应平台的 `mihomo-mirage-v2.2.2-*`（Apple Silicon 选 `darwin-arm64`，Intel Mac 选 `darwin-amd64`），放入 `verge-mihomo-alpha` 槽位，并用 `BINARY_SHA256SUMS.txt` 中的哈希执行 `clash-verge-service-install --install-core ... --sha256 ...`。在 **macOS** 上，还必须同步替换 `/Applications/Clash Verge.app/Contents/MacOS/verge-mihomo-alpha`（若 `cp` 提示 `Operation not permitted`，请授予终端“App 管理”权限或通过访达 → **显示包内容 → `Contents/MacOS/`** 替换），因为 Clash Verge Rev 2.6 用应用包内副本做配置校验，而 Service Mode 运行已登记的副本。
+
+打开 **Profiles（订阅）**，**右键**当前生效的订阅卡片，**严格按以下顺序保存 4 个扩展文件**（Clash Verge 每次点击保存都会立即校验）：
+
+1. **第 1 次保存 — Edit Proxies（编辑代理）** *（不要设置 `dialer-proxy`，确保 Tailscale 自身底层流量直连 `DIRECT`）*：
+   ```yaml
+   prepend: []
+   append:
+     - name: tailscale-node
+       type: tailscale
+       hostname: mac-clash-verge
+       # 在 https://login.tailscale.com/admin/settings/keys 生成勾选 Reusable 的密钥
+       # （或删除/注释 auth-key 行，改用 Logs 中的链接进行浏览器登录）
+       auth-key: "tskey-auth-REPLACE_ME"
+       # control-url: "https://headscale.example.com"  # 可选：自建 Headscale
+       accept-routes: true
+       udp: true
+   delete: []
+   ```
+2. **第 2 次保存 — Extend Config（扩展配置）** *（右键订阅卡片 → **Extend Config**；若同时使用其他不含 `tailscale-node` 的订阅，请勿写入 **Global Extend Config → Merge**）*：
+   - 从 `tun.route-exclude-address` 中**移除 `- 100.64.0.0/10`**，让 TUN 将 Tailscale 流量交给 `tailscale-node`。
+   - 在 `dns.nameserver-policy` 中将 `+.ts.net` 指向 `tailscale://tailscale-node`，并将 `+.tailscale.com` / `+.tailscale.io` 固定到直连 DNS（避免控制面与 DERP 解析走 `PROXY`）。
+   - 在顶层添加 `proxy-providers:`：
+     ```yaml
+     dns:
+       nameserver-policy:
+         "+.ts.net": "tailscale://tailscale-node"
+         "+.tailscale.com":
+           - 223.5.5.5
+           - 119.29.29.29
+         "+.tailscale.io":
+           - 223.5.5.5
+           - 119.29.29.29
+
+     proxy-providers:
+       tailscale-peers:
+         type: tailscale
+         proxy: tailscale-node
+         interval: 30
+     ```
+     *（请合并进已有的 `dns:` / `tun:` / `proxy-providers:` 节点，不要重复写顶层键，也不要写死 `tun.enable`。）*
+3. **第 3 次保存 — Edit Groups（编辑代理组）** *（如可视化编辑器会丢弃 `use:`，请切换为原始 YAML 视图保存）*：
+   ```yaml
+   prepend:
+     - name: 'PROXY'
+       type: 'select'
+       include-all-proxies: true
+       exclude-filter: '^tailscale-node$'
+     - name: 'Tailscale Peers'
+       type: 'select'
+       use:
+         - tailscale-peers
+   append: []
+   delete: []
+   ```
+   *（**不要**在 `Tailscale Peers` 下手动加入 `proxies: [tailscale-node]`，否则在未配置 `exit-node` 时整组延迟测试会因访问公网测试地址而超时。）*
+4. **第 4 次保存 — Edit Rules（编辑规则）**：
+   ```yaml
+   prepend:
+     # MagicDNS 必须放在所有 DST-PORT,53 代理规则之前
+     - IP-CIDR,100.100.100.100/32,tailscale-node,no-resolve
+     # Tailscale 控制面、DERP、STUN 与 WireGuard 强制直连（不走代理 IP）
+     - DOMAIN-SUFFIX,tailscale.io,DIRECT
+     - DOMAIN-SUFFIX,tailscale.com,DIRECT
+     - AND,((NETWORK,UDP),(DST-PORT,3478)),DIRECT
+     - AND,((NETWORK,UDP),(DST-PORT,41641)),DIRECT
+     # 将 Tailnet 设备与 MagicDNS 域名交给内置 tailscale-node
+     - DOMAIN-SUFFIX,ts.net,tailscale-node
+     - IP-CIDR,100.64.0.0/10,tailscale-node,no-resolve
+     - IP-CIDR6,fd7a:115c:a1e0::/48,tailscale-node,no-resolve
+     # ... 保留原有规则与 MATCH,PROXY ...
+   append: []
+   delete: []
+   ```
+
+**验证步骤：**
+- **Logs（日志）**：看到 `[Tailscale](tailscale-node) connected (100.x.y.z): N/M peers online`（若省略 `auth-key`，请打开日志打印的 `https://login.tailscale.com/a/...` 完成浏览器授权）。
+- **Proxies → Tailscale Peers**：显示 `🟢 <本机名> (<ip>) [self]` 及各设备的 `🟢`/`🔴` MagicDNS 卡片；测速 `[self]` 检查本地状态，测速在线 `🟢` 节点查看 disco/TSMP RTT。
+- **REST API**：通过 External Controller 或 Service Mode Unix Socket 请求 `GET /tailscale/peers`（例如 `curl -s --unix-socket <socket> -H "Authorization: Bearer <secret>" http://localhost/tailscale/peers`）。
+
+### 原生 Mirage CLI + `mirage-tailnet`
+
+在 `client.toml` 中取消注释 `[tailscale]` 段（参考 [examples/client.toml](examples/client.toml)）：
+
+```toml
+[tailscale]
+enabled = true
+hostname = "my-laptop"
+# 省略 auth_key 可通过 `mirage tailscale login` 进行浏览器登录
+# auth_key = "tskey-auth-REPLACE_ME"
+# control_url = "https://headscale.example.com"  # 可选：Headscale
+accept_routes = true
+magic_dns = true
+```
+
+```bash
+mirage tailscale login  -c client.toml            # 打印浏览器 AuthURL 直至 Running
+mirage tailscale status -c client.toml            # 查看状态、本机 IP、MagicDNS 后缀与子网
+mirage tailscale peers  -c client.toml            # 查看节点在线/离线状态与 [exit:available]
+mirage export -c client.toml --format mihomo      # 也支持 sing-box 与 xray
+```
+
+### Tailscale 常见报错排查
+
+| 报错现象 | 原因 | 解决方法 |
+| :--- | :--- | :--- |
+| `parse proxy provider tailscale-peers error: unsupport vehicle type: tailscale` | 应用包内 `/Applications/Clash Verge.app/Contents/MacOS/verge-mihomo-alpha` 或 Service Mode 内核低于 `v2.2.2` | 将**两处**都替换为 `mihomo-mirage-v2.2.2-*`，并重新执行 `clash-verge-service-install --install-core ... --sha256 ...`。 |
+| `proxy group[0]: Tailscale Peers: 'use' or 'proxies' missing` | 先保存了 **Edit Groups** 而尚未在 **Extend Config** 中保存 `proxy-providers.tailscale-peers`，或 `use:` 缩进错误/被可视化编辑器清空 | 切换到原始 YAML 视图，按 `1. Edit Proxies → 2. Extend Config → 3. Edit Groups → 4. Edit Rules` 顺序保存。 |
+| `🔑 Login Required` / `TryLogin: invalid key: API key ... not valid` | 密钥已失效、复制有误、单次密钥已用过，或带了未匹配的 tag | 重新生成勾选 **Reusable** 的密钥（或删除 `auth-key` 改用浏览器登录）。离线 `🔴` 节点在上线前测速必定失败。 |

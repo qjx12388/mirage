@@ -46,6 +46,7 @@ Rust Edition 2024 ‏(MSRV 1.91) · حزمة Go SDK خالصة (`Mihomo` و`sing
 - [بنية المستودع](#بنية-المستودع)
 - [الاختبار والتحقق](#الاختبار-والتحقق)
 - [استكشاف الأخطاء والأسئلة الشائعة](#استكشاف-الأخطاء-والأسئلة-الشائعة)
+- [التعايش مع Tailscale و Headscale](#التعايش-مع-tailscale-و-headscale)
 
 ---
 
@@ -480,7 +481,7 @@ mirage import "mirage://<BASE64URL_32BYTE_PSK>@203.0.113.10:30443?camo=tls&sni=w
    rules:
      - MATCH,PROXY
    ```
-   > **ترتيب الحفظ عند دمج قواعد مع اشتراك قائم:** **Edit Groups → Edit Rules → Edit Merge** (واترك `tun.enable` خارج Merge YAML للحفاظ على مفتاح TUN في الواجهة). تحقق محليًا عبر `verge-mihomo-alpha -t -f config.yaml`.
+   > **ترتيب الحفظ عند دمج قواعد مع اشتراك قائم:** **Edit Groups → Edit Rules → Extend Config** *(انقر بزر الفأرة الأيمن على البطاقة → **Extend Config**؛ واترك `tun.enable` خارج YAML للحفاظ على مفتاح TUN في الواجهة)*. على macOS مع Clash Verge Rev 2.6+، يستخدم التحقق (`-t`) النسخة `/Applications/Clash Verge.app/Contents/MacOS/verge-mihomo-alpha` بينما يشغّل Service Mode النسخة المسجلة عبر `clash-verge-service-install --install-core`، لذا حدّث **كلتا النسختين** إلى `v2.2.2+` (وإذا ظهر `Operation not permitted` استخدم صلاحية إدارة التطبيقات أو Finder → **عرض محتويات الحزمة**). تحقق محليًا عبر `verge-mihomo-alpha -t -f config.yaml`.
 
 ### v2rayN ‏(`sing-box` و`Xray-core`) وv2rayNG وحزم الهواتف
 
@@ -618,5 +619,117 @@ MIRAGE_E2E_CONFIG=client.toml MIRAGE_E2E_EXPECT_IP=<server-ip> \
 ## التعايش مع Tailscale و Headscale
 
 يوفر Mirage دعمًا مدمجًا لـ **Tailscale و Headscale** بأسلوب Shadowrocket يعمل بالتوازي مع وكيل Mirage دون تعارضات VPN/TUN، عبر نسخة Rust الأصلية (`mirage-tailnet` + `mirage tailscale login|status|peers`) و Mihomo و sing-box (`with_tailscale`) و Xray/v2rayNG ومكتبة C-ABI للهواتف (`libmirage_tailnet` + `include/mirage_tailscale.h`). يكون الوصول الوارد مرفوضًا افتراضيًا، ويبقى خيار `allow_private_targets = false` مانعًا لعناوين الاسترجاع والبيانات الوصفية وشبكات RFC1918 غير المقبولة. راجع [docs/tailscale.md](docs/tailscale.md).
+
+### Clash Verge Rev (نواة Mihomo) — خطوات الإعداد
+
+**متطلب مسبق (نواة `v2.2.2+`):** حمّل `mihomo-mirage-v2.2.2-*` المناسب لجهازك (`darwin-arm64` أو `darwin-amd64` أو Linux أو Windows)، وضعه في مسار `verge-mihomo-alpha`، ثم سجّل بصمة SHA-256 من `BINARY_SHA256SUMS.txt` عبر `clash-verge-service-install --install-core ... --sha256 ...`. على **macOS** انسخ الملف نفسه أيضًا إلى `/Applications/Clash Verge.app/Contents/MacOS/verge-mihomo-alpha` (عند ظهور `Operation not permitted` امنح الطرفية صلاحية إدارة التطبيقات أو استبدله عبر Finder → **عرض محتويات الحزمة → `Contents/MacOS/`**)، لأن Clash Verge Rev 2.6 يتحقق من الملفات بنسخة التطبيق ويشغّل Service Mode بالنسخة المسجّلة.
+
+في صفحة **Profiles**، انقر **بزر الفأرة الأيمن** على بطاقة الملف النشط و**احفظ التعديلات الأربعة بهذا الترتيب الدقيق** (إذ يتحقق Clash Verge مباشرةً عند كل حفظ):
+
+1. **الحفظ 1 — Edit Proxies** *(اترك `dialer-proxy` غير محدّد حتى يمر اتصال Tailscale الأساسي عبر `DIRECT`)*:
+   ```yaml
+   prepend: []
+   append:
+     - name: tailscale-node
+       type: tailscale
+       hostname: mac-clash-verge
+       # أنشئ مفتاحًا بخيار Reusable من https://login.tailscale.com/admin/settings/keys
+       # (أو احذف سطر auth-key لتسجيل الدخول عبر المتصفح من Logs)
+       auth-key: "tskey-auth-REPLACE_ME"
+       # control-url: "https://headscale.example.com"  # اختياري: خادم Headscale خاص
+       accept-routes: true
+       udp: true
+   delete: []
+   ```
+2. **الحفظ 2 — Extend Config** *(انقر بزر الفأرة الأيمن على البطاقة → **Extend Config**؛ وتجنّب **Global Extend Config → Merge** إذا كنت تبدّل إلى ملفات لا تحتوي على `tailscale-node`)*:
+   - احذف `- 100.64.0.0/10` من `tun.route-exclude-address` ليمرّر TUN حركة Tailscale إلى `tailscale-node`.
+   - ضمن `dns.nameserver-policy` وجّه `+.ts.net` إلى `tailscale://tailscale-node`، وثبّت `+.tailscale.com` و`+.tailscale.io` على خوادم DNS مباشرة (حتى لا تمر استعلامات التحكم وDERP عبر `PROXY`).
+   - أضف `proxy-providers:` في المستوى الأعلى:
+     ```yaml
+     dns:
+       nameserver-policy:
+         "+.ts.net": "tailscale://tailscale-node"
+         "+.tailscale.com":
+           - 223.5.5.5
+           - 119.29.29.29
+         "+.tailscale.io":
+           - 223.5.5.5
+           - 119.29.29.29
+
+     proxy-providers:
+       tailscale-peers:
+         type: tailscale
+         proxy: tailscale-node
+         interval: 30
+     ```
+     *(ادمجها ضمن أقسام `dns:` و`tun:` و`proxy-providers:` الحالية دون تكرار المفاتيح، واترك `tun.enable` غير محدّد.)*
+3. **الحفظ 3 — Edit Groups** *(استخدم عرض YAML الخام إذا كان المحرر المرئي يزيل `use:`)*:
+   ```yaml
+   prepend:
+     - name: 'PROXY'
+       type: 'select'
+       include-all-proxies: true
+       exclude-filter: '^tailscale-node$'
+     - name: 'Tailscale Peers'
+       type: 'select'
+       use:
+         - tailscale-peers
+   append: []
+   delete: []
+   ```
+   *(لا تضف `proxies: [tailscale-node]` داخل `Tailscale Peers`، وإلا فستنتهي مهلة فحص التأخير للمجموعة على الروابط العامة ما لم يُضبط `exit-node`.)*
+4. **الحفظ 4 — Edit Rules**:
+   ```yaml
+   prepend:
+     # قاعدة MagicDNS قبل أي قاعدة وكيل لـ DST-PORT,53
+     - IP-CIDR,100.100.100.100/32,tailscale-node,no-resolve
+     # إبقاء لوحة التحكم وDERP وSTUN وWireGuard الخاصة بـ Tailscale عبر DIRECT دومًا
+     - DOMAIN-SUFFIX,tailscale.io,DIRECT
+     - DOMAIN-SUFFIX,tailscale.com,DIRECT
+     - AND,((NETWORK,UDP),(DST-PORT,3478)),DIRECT
+     - AND,((NETWORK,UDP),(DST-PORT,41641)),DIRECT
+     # توجيه أجهزة tailnet ونطاقات MagicDNS إلى tailscale-node المدمج
+     - DOMAIN-SUFFIX,ts.net,tailscale-node
+     - IP-CIDR,100.64.0.0/10,tailscale-node,no-resolve
+     - IP-CIDR6,fd7a:115c:a1e0::/48,tailscale-node,no-resolve
+     # ... قواعدك الحالية و MATCH,PROXY ...
+   append: []
+   delete: []
+   ```
+
+**التحقق:**
+- **Logs**: تحقق من ظهور `[Tailscale](tailscale-node) connected (100.x.y.z): N/M peers online` (أو افتح رابط `https://login.tailscale.com/a/...` إن حذفت `auth-key`).
+- **Proxies → Tailscale Peers**: يعرض `🟢 <self> (<ip>) [self]` وبطاقات `🟢`/`🔴` بأسماء MagicDNS؛ فحص `[self]` يؤكد حالة العقدة، وفحص الأجهزة المتصلة `🟢` يقيس زمن disco/TSMP RTT.
+- **REST API**: استعلم عن `GET /tailscale/peers` عبر External Controller أو مقبس Unix لخدمة Service Mode (مثل: `curl -s --unix-socket <socket> -H "Authorization: Bearer <secret>" http://localhost/tailscale/peers`).
+
+### واجهة Mirage CLI الأصلية + `mirage-tailnet`
+
+أزل التعليق عن `[tailscale]` في `client.toml` (راجع [examples/client.toml](examples/client.toml)):
+
+```toml
+[tailscale]
+enabled = true
+hostname = "my-laptop"
+# احذف auth_key لاستخدام تسجيل الدخول عبر المتصفح بأمر `mirage tailscale login`
+# auth_key = "tskey-auth-REPLACE_ME"
+# control_url = "https://headscale.example.com"  # اختياري: Headscale
+accept_routes = true
+magic_dns = true
+```
+
+```bash
+mirage tailscale login  -c client.toml            # عرض رابط AuthURL حتى الوصول لحالة Running
+mirage tailscale status -c client.toml            # الحالة وعناوين IP ولاحقة MagicDNS والشبكات الفرعية
+mirage tailscale peers  -c client.toml            # حالة الأجهزة المتصلة/غير المتصلة و[exit:available]
+mirage export -c client.toml --format mihomo      # يدعم أيضًا sing-box و xray
+```
+
+### استكشاف أخطاء Tailscale
+
+| العَرَض | السبب | الحل |
+| :--- | :--- | :--- |
+| `parse proxy provider tailscale-peers error: unsupport vehicle type: tailscale` | نسخة التطبيق `/Applications/Clash Verge.app/Contents/MacOS/verge-mihomo-alpha` أو نسخة Service Mode أقدم من `v2.2.2` | حدّث **كلتا النسختين** إلى `mihomo-mirage-v2.2.2-*` وأعد تشغيل `clash-verge-service-install --install-core ... --sha256 ...`. |
+| `proxy group[0]: Tailscale Peers: 'use' or 'proxies' missing` | حُفظ **Edit Groups** قبل **Extend Config** (`proxy-providers.tailscale-peers`) أو أُزيل/اختلّ تنسيق `use:` في المحرر المرئي | احفظ بالترتيب `1. Edit Proxies → 2. Extend Config → 3. Edit Groups → 4. Edit Rules` باستخدام عرض YAML الخام. |
+| `🔑 Login Required` / `TryLogin: invalid key: API key ... not valid` | المفتاح مُلغى أو منسوخ بشكل ناقص أو أُحادي الاستخدام واستُهلك أو يحتوي وسومًا غير مطابقة | أنشئ مفتاحًا جديدًا بخيار **Reusable** (أو احذف `auth-key` لتسجيل الدخول بالمتصفح). ملاحظة: تفشل اختبارات التأخير للأجهزة غير المتصلة `🔴` حتى تتصل. |
 
 </div>

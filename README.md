@@ -44,6 +44,7 @@ Rust Edition 2024 (MSRV 1.91) · Pure-Go SDK (`Mihomo`, `sing-box`, `Xray-core`)
 - [Repository Overview](#repository-overview)
 - [Testing & Verification](#testing--verification)
 - [Troubleshooting & FAQ](#troubleshooting--faq)
+- [Tailscale & Headscale Coexistence](#tailscale--headscale-coexistence)
 
 ---
 
@@ -478,7 +479,7 @@ Cross-core field mapping for shaping, warm TCP pool, and `FLAG_MUX` (see [docs/T
    rules:
      - MATCH,PROXY
    ```
-   > **Tip when layering rules onto an existing profile:** Save enhancements in order: **Edit Groups → Edit Rules → Edit Merge** (and omit `tun.enable` from the Merge YAML so the UI TUN toggle stays in control). Validate locally with `verge-mihomo-alpha -t -f config.yaml`.
+   > **Tip when layering rules onto an existing profile:** Save enhancements in order: **Edit Groups → Edit Rules → Extend Config** *(per-profile right-click → **Extend Config**; omit `tun.enable` from the YAML so the UI TUN toggle stays in control)*. On macOS Clash Verge Rev 2.6+, config validation (`-t`) runs `/Applications/Clash Verge.app/Contents/MacOS/verge-mihomo-alpha` while Service Mode runs the copy staged via `clash-verge-service-install --install-core`, so update **both** copies to `v2.2.2+` (if `cp` hits `Operation not permitted`, grant App Management permission or replace it via Finder → **Show Package Contents**). Validate locally with `verge-mihomo-alpha -t -f config.yaml`.
 
 ### v2rayN (`sing-box` & `Xray-core`), v2rayNG & Mobile SDKs
 
@@ -616,3 +617,115 @@ MIRAGE_E2E_CONFIG=client.toml MIRAGE_E2E_EXPECT_IP=<server-ip> \
 ## Tailscale & Headscale Coexistence
 
 Mirage supports Shadowrocket-style built-in **Tailscale & Headscale** running simultaneously alongside the Mirage proxy without OS VPN/TUN conflicts across native Rust (`mirage-tailnet` companion + `mirage tailscale login|status|peers`), Mihomo, sing-box (`with_tailscale`), Xray/v2rayNG, and mobile C-ABI (`libmirage_tailnet` + `include/mirage_tailscale.h`). Inbound mesh access is deny-by-default and `allow_private_targets = false` continues to block loopback, metadata, and non-accepted RFC1918 addresses. See [docs/tailscale.md](docs/tailscale.md).
+
+### Clash Verge Rev (Mihomo Core) — Step-by-Step Setup
+
+**Prerequisite (core `v2.2.2+`):** Download `mihomo-mirage-v2.2.2-*` (`darwin-arm64` Apple Silicon, `darwin-amd64` Intel Mac, Linux, or Windows), place it at the `verge-mihomo-alpha` core path, and stage its SHA-256 from `BINARY_SHA256SUMS.txt` with `clash-verge-service-install --install-core ... --sha256 ...`. On **macOS**, also copy the same binary to `/Applications/Clash Verge.app/Contents/MacOS/verge-mihomo-alpha` (if `cp` returns `Operation not permitted`, grant App Management permission to your terminal or replace it via Finder → **Show Package Contents → `Contents/MacOS/`**), because Clash Verge Rev 2.6 validates profiles using the app-bundle copy while running Service Mode with the staged copy.
+
+In **Profiles**, **right-click** your active profile card and **Save the 4 overrides in this exact order** (Clash Verge validates immediately on every Save):
+
+1. **Save 1 — Edit Proxies** *(leave `dialer-proxy` unset so Tailscale's own underlay dials `DIRECT`)*:
+   ```yaml
+   prepend: []
+   append:
+     - name: tailscale-node
+       type: tailscale
+       hostname: mac-clash-verge
+       # Generate a Reusable key at https://login.tailscale.com/admin/settings/keys
+       # (or delete/comment out `auth-key` to use interactive browser login via Logs)
+       auth-key: "tskey-auth-REPLACE_ME"
+       # control-url: "https://headscale.example.com"  # Optional: self-hosted Headscale
+       accept-routes: true
+       udp: true
+   delete: []
+   ```
+2. **Save 2 — Extend Config** *(right-click the profile card → **Extend Config**; avoid **Global Extend Config → Merge** if you also switch to profiles without `tailscale-node`)*:
+   - Remove `- 100.64.0.0/10` from `tun.route-exclude-address` so TUN forwards Tailscale traffic into `tailscale-node`.
+   - Under `dns.nameserver-policy`, route `+.ts.net` to `tailscale://tailscale-node` and pin `+.tailscale.com` / `+.tailscale.io` to direct resolvers (so control-plane/DERP DNS lookups never traverse `PROXY`).
+   - Add top-level `proxy-providers:`:
+     ```yaml
+     dns:
+       nameserver-policy:
+         "+.ts.net": "tailscale://tailscale-node"
+         "+.tailscale.com":
+           - 223.5.5.5
+           - 119.29.29.29
+         "+.tailscale.io":
+           - 223.5.5.5
+           - 119.29.29.29
+
+     proxy-providers:
+       tailscale-peers:
+         type: tailscale
+         proxy: tailscale-node
+         interval: 30
+     ```
+     *(Merge into your existing `dns:` / `tun:` / `proxy-providers:` blocks rather than duplicating top-level keys, and omit `tun.enable` so the UI TUN toggle stays in control.)*
+3. **Save 3 — Edit Groups** *(switch to raw YAML view if the visual group editor drops `use:`)*:
+   ```yaml
+   prepend:
+     - name: 'PROXY'
+       type: 'select'
+       include-all-proxies: true
+       exclude-filter: '^tailscale-node$'
+     - name: 'Tailscale Peers'
+       type: 'select'
+       use:
+         - tailscale-peers
+   append: []
+   delete: []
+   ```
+   *(Do **not** add raw `proxies: [tailscale-node]` under `Tailscale Peers`, or group latency tests will time out on public URLs unless an `exit-node` is configured.)*
+4. **Save 4 — Edit Rules**:
+   ```yaml
+   prepend:
+     # MagicDNS before any DST-PORT,53 proxy rule
+     - IP-CIDR,100.100.100.100/32,tailscale-node,no-resolve
+     # Keep Tailscale control plane, DERP, STUN, and WireGuard DIRECT (never via proxy IP)
+     - DOMAIN-SUFFIX,tailscale.io,DIRECT
+     - DOMAIN-SUFFIX,tailscale.com,DIRECT
+     - AND,((NETWORK,UDP),(DST-PORT,3478)),DIRECT
+     - AND,((NETWORK,UDP),(DST-PORT,41641)),DIRECT
+     # Route tailnet peers & MagicDNS domains into built-in tailscale-node
+     - DOMAIN-SUFFIX,ts.net,tailscale-node
+     - IP-CIDR,100.64.0.0/10,tailscale-node,no-resolve
+     - IP-CIDR6,fd7a:115c:a1e0::/48,tailscale-node,no-resolve
+     # ... your existing rules & MATCH,PROXY ...
+   append: []
+   delete: []
+   ```
+
+**Verify:**
+- **Logs tab**: look for `[Tailscale](tailscale-node) connected (100.x.y.z): N/M peers online` (if `auth-key` was omitted, open the printed `https://login.tailscale.com/a/...` browser login URL).
+- **Proxies → Tailscale Peers**: shows `🟢 <self> (<ip>) [self]` plus `🟢`/`🔴` MagicDNS peer cards; latency-testing `[self]` verifies backend status and latency-testing online `🟢` peers measures disco/TSMP RTT.
+- **REST API**: query `GET /tailscale/peers` on the External Controller or Service Mode Unix socket (e.g., `curl -s --unix-socket <socket> -H "Authorization: Bearer <secret>" http://localhost/tailscale/peers`).
+
+### Native Mirage CLI + `mirage-tailnet`
+
+Uncomment `[tailscale]` in `client.toml` (see [examples/client.toml](examples/client.toml)):
+
+```toml
+[tailscale]
+enabled = true
+hostname = "my-laptop"
+# Omit auth_key for interactive browser login (`mirage tailscale login`)
+# auth_key = "tskey-auth-REPLACE_ME"
+# control_url = "https://headscale.example.com"  # Optional: Headscale
+accept_routes = true
+magic_dns = true
+```
+
+```bash
+mirage tailscale login  -c client.toml            # Print browser AuthURL until Running
+mirage tailscale status -c client.toml            # State, self IPs, MagicDNS suffix, subnets
+mirage tailscale peers  -c client.toml            # Online/offline peers & [exit:available]
+mirage export -c client.toml --format mihomo      # Also supports sing-box and xray
+```
+
+### Tailscale Troubleshooting
+
+| Symptom | Cause | Fix |
+| :--- | :--- | :--- |
+| `parse proxy provider tailscale-peers error: unsupport vehicle type: tailscale` | App-bundle `/Applications/Clash Verge.app/Contents/MacOS/verge-mihomo-alpha` or Service Mode core is older than `v2.2.2` | Update **both** copies to `mihomo-mirage-v2.2.2-*` and re-run `clash-verge-service-install --install-core ... --sha256 ...`. |
+| `proxy group[0]: Tailscale Peers: 'use' or 'proxies' missing` | **Edit Groups** was saved before **Extend Config** (`proxy-providers.tailscale-peers`), or `use:` was mis-indented / stripped by the visual editor | Save in order `1. Edit Proxies → 2. Extend Config → 3. Edit Groups → 4. Edit Rules` using the raw YAML view. |
+| `🔑 Login Required` / `TryLogin: invalid key: API key ... not valid` | Auth key is revoked, typoed, single-use already spent, or has unmatched tags | Generate a fresh **Reusable** key (or remove `auth-key` to use browser login). Note offline `🔴` peers always fail latency pings until they come online. |
