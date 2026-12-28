@@ -1,27 +1,418 @@
-diff --git a/constant/adapters.go b/constant/adapters.go
---- a/constant/adapters.go
-+++ b/constant/adapters.go
-@@ -55,6 +55,7 @@
- 	ZeroTier
- 	EasyTier
- 	GostRelay
-+	Mirage
- )
+diff --git a/adapter/outbound/tailscale.go b/adapter/outbound/tailscale.go
+index 7105c62..2606575 100644
+--- a/adapter/outbound/tailscale.go
++++ b/adapter/outbound/tailscale.go
+@@ -6,11 +6,14 @@ import (
+ 	"context"
+ 	"errors"
+ 	"fmt"
++	"io"
+ 	"net"
+ 	"net/netip"
+ 	"runtime"
++	"strconv"
+ 	"strings"
+ 	"sync"
++	"sync/atomic"
+ 	"time"
  
- const (
-@@ -242,6 +243,8 @@
- 		return "EasyTier"
- 	case GostRelay:
- 		return "GostRelay"
-+	case Mirage:
-+		return "Mirage"
- 	case Relay:
- 		return "Relay"
- 	case Selector:
+ 	"github.com/metacubex/mihomo/component/ca"
+@@ -46,11 +49,27 @@ type Tailscale struct {
+ 	backendInitCh   chan struct{}
+ 	backendInitErr  error
+ 
+-	serverStarted bool
++	serverStarted atomic.Bool
++
++	inboundMu          sync.Mutex
++	inboundClosers     []io.Closer
++	udpForwardsStarted bool
++
++	peerMu          sync.Mutex
++	peerOnline      map[string]bool
++	peersLoggedOnce bool
++	peerSubs        map[uint64]func(TailscaleNodeSnapshot)
++	nextSubID       uint64
+ 
+ 	unregisterDNSResolver func()
+ }
+ 
++type TailscaleInboundForward struct {
++	Network string `proxy:"network"`
++	Listen  string `proxy:"listen"`
++	Target  string `proxy:"target"`
++}
++
+ type TailscaleOption struct {
+ 	BasicOption
+ 	Name       string `proxy:"name"`
+@@ -63,9 +82,13 @@ type TailscaleOption struct {
+ 
+ 	AdvertiseTags []string `proxy:"advertise-tags,omitempty"`
+ 
+-	AcceptRoutes           *bool  `proxy:"accept-routes,omitempty"`
+-	ExitNode               string `proxy:"exit-node,omitempty"`
+-	ExitNodeAllowLANAccess *bool  `proxy:"exit-node-allow-lan-access,omitempty"`
++	AcceptRoutes           *bool                     `proxy:"accept-routes,omitempty"`
++	AdvertiseRoutes        []string                  `proxy:"advertise-routes,omitempty"`
++	AdvertiseExitNode      bool                      `proxy:"advertise-exit-node,omitempty"`
++	ExitNode               string                    `proxy:"exit-node,omitempty"`
++	ExitNodeAllowLANAccess *bool                     `proxy:"exit-node-allow-lan-access,omitempty"`
++	InboundForwards        []TailscaleInboundForward `proxy:"inbound-forwards,omitempty"`
++	InboundAllowPorts      []uint16                  `proxy:"inbound-allow-ports,omitempty"`
+ }
+ 
+ func init() {
+@@ -122,6 +145,25 @@ func NewTailscale(option TailscaleOption) (*Tailscale, error) {
+ 			return nil, fmt.Errorf("invalid advertise-tags %q: %w", tag, err)
+ 		}
+ 	}
++	for i := range option.InboundForwards {
++		fw := &option.InboundForwards[i]
++		netName := strings.ToLower(strings.TrimSpace(fw.Network))
++		if netName != "tcp" && netName != "udp" {
++			return nil, fmt.Errorf("invalid inbound-forwards[%d].network %q (expected tcp or udp)", i, fw.Network)
++		}
++		fw.Network = netName
++		if _, _, err := net.SplitHostPort(fw.Listen); err != nil {
++			return nil, fmt.Errorf("invalid inbound-forwards[%d].listen %q: %w", i, fw.Listen, err)
++		}
++		if _, _, err := net.SplitHostPort(fw.Target); err != nil {
++			return nil, fmt.Errorf("invalid inbound-forwards[%d].target %q: %w", i, fw.Target, err)
++		}
++	}
++	for _, p := range option.InboundAllowPorts {
++		if p == 0 {
++			return nil, errors.New("inbound-allow-ports entries must be in 1..65535")
++		}
++	}
+ 	if option.StateDir == "" {
+ 		option.StateDir = "tailscale"
+ 	}
+@@ -194,6 +236,7 @@ func NewTailscale(option TailscaleOption) (*Tailscale, error) {
+ 	dnsTransport := tailscaleDNSTransport{tailscale: outbound}
+ 	outbound.dnsResolver = dns.NewResolverFromClient(dnsTransport)
+ 	outbound.unregisterDNSResolver = dns.RegisterTailscaleDnsClient(option.Name, dnsTransport)
++	registerTailscale(option.Name, outbound)
+ 	return outbound, nil
+ }
+ 
+@@ -204,7 +247,7 @@ func (t *Tailscale) start() error {
+ 			t.setBackendInitialized(err)
+ 			return
+ 		}
+-		t.serverStarted = true
++		t.serverStarted.Store(true)
+ 		ctx, cancel := context.WithTimeout(t.ctx, 30*time.Second)
+ 		defer cancel()
+ 		if err := t.applyPrefs(ctx); err != nil {
+@@ -212,6 +255,11 @@ func (t *Tailscale) start() error {
+ 			t.setBackendInitialized(err)
+ 			return
+ 		}
++		if err := t.startTCPInboundForwards(); err != nil {
++			t.startErr = err
++			t.setBackendInitialized(err)
++			return
++		}
+ 		go t.watchBackendState()
+ 	})
+ 	return t.startErr
+@@ -238,29 +286,54 @@ func (t *Tailscale) watchBackendState() {
+ 	defer watcher.Close()
+ 
+ 	backendInitialized := false
++	exitApplied := false
++	udpStarted := false
+ 	exitNodeNeedsStatus := tailscaleExitNodeNeedsStatus(t.option)
++	hasUDPForwards := false
++	for _, fw := range t.effectiveInboundForwards() {
++		if fw.Network == "udp" {
++			hasUDPForwards = true
++			break
++		}
++	}
++	var lastAuthURL string
+ 	for {
+ 		n, err := watcher.Next()
+ 		if err != nil {
+ 			t.setBackendInitialized(err)
+ 			return
+ 		}
+-		if n.State == nil {
+-			continue
++		if n.BrowseToURL != nil && *n.BrowseToURL != "" && *n.BrowseToURL != lastAuthURL {
++			lastAuthURL = *n.BrowseToURL
++			log.Warnln("[Tailscale](%s) login required — open in browser: %s", t.Name(), lastAuthURL)
+ 		}
+-
+-		if *n.State != ipn.NoState && !backendInitialized {
++		if n.State != nil && *n.State != ipn.NoState && !backendInitialized {
+ 			t.setBackendInitialized(nil)
+ 			backendInitialized = true
+-			if !exitNodeNeedsStatus {
+-				return
++		}
++		if n.State != nil && *n.State == ipn.Running {
++			if hasUDPForwards && !udpStarted {
++				t.startUDPInboundForwards()
++				udpStarted = true
++			}
++			if exitNodeNeedsStatus && !exitApplied {
++				if err := t.applyExitNodePrefs(t.ctx); err != nil {
++					log.Warnln("[Tailscale](%s) set exit node failed: %v", t.Name(), err)
++				} else {
++					exitApplied = true
++				}
+ 			}
+ 		}
+-		if exitNodeNeedsStatus && *n.State == ipn.Running {
+-			if err := t.applyExitNodePrefs(t.ctx); err != nil {
+-				log.Warnln("[Tailscale](%s) set exit node failed: %v", t.Name(), err)
++		if n.NetMap != nil || (n.State != nil && (*n.State == ipn.Running || *n.State == ipn.NeedsLogin)) {
++			sctx, scancel := context.WithTimeout(t.ctx, 5*time.Second)
++			st, serr := lc.Status(sctx)
++			scancel()
++			if serr == nil && st != nil {
++				if st.BackendState == "Running" {
++					t.handlePeerStateLog(st)
++				}
++				t.notifyPeerUpdates(t.snapshotFromStatus(st))
+ 			}
+-			return
+ 		}
+ 	}
+ }
+@@ -334,6 +407,31 @@ func buildTailscaleMaskedPrefs(option TailscaleOption) (*ipn.MaskedPrefs, error)
+ 		mp.RouteAllSet = true
+ 		changed = true
+ 	}
++	if len(option.AdvertiseRoutes) > 0 || option.AdvertiseExitNode {
++		seen := make(map[netip.Prefix]struct{}, len(option.AdvertiseRoutes)+2)
++		var routes []netip.Prefix
++		add := func(p netip.Prefix) {
++			p = p.Masked()
++			if _, ok := seen[p]; !ok {
++				seen[p] = struct{}{}
++				routes = append(routes, p)
++			}
++		}
++		for _, raw := range option.AdvertiseRoutes {
++			p, err := netip.ParsePrefix(strings.TrimSpace(raw))
++			if err != nil {
++				return nil, fmt.Errorf("invalid advertise-routes CIDR %q: %w", raw, err)
++			}
++			add(p)
++		}
++		if option.AdvertiseExitNode {
++			add(netip.MustParsePrefix("0.0.0.0/0"))
++			add(netip.MustParsePrefix("::/0"))
++		}
++		mp.AdvertiseRoutes = routes
++		mp.AdvertiseRoutesSet = true
++		changed = true
++	}
+ 	if option.ExitNode != "" {
+ 		if autoExitNode, ok := ipn.ParseAutoExitNodeString(option.ExitNode); ok {
+ 			mp.AutoExitNode = autoExitNode
+@@ -478,15 +576,191 @@ func (t *Tailscale) IsL3Protocol(metadata *C.Metadata) bool {
+ 	return true
+ }
+ 
++func (t *Tailscale) effectiveInboundForwards() []TailscaleInboundForward {
++	out := make([]TailscaleInboundForward, 0, len(t.option.InboundForwards)+len(t.option.InboundAllowPorts))
++	out = append(out, t.option.InboundForwards...)
++	for _, p := range t.option.InboundAllowPorts {
++		ps := strconv.Itoa(int(p))
++		out = append(out, TailscaleInboundForward{
++			Network: "tcp",
++			Listen:  ":" + ps,
++			Target:  "127.0.0.1:" + ps,
++		})
++	}
++	return out
++}
++
++func (t *Tailscale) startTCPInboundForwards() error {
++	for _, fw := range t.effectiveInboundForwards() {
++		if fw.Network != "tcp" {
++			continue
++		}
++		ln, err := t.server.Listen("tcp", fw.Listen)
++		if err != nil {
++			return fmt.Errorf("tailscale inbound tcp listen %s: %w", fw.Listen, err)
++		}
++		t.inboundMu.Lock()
++		t.inboundClosers = append(t.inboundClosers, ln)
++		t.inboundMu.Unlock()
++		go t.serveInboundTCP(ln, fw.Target)
++	}
++	return nil
++}
++
++func (t *Tailscale) startUDPInboundForwards() {
++	ip4, ip6 := t.server.TailscaleIPs()
++	if !ip4.IsValid() && !ip6.IsValid() {
++		return
++	}
++	t.inboundMu.Lock()
++	if t.udpForwardsStarted || t.ctx.Err() != nil {
++		t.inboundMu.Unlock()
++		return
++	}
++	t.udpForwardsStarted = true
++	t.inboundMu.Unlock()
++
++	for _, fw := range t.effectiveInboundForwards() {
++		if fw.Network != "udp" {
++			continue
++		}
++		host, port, err := net.SplitHostPort(fw.Listen)
++		if err != nil {
++			continue
++		}
++		bindAddr := fw.Listen
++		if host == "" || host == "0.0.0.0" || host == "::" {
++			if ip4.IsValid() {
++				bindAddr = net.JoinHostPort(ip4.String(), port)
++			} else {
++				bindAddr = net.JoinHostPort(ip6.String(), port)
++			}
++		}
++		pc, err := t.server.ListenPacket("udp", bindAddr)
++		if err != nil {
++			log.Warnln("[Tailscale](%s) inbound udp listen %s failed: %v", t.Name(), bindAddr, err)
++			continue
++		}
++		t.inboundMu.Lock()
++		t.inboundClosers = append(t.inboundClosers, pc)
++		t.inboundMu.Unlock()
++		go t.serveInboundUDP(pc, fw.Target)
++	}
++}
++
++func (t *Tailscale) serveInboundTCP(ln net.Listener, target string) {
++	for {
++		src, err := ln.Accept()
++		if err != nil {
++			return
++		}
++		go func(c net.Conn) {
++			defer c.Close()
++			d := net.Dialer{Timeout: 10 * time.Second}
++			dst, err := d.DialContext(t.ctx, "tcp", target)
++			if err != nil {
++				return
++			}
++			defer dst.Close()
++			done := make(chan struct{}, 2)
++			copyOne := func(w io.Writer, r io.Reader) {
++				_, _ = io.Copy(w, r)
++				if cw, ok := w.(interface{ CloseWrite() error }); ok {
++					_ = cw.CloseWrite()
++				}
++				done <- struct{}{}
++			}
++			go copyOne(dst, c)
++			go copyOne(c, dst)
++			<-done
++			<-done
++		}(src)
++	}
++}
++
++func (t *Tailscale) serveInboundUDP(pc net.PacketConn, target string) {
++	type udpEntry struct {
++		conn *net.UDPConn
++		last time.Time
++	}
++	dstAddr, err := net.ResolveUDPAddr("udp", target)
++	if err != nil {
++		return
++	}
++	var mu sync.Mutex
++	flows := make(map[string]*udpEntry)
++	defer func() {
++		mu.Lock()
++		for _, e := range flows {
++			_ = e.conn.Close()
++		}
++		mu.Unlock()
++	}()
++	buf := make([]byte, 4096)
++	for {
++		nr, peer, err := pc.ReadFrom(buf)
++		if err != nil {
++			return
++		}
++		key := peer.String()
++		mu.Lock()
++		now := time.Now()
++		for k, e := range flows {
++			if now.Sub(e.last) > 5*time.Minute {
++				_ = e.conn.Close()
++				delete(flows, k)
++			}
++		}
++		entry, ok := flows[key]
++		if !ok {
++			uc, derr := net.DialUDP("udp", nil, dstAddr)
++			if derr != nil {
++				mu.Unlock()
++				continue
++			}
++			entry = &udpEntry{conn: uc, last: now}
++			flows[key] = entry
++			go func(peerAddr net.Addr, c *net.UDPConn, flowKey string) {
++				rb := make([]byte, 4096)
++				for {
++					_ = c.SetReadDeadline(time.Now().Add(5 * time.Minute))
++					m, rerr := c.Read(rb)
++					if rerr != nil {
++						mu.Lock()
++						delete(flows, flowKey)
++						mu.Unlock()
++						_ = c.Close()
++						return
++					}
++					_, _ = pc.WriteTo(rb[:m], peerAddr)
++				}
++			}(peer, uc, key)
++		} else {
++			entry.last = now
++		}
++		uc := entry.conn
++		mu.Unlock()
++		_, _ = uc.Write(buf[:nr])
++	}
++}
++
+ func (t *Tailscale) Close() error {
+ 	t.cancel()
++	unregisterTailscale(t.Name(), t)
++	t.inboundMu.Lock()
++	closers := t.inboundClosers
++	t.inboundClosers = nil
++	t.inboundMu.Unlock()
++	for _, c := range closers {
++		_ = c.Close()
++	}
+ 	if t.unregisterDNSResolver != nil {
+ 		t.unregisterDNSResolver()
+ 	}
+ 	t.startOnce.Do(func() {
+ 		t.startErr = errors.New("tailscale outbound closed")
+ 	})
+-	if t.server != nil && t.serverStarted { // tsnet.Server.Close() must not be called before or concurrently with Start.
++	if t.server != nil && t.serverStarted.Load() { // tsnet.Server.Close() must not be called before or concurrently with Start.
+ 		return t.server.Close()
+ 	}
+ 	return nil
 diff --git a/adapter/parser.go b/adapter/parser.go
+index 406c8d8..70b1bee 100644
 --- a/adapter/parser.go
 +++ b/adapter/parser.go
-@@ -223,6 +223,13 @@
+@@ -230,6 +230,13 @@ func ParseProxy(mapping map[string]any, options ...ProxyOption) (C.Proxy, error)
  			break
  		}
  		proxy, err = outbound.NewEasyTier(*easyTierOption)
@@ -35,3 +426,37 @@ diff --git a/adapter/parser.go b/adapter/parser.go
  	default:
  		return nil, fmt.Errorf("unsupport proxy type: %s", proxyType)
  	}
+diff --git a/adapter/provider/parser.go b/adapter/provider/parser.go
+index 5d01793..6bc3e76 100644
+--- a/adapter/provider/parser.go
++++ b/adapter/provider/parser.go
+@@ -94,6 +94,8 @@ func ParseProxyProvider(name string, mapping map[string]any, tunnel C.Tunnel) (P
+ 		vehicle = resource.NewHTTPVehicle(schema.URL, path, schema.Proxy, schema.Header, resource.DefaultHttpTimeout, schema.SizeLimit)
+ 	case "inline":
+ 		return NewInlineProvider(name, schema.Payload, parser, hc)
++	case "tailscale":
++		return NewTailscaleProvider(name, schema.Proxy, time.Duration(uint(schema.Interval))*time.Second, hc)
+ 	default:
+ 		return nil, fmt.Errorf("%w: %s", errVehicleType, schema.Type)
+ 	}
+diff --git a/constant/adapters.go b/constant/adapters.go
+index 1741b19..9a50251 100644
+--- a/constant/adapters.go
++++ b/constant/adapters.go
+@@ -56,6 +56,7 @@ const (
+ 	ZeroTier
+ 	EasyTier
+ 	GostRelay
++	Mirage
+ )
+ 
+ const (
+@@ -245,6 +246,8 @@ func (at AdapterType) String() string {
+ 		return "EasyTier"
+ 	case GostRelay:
+ 		return "GostRelay"
++	case Mirage:
++		return "Mirage"
+ 	case Relay:
+ 		return "Relay"
+ 	case Selector:

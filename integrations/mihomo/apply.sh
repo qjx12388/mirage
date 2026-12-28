@@ -76,6 +76,10 @@ if command -v git >/dev/null 2>&1 && [[ -d "$MIHOMO_DIR/.git" ]]; then
 fi
 
 cp "$SCRIPT_DIR/outbound_mirage.go" "$MIHOMO_DIR/adapter/outbound/mirage.go"
+cp "$SCRIPT_DIR/outbound_tailscale_peers.go" "$MIHOMO_DIR/adapter/outbound/tailscale_peers.go"
+cp "$SCRIPT_DIR/provider_tailscale.go" "$MIHOMO_DIR/adapter/provider/tailscale.go"
+cp "$SCRIPT_DIR/provider_tailscale_stub.go" "$MIHOMO_DIR/adapter/provider/tailscale_stub.go"
+cp "$SCRIPT_DIR/route_tailscale.go" "$MIHOMO_DIR/hub/route/tailscale.go"
 
 if git -C "$MIHOMO_DIR" apply --check "$SCRIPT_DIR/mihomo.patch" 2>/dev/null; then
   git -C "$MIHOMO_DIR" apply "$SCRIPT_DIR/mihomo.patch"
